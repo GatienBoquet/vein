@@ -4,7 +4,7 @@
 
 A coding agent for the terminal that is open before you have let go of the key. One 5 MB program, no runtime.
 
-[![Watch the 60-second film](assets/film.png)](https://github.com/GatienBoquet/vein/releases/download/v0.2.0/vein-presentation.mp4)
+[![Watch the 60-second film](assets/film.png)](https://github.com/GatienBoquet/vein/blob/downloads/vein-presentation.mp4)
 
 ## Install
 
@@ -14,7 +14,7 @@ Linux on x86-64 with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35), a
 curl -fsSL https://raw.githubusercontent.com/GatienBoquet/vein/main/install.sh | sh
 ```
 
-It puts `vein` in `~/.local/bin` after checking the download against its checksum, and changes nothing else. Or take the archive from the [releases](https://github.com/GatienBoquet/vein/releases). There is no build for macOS or ARM yet.
+It puts `vein` in `~/.local/bin` after checking the download against its checksum, and changes nothing else. Or take the archive from the [downloads](https://github.com/GatienBoquet/vein/tree/downloads) branch. There is no build for macOS or ARM yet.
 
 ## Start
 

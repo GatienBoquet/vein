@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Vein into ~/.local/bin, or into the folder in VEIN_BIN.
 set -eu
-base=https://github.com/GatienBoquet/vein/releases/latest/download
+base=https://raw.githubusercontent.com/GatienBoquet/vein/downloads
 name=vein-linux-x86_64.tar.gz
 bin=${VEIN_BIN:-$HOME/.local/bin}
 
