@@ -1,0 +1,75 @@
+namespace vein
+
+priv fn settings_error(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cfg")?
+    std.sys.write_text("/cfg/settings.json", text)?
+    try { let _ = Settings.load("/cfg")?; "" } catch { ChatError { message, .. } => message }
+}
+
+test "settings come back, and no file means the defaults" {
+    provide { std.sys.MemFs } {
+        assert Settings.load("/new/cfg")?.auto_compact
+        let s = Settings { model: "a \"b\"\n", base_url: "http://x/v1", chatgpt: true, thinking: "xhigh", window: 200000, auto_compact: false }
+        s.save("/new/cfg")?
+        let got = Settings.load("/new/cfg")?
+        assert got.model == s.model && got.base_url == s.base_url && got.chatgpt && got.thinking == "xhigh" && got.window == 200000 && !got.auto_compact
+        Settings {}.save("/new/cfg")?
+        assert Settings.load("/new/cfg")?.model == "" && Settings.load("/new/cfg")?.auto_compact
+    }
+}
+
+test "saving keeps what this version does not know" {
+    provide { std.sys.MemFs } {
+        assert settings_error("{\"theme\": {\"a\": [1, 2.50, null]}, \"model\": \"old\", \"n\": 12345678901234567890123, \"é\\u0041\": \"x\"}")? == ""
+        let s = Settings.load("/cfg")?
+        s.model = "new"
+        s.save("/cfg")?
+        let text = std.sys.Fs.read_text("/cfg/settings.json")?
+        let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        assert text.contains("12345678901234567890123") && text.contains("2.50") && !text.contains("window")
+        assert c.field("model")?.as_str()? == "new" && c.field("theme")?.field("a")?.index(0)?.as_u64()? == 1 && c.field("éA")?.as_str()? == "x"
+        s.save("/cfg")?
+        assert std.sys.Fs.read_text("/cfg/settings.json")? == text
+    }
+}
+
+test "a wrong value is named" {
+    provide { std.sys.MemFs } {
+        for (key, value) in [("model", "1"), ("base_url", "null"), ("chatgpt", "\"yes\""), ("thinking", "\"huge\""), ("thinking", "3"), ("window", "-1"), ("window", "1.5"), ("auto_compact", "0")] {
+            let e = settings_error("{\"$key\": $value}")?
+            assert e.contains("/cfg/settings.json") && e.contains("\"$key\"")
+        }
+        for level in THINKING { assert settings_error("{\"thinking\": \"$level\"}")? == "" }
+    }
+}
+
+test "damaged files are refused and never overwritten" {
+    provide { std.sys.MemFs } {
+        for text in ["", "[]", "{\"model\": \"a\"", "{\"model\": \"a\",}", "{} x", "{\"a\": tru}", "nul"] {
+            assert settings_error(text)?.contains("/cfg/settings.json is not a valid JSON object")
+            assert (try Settings {}.save("/cfg")).is_err()
+            assert std.sys.Fs.read_text("/cfg/settings.json")? == text
+        }
+        assert settings_error("{\n\"a\": 1,\n\"b\" 2}")?.contains("line 3")
+        assert settings_error("{}")? == ""
+        assert (try Settings { thinking: "huge" }.save("/cfg")).is_err()
+    }
+}
+
+test "the file is private, and a link to it stays a link" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("vein-settings")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "a/b")
+        Settings { model: "m" }.save(dir)?
+        let path = std.path.join(dir, "settings.json")
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.list(dir)?.len() == 1
+        let kept = std.path.join(t.path(), "kept.json")
+        std.sys.Fs.rename(path, kept)?
+        std.sys.Fs.symlink(kept, path)?
+        Settings { model: "n" }.save(dir)?
+        assert std.sys.Fs.stat(path)?.kind is .Symlink && std.sys.Fs.read_text(kept)?.contains("\"n\"")
+        assert std.sys.Fs.stat(kept)?.mode & 0o777 == 0o600
+    }
+}

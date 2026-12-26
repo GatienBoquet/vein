@@ -1,0 +1,95 @@
+namespace vein
+
+priv fn mouse(mut s: Screen, kind: u8, col: u32, row: u32) -> Vec<Do> { s.on(terminal.Event.Mouse { kind, button: 0, col, row, mods: 0 }, []) }
+
+/// The text that the screen asked to copy, empty when it asked for nothing.
+priv fn to_clip(out: Vec<Do>) -> str {
+    for d in out { if d is .Aid(aid) { if aid is .Copy(text) { return text.clone() } } }
+    ""
+}
+
+priv fn asks_pause(out: Vec<Do>) -> bool { out.any({ d => d is .Aid { aid: .Pause } }) }
+
+priv fn small_talk(answer: str) -> Screen {
+    let s = fresh()
+    let _ = s.update(Msg.Agent { event: Event.User { text: "hello", images: 0 } })
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: answer.clone() } })
+    let _ = seen(mut s)
+    s
+}
+
+test "dragging over text copies it, in either direction" {
+    let s = small_talk("first line é\n\nsecond line")
+    // Row 0 is the prompt, 2 the first paragraph, 4 the second; everything is set in by one cell.
+    assert mouse(mut s, terminal.MOUSE_PRESS, 7, 2).len() == 0
+    let _ = mouse(mut s, terminal.MOUSE_DRAG, 6, 4)
+    assert to_clip(mouse(mut s, terminal.MOUSE_RELEASE, 6, 4)) == "line é\n\nsecond"
+    let _ = mouse(mut s, terminal.MOUSE_PRESS, 6, 4)
+    let _ = mouse(mut s, terminal.MOUSE_DRAG, 7, 2)
+    assert to_clip(mouse(mut s, terminal.MOUSE_RELEASE, 7, 2)) == "line é\n\nsecond"
+    let _ = s.update(Msg.Copied { terminal: "" })
+    assert seen(mut s).contains("Copied 3 lines.")
+}
+
+test "a click copies nothing, and a key takes the mark away" {
+    let s = small_talk("some words")
+    let _ = mouse(mut s, terminal.MOUSE_PRESS, 3, 2)
+    let _ = mouse(mut s, terminal.MOUSE_DRAG, 3, 2)
+    assert to_clip(mouse(mut s, terminal.MOUSE_RELEASE, 3, 2)) == ""
+    let _ = mouse(mut s, terminal.MOUSE_PRESS, 1, 2)
+    let _ = mouse(mut s, terminal.MOUSE_DRAG, 4, 2)
+    assert to_clip(mouse(mut s, terminal.MOUSE_RELEASE, 4, 2)) == "some"
+    assert to_clip(pressed(mut s, 'c', terminal.MOD_CTRL)) == "some"
+    let _ = pressed(mut s, 'x', 0)
+    assert pressed(mut s, 'c', terminal.MOD_CTRL).len() == 0 && s.input.is_empty()
+}
+
+test "a wrapped paragraph is copied as one line, and code without the margin" {
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+    let s = small_talk("$long\n\n```\nif x:\n    y()\n```")
+    let _ = mouse(mut s, terminal.MOUSE_PRESS, 1, 2)
+    let _ = mouse(mut s, terminal.MOUSE_DRAG, 58, 8)
+    let text = to_clip(mouse(mut s, terminal.MOUSE_RELEASE, 58, 8))
+    assert text == "$long\n\nif x:\n    y()"
+}
+
+test "the view moves on while the mouse is held at the top" {
+    let s = small_talk("")
+    let lines = ""
+    for i in 0..100 { lines.push("line $i\n\n") }
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: lines } })
+    let _ = seen(mut s)
+    let _ = mouse(mut s, terminal.MOUSE_PRESS, 7, 8)
+    assert asks_pause(mouse(mut s, terminal.MOUSE_DRAG, 1, 0))
+    // One pause at a time, however much the mouse moves.
+    assert !asks_pause(mouse(mut s, terminal.MOUSE_DRAG, 2, 0))
+    let steps: u64 = 0
+    while asks_pause(s.update(Msg.Nudge)) && steps < 1000 { steps += 1 }
+    assert steps > 10 && steps < 200
+    let text = to_clip(mouse(mut s, terminal.MOUSE_RELEASE, 1, 0))
+    assert text.contains("line 0\n") && text.contains("line 90\n")
+    // Let go: a pause that ends now moves nothing.
+    let top = first_line(seen(mut s))
+    assert s.update(Msg.Nudge).len() == 0 && first_line(seen(mut s)) == top
+}
+
+test "copy all takes calls, results and errors in full" {
+    let s = small_talk("**done**")
+    let _ = s.update(Msg.Agent { event: Event.ToolStart { id: "1", name: "bash", args: "{\"command\":\"rg x\"}" } })
+    let out = ""
+    for i in 0..40 { out.push("row $i\n") }
+    let _ = s.update(Msg.Agent { event: Event.ToolEnd { id: "1", text: "${out}rg: command not found", is_error: true } })
+    let text = to_clip(typed(mut s, "/copy all"))
+    assert text.starts_with("> hello\n\n**done**\n\n● bash rg x (failed)\nrow 0\nrow 1\n")
+    assert text.ends_with("rg: command not found")
+    assert typed(mut s, "/copy everything").len() == 0
+}
+
+test "wide characters are marked whole" {
+    let line = Line { segs: [seg("a漢b", .Text)], back: .None }
+    let parts = line.parted(1, 2)
+    assert parts.len() == 3 && parts[1].0.text == "漢" && parts[1].1
+    let text = ""
+    line.take(mut text, 2, 9, true)
+    assert text == "b"
+}

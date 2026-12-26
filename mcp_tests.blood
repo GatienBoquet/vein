@@ -1,0 +1,111 @@
+namespace vein
+
+priv fn read_config(files: Vec<str>) -> McpConfig {
+    let c = McpConfig { servers: [], problems: [] }
+    for i in 0..files.len() { c.add(files[i], "file$i") }
+    c.resolve([("HOME", "/home/me"), ("KEY", "k1"), ("EMPTY", "")])
+    c
+}
+
+test "servers are read with their variables filled in" {
+    let c = read_config([r#"{"mcpServers":{
+        "files":{"command":"~/bin/files","args":["-y","${KEY}"],"env":{"TOKEN":"${KEY}","PORT":8080,"KEY":"mine"},"cwd":"~/x","timeout":5},
+        "docs":{"type":"http","url":"https://${HOST:-example.com}/mcp","headers":{"Authorization":"Bearer ${KEY}"}}}}"#])
+    assert c.problems.len() == 0 && c.servers.len() == 2
+    let files = c.servers[0].clone()
+    assert files.command == "/home/me/bin/files" && files.args[1] == "k1" && files.cwd == "/home/me/x" && files.timeout == 5
+    assert std.text.join(files.env, " ") == "HOME=/home/me EMPTY= TOKEN=k1 PORT=8080 KEY=mine"
+    assert c.servers[1].url == "https://example.com/mcp" && c.servers[1].headers[0].1 == "Bearer k1" && c.servers[1].timeout == 60
+}
+
+test "a bad entry is named and leaves the others alone" {
+    let c = read_config([r#"{"mcpServers":{
+        "a":{"command":["x"]},"b":{"args":[]},"c":{"command":"x","url":"http://y"},"d":{"type":"sse","url":"http://y"},
+        "e":7,"f":{"command":"x","timeout":-1},"g":{"url":"ftp://y"},"h":{"command":"${NOPE}"},"i":{"command":"x","args":"y"},
+        "off":{"command":"${NOPE}","enabled":false},"good":{"command":"x"}}}"#])
+    assert c.servers.len() == 2 && c.servers[0].name == "off" && c.servers[1].name == "good"
+    assert c.problems.len() == 9
+    assert c.problems.any { p => p == "h: the environment variable NOPE is not set." }
+    assert c.problems.any { p => p == "a in file0: `command` has to be a string." }
+    assert read_config([r#"{"mcpServers":{"a":{"command":"x"}}, oops}"#]).problems[0].contains("not valid JSON")
+    assert read_config([r#"{"mcpServers":[]}"#]).problems.len() == 1
+    assert read_config(["{}"]).problems.len() == 0
+}
+
+test "the project's file replaces and switches servers" {
+    let user = r#"{"mcpServers":{"a":{"command":"one"},"b":{"command":"two"}}}"#
+    let c = read_config([user, r#"{"mcpServers":{"a":{"enabled":false},"b":{"command":"three"}}}"#])
+    assert !c.servers[0].enabled && c.servers[0].command == "one" && c.servers[1].command == "three"
+}
+
+test "the project's file is read only in a trusted folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/.vein")?
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.write_text("/p/.vein/mcp.json", r#"{"mcpServers":{"a":{"command":"x"}}}"#)?
+        assert load_mcp("/c", "/p", false, []).servers.len() == 0
+        assert load_mcp("/c", "/p", true, []).servers.len() == 1
+    }
+}
+
+test "messages of every kind are told apart, and junk is none" {
+    assert read_messages(b"hello").len() == 0
+    assert read_messages(b"{\"id\":1").len() == 0
+    assert read_messages(b"{\"id\":\"x\",\"result\":{}}").len() == 0
+    assert read_messages(b"{\"id\":3,\"result\":{\"a\":1}}")[0] is .Answer { id: 3, .. }
+    assert read_messages(b"{\"id\":null,\"error\":{\"code\":1,\"message\":\"no\"}}")[0] is .Refusal { id: 0, .. }
+    assert read_messages(b"{\"id\":\"q\",\"method\":\"ping\"}")[0] is .Ask { .. }
+    assert read_messages(b"[{\"method\":\"n\"},{\"id\":1,\"result\":null}]").len() == 2
+    assert answer_ask("\"q\"", "ping") == r#"{"jsonrpc":"2.0","id":"q","result":{}}"#
+    assert answer_ask("7", "roots/list").contains("-32601")
+}
+
+test "tool names are safe, short and unlike each other" {
+    assert tool_name("my server", "get.thing", []) == "mcp__my_server__get_thing"
+    let long = tool_name("s", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", [])
+    assert long.len() == 64
+    let next = tool_name("s", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", [long])
+    assert next.len() == 64 && next.ends_with("_2")
+    assert tool_name("a", "é", ["mcp__a___"]) == "mcp__a____2"
+}
+
+test "schemas always have properties" {
+    let tools: Vec<McpTool> = []
+    let next = read_tools(r#"{"tools":[{"name":"a","inputSchema":{"type":"object"}},{"name":"b","description":"B"},{"name":"c","inputSchema":{}},{}],"nextCursor":"n"}"#, mut tools)?
+    assert next == "n" && tools.len() == 3
+    assert tools[0].schema == r#"{"properties":{},"type":"object"}"#
+    assert tools[2].schema == r#"{"type":"object","properties":{}}"#
+    assert mcp_spec("x", tools[1]) == r#"{"name":"x","description":"B","parameters":{"type":"object","properties":{}}}"#
+}
+
+test "arguments are checked and kept on one line" {
+    assert call_params("t", "{\n\"a\": 1\n}")? == r#"{"name":"t","arguments":{ "a": 1 }}"#
+    assert call_params("t", "")? == r#"{"name":"t","arguments":{}}"#
+    assert (try call_params("t", "[1]")).is_err() && (try call_params("t", "{} {}")).is_err()
+}
+
+test "a picture no model takes becomes a line of text" {
+    let out = read_result(r#"{"content":[{"type":"image","data":"PHN2Zy8+","mimeType":"image/svg+xml"},{"type":"image","data":"?","mimeType":"image/png"},{"type":"image","mimeType":"image/png"}]}"#)?
+    assert out.images.len() == 0 && out.text.lines().len() == 3 && out.text.contains("image/svg+xml")
+}
+
+test "results become text and images" {
+    let out = read_result(r#"{"content":[{"type":"text","text":"a"},{"type":"image","data":"iVBORw0KGgoA","mimeType":"image/gif"},{"type":"resource","resource":{"uri":"u","blob":"iVBORw0KGgoA","mimeType":"image/png"}}],"structuredContent":{"b":1}}"#)?
+    assert out.text == "a" && out.images.len() == 2 && out.images[1].name == "u" && out.images[0].mime == "image/png" && !out.is_error
+    assert read_result(r#"{"structuredContent":{"b":1},"isError":true}"#)?.text == r#"{"b":1}"#
+    assert read_result("{}")?.text == "(no output)"
+}
+
+test "events are put together from any pieces" {
+    let e = McpEvents.new()
+    assert e.feed(b"id: 7\r\nretry: 5\r\nda").len() == 0
+    assert e.feed(b"ta: a\r\ndata:b\r\n").len() == 0
+    let got = e.feed(b"\r\n: ping\n\ndata: c\n\n")
+    assert got.len() == 2 && got[0].to_str()? == "a\nb" && got[1].to_str()? == "c"
+    assert e.last_id == "7" && e.retry == 5 && e.held() == 0
+}
+
+test "a missing token is explained" {
+    assert http_advice(401, "", "").contains("Bearer $${MY_TOKEN}")
+    assert http_advice(307, "/x", "").contains("/x")
+}

@@ -1,0 +1,297 @@
+/// The four tools the model can call, and how each one runs.
+namespace vein
+
+/// What a tool hands back to the model.
+pub struct ToolOut {
+    pub text: str
+    pub is_error: bool = false
+    pub images: Vec<Image> = []
+}
+
+priv fn failed(text: str) -> ToolOut { ToolOut { text: text.clone(), is_error: true } }
+
+/// What the model is told about each tool; each API wraps these in its own way.
+pub const TOOL_SPECS: [str; 4] = [
+    r#"{"name":"read","description":"Return the text of a file, or show a picture (PNG, JPEG, GIF, WebP). Long files are cut at 2000 lines or 50KB; pass offset and limit to page through the rest.","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"File to read, absolute or relative to the working directory"},"offset":{"type":"number","description":"First line to return, counting from 1"},"limit":{"type":"number","description":"How many lines to return"}}}}"#,
+    r#"{"name":"bash","description":"Run a bash command in the working directory and return stdout and stderr together. Only the last 2000 lines or 50KB are returned, without colours.","parameters":{"type":"object","required":["command"],"properties":{"command":{"type":"string","description":"The command line"},"timeout":{"type":"number","description":"Seconds before the command is killed; no limit when omitted"}}}}"#,
+    r#"{"name":"edit","description":"Replace exact pieces of text in one file. Every oldText is looked up in the file as it was before the call, has to occur exactly once, and may not overlap another.","parameters":{"type":"object","required":["path","edits"],"properties":{"path":{"type":"string","description":"File to change"},"edits":{"type":"array","description":"The replacements to make together","items":{"type":"object","required":["oldText","newText"],"properties":{"oldText":{"type":"string","description":"Text to find, copied exactly"},"newText":{"type":"string","description":"Text to put in its place"}}}}}}}"#,
+    r#"{"name":"write","description":"Create a file or replace all of its content. Missing parent directories are created.","parameters":{"type":"object","required":["path","content"],"properties":{"path":{"type":"string","description":"File to write"},"content":{"type":"string","description":"The complete new content"}}}}"#,
+]
+
+/// Runs tool `name` with the JSON text the model sent. Anything that goes wrong comes back as an
+/// error result, so the model can react to it.
+pub fn run_tool(name: str, args: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let bytes = std.bytes.of_str(if args.len() == 0 { "{}" } else { args })
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        match name {
+            "read" => tool_read(c.field("path")?.as_str()?, c.opt_f64("offset")?, c.opt_f64("limit")?)
+            "bash" => tool_bash(c.field("command")?.as_str()?, c.opt_f64("timeout")?)
+            "edit" => tool_edit(c.field("path")?.as_str()?, read_edits(c)?)
+            "write" => tool_write(c.field("path")?.as_str()?, c.field("content")?.as_str()?)
+            _ => failed("There is no tool named $name.")
+        }
+    } catch {
+        std.json.Bad { .. } => failed("The arguments for $name are not valid: $args")
+    }
+}
+
+priv fn read_edits(c: std.json.Cursor) -> Vec<Edit> fails { std.json.Bad } {
+    let out: Vec<Edit> = []
+    let list = c.field("edits")?
+    while list.next_elem()? is .Some(e) {
+        out.push(Edit { old: e.field("oldText")?.as_str()?, new: e.field("newText")?.as_str()? })
+    }
+    out
+}
+
+pub fn io_message(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "${e.path}: no such file or directory"
+        .Denied => "${e.path}: permission denied"
+        _ => "${e.path}: ${e.kind}"
+    }
+}
+
+priv fn tool_read(path: str, offset: Option<f64>, limit: Option<f64>) -> ToolOut needs { std.sys.Fs } {
+    let first: u64 = match offset { .Some(n) => std.num.max(n.to_u64(), 1), .None => 1 }
+    let seen = try { scan_file(path, first)? } catch { e => { return failed(e.message) } }
+    if seen.picture is .Some(raw) {
+        let picture = try { picture_of(raw.view_of(), path)? } catch { e => { return failed(e.message) } }
+        if picture is .Some(image) {
+            return ToolOut { text: "[Picture $path, ${image.mime}, ${(raw.len() + 1023) / 1024} KB]", images: [image] }
+        }
+    }
+    let total = seen.total
+    if first > 1 && first > total { return failed("$path has $total lines, so offset $first is past its end.") }
+    let part = std.text.from_utf8_lossy(seen.part.view_of())
+    if limit is .Some(n) { part = part[0..lines_end(part, std.num.max(n.to_u64(), 1))].clone() }
+    let cut = keep_head(part, MAX_LINES, MAX_BYTES)
+    if cut.truncated && cut.kept_lines == 0 {
+        return ToolOut { text: "[Line $first of $path is longer than $MAX_BYTES bytes. Use bash to read part of it.]" }
+    }
+    let last = first + cut.kept_lines
+    let out = cut.text.clone()
+    if last <= total && (cut.truncated || limit.is_some()) {
+        out.push("\n\n[Lines $first-${last - 1} of $total. Continue with offset=$last.]")
+    }
+    ToolOut { text: out }
+}
+
+/// What one pass over a file found.
+priv struct FileScan {
+    /// All of the file, when it starts like a picture.
+    picture: Option<Vec<u8>> = .None
+    /// The bytes from the first line asked for on, as many as `read` can show.
+    part: std.bytes.Bytes
+    /// Lines in the whole file, counted as `count_lines` does.
+    total: u64 = 0
+}
+
+/// What `scan_file` holds of the file at a time.
+const SCAN_CHUNK: u64 = 262144
+
+/// A little more than `read` returns, so that `keep_head` sees whether there was more, even where a
+/// character is cut at the end. Bytes that are not UTF-8 only grow when they are made text.
+const SCAN_PART: u64 = MAX_BYTES + 8
+
+/// Goes through an ordinary file once, in pieces: a long log costs no memory, and only the part
+/// from line `first` on is kept.
+priv fn scan_file(path: str, first: u64) -> FileScan needs { std.sys.Fs } fails { ChatError } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        check_plain(std.sys.Fs.stat_fd(fd)?, path, MAX_READ)?
+        let scan = FileScan { part: std.bytes.Bytes.new() }
+        let piece = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let breaks: u64 = 0
+        let ended = true
+        while std.sys.Fs.read_at(fd, at, SCAN_CHUNK, mut piece)? > 0 {
+            if at == 0 && image_kind(piece.view_of()).is_some() {
+                scan.picture = .Some(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_fd(fd, MAX_READ)?))
+                break
+            }
+            at += piece.len()
+            // It grew while it was read.
+            if at > MAX_READ { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+            let here = std.bytes.count_byte(piece.view_of(), '\n')
+            if breaks + here + 1 >= first && scan.part.len() < SCAN_PART {
+                let from = if breaks + 1 >= first { 0 } else { nth_break(piece.view_of(), first - 1 - breaks) }
+                scan.part.push_bytes(piece.view_of()[from..std.num.min(piece.len(), from + SCAN_PART - scan.part.len())])
+            }
+            breaks += here
+            ended = piece.byte(piece.len() - 1) == '\n'
+            piece.clear()
+        }
+        scan.total = if ended { breaks } else { breaks + 1 }
+        scan
+    } catch {
+        std.sys.IoError { kind, .. } => fail ChatError { message: io_message(std.sys.IoError { kind, path: path.clone() }) }
+        ChatError { message, .. } => fail ChatError { message }
+    }
+}
+
+/// Where the text after line break number `n` (from 1) starts, or the end when there are fewer.
+priv fn nth_break(d: [u8], n: u64) -> u64 {
+    let left = n
+    let i: u64 = 0
+    while left > 0 && i < d.len {
+        i = std.bytes.find_byte(d, i, d.len, '\n')
+        if i < d.len { i += 1 }
+        left -= 1
+    }
+    i
+}
+
+/// Where the first `n` lines of `s` end.
+priv fn lines_end(s: str, n: u64) -> u64 {
+    let bytes: [u8] = s
+    nth_break(bytes, n)
+}
+
+priv fn tool_write(path: str, content: str) -> ToolOut needs { std.sys.Fs } {
+    try {
+        let dir = std.path.parent(path) ?? ""
+        if dir.len() > 0 && !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, content)?
+        ToolOut { text: "Wrote ${content.len()} bytes to $path." }
+    } catch { e => failed(io_message(e)) }
+}
+
+/// The largest file `edit` opens; it keeps several copies in memory.
+const MAX_EDIT: u64 = 33554432
+
+priv fn tool_edit(path: str, edits: Vec<Edit>) -> ToolOut needs { std.sys.Fs } {
+    try {
+        let old = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(read_plain(path, MAX_EDIT)?))?
+        std.sys.write_text(path, apply_edits(old, edits)?)?
+        ToolOut { text: "Made ${edits.len()} replacement(s) in $path." }
+    } catch {
+        std.sys.IoError { kind, path } => failed(io_message(std.sys.IoError { kind, path }))
+        ChatError { message, .. } => failed(message)
+        std.Malformed { .. } => failed("$path is not UTF-8 text.")
+        EditError.NoEdits => failed(EditError.NoEdits.message(path))
+        EditError.EmptyOld(index) => failed(EditError.EmptyOld(index).message(path))
+        EditError.Missing(index) => failed(EditError.Missing(index).message(path))
+        EditError.Ambiguous { index, count } => failed(EditError.Ambiguous { index, count }.message(path))
+        EditError.Overlap(index) => failed(EditError.Overlap(index).message(path))
+        EditError.NoChange => failed(EditError.NoChange.message(path))
+    }
+}
+
+/// Output kept while a command runs; only its end is ever returned.
+const KEEP: u64 = 4194304
+
+/// Runs a command in a session of its own: it can't read the user's keys, and stopping it stops
+/// everything it started. What it wrote until then is kept, as that is what the model needs to
+/// see. A process it left in the background goes on.
+/// Output as it stands on a terminal in the end: without colours and other codes for it, and without
+/// what a progress line showed before it was written over. The model would read all of that again
+/// with every later call, and can make nothing of it.
+pub fn plain_output(text: str) -> str {
+    if !text.contains("\u{1b}") && !text.contains("\r") { return text.clone() }
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let line: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        i += 1
+        if c == 0x1b {
+            i = after_code(text, i)
+        } else if c == '\r' {
+            let ends = i
+            while ends < n && text.byte(ends) == '\r' { ends += 1 }
+            if ends < n && text.byte(ends) != '\n' { b.truncate(line) }
+            i = ends
+        } else {
+            b.push_byte(c)
+            if c == '\n' { line = b.len() }
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Where the terminal code ends whose escape character stands before `i`.
+priv fn after_code(text: str, i: u64) -> u64 {
+    let n = text.len()
+    if i >= n { return n }
+    let kind = text.byte(i)
+    let at = i + 1
+    if kind == '[' {
+        while at < n && text.byte(at) >= 0x20 && text.byte(at) < 0x40 { at += 1 }
+        return if at < n && text.byte(at) >= 0x40 && text.byte(at) < 0x7f { at + 1 } else { at }
+    }
+    if kind == ']' {
+        // Titles and links; one that never ends is not a code.
+        while at < n && text.byte(at) != 0x07 && text.byte(at) != 0x1b && text.byte(at) != '\n' { at += 1 }
+        if at < n && text.byte(at) == 0x07 { return at + 1 }
+        return if at + 1 < n && text.byte(at) == 0x1b && text.byte(at + 1) == '\\' { at + 2 } else { at }
+    }
+    if kind >= 0x20 && kind < 0x30 {
+        while at < n && text.byte(at) >= 0x20 && text.byte(at) < 0x30 { at += 1 }
+        return std.num.min(at + 1, n)
+    }
+    if kind >= 0x30 && kind < 0x7f { at } else { i }
+}
+
+priv fn tool_bash(command: str, timeout: Option<f64>) -> ToolOut needs { std.sys.Process, std.sys.Clock } {
+    let secs = timeout ?? 0.0
+    if timeout.is_some() && (!(secs > 0.0) || secs > 2147483.0) { return failed("timeout must be between 0 and 2147483 seconds.") }
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", command.clone()]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => { return failed(io_message(e)) } }
+    let start = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let open = true
+    let why = ""
+    let status: Option<std.sys.Exit> = .None
+    while status.is_none() {
+        let quiet = true
+        if open {
+            match try child.read_stdout_within(mut out, 50000000) {
+                .Ok(n) => {
+                    quiet = false
+                    open = n > 0
+                }
+                .Err(e) => { open = e.kind is .TimedOut || std.tasks.scope_cancelled() }
+            }
+            if out.len() > 2 * KEEP {
+                let end = std.bytes.Bytes.with_capacity(3 * KEEP)
+                end.push_bytes(out.view_of()[out.len() - KEEP..out.len()])
+                out = end
+            }
+        }
+        if std.tasks.scope_cancelled() { why = "Interrupted by the user." }
+        if secs > 0.0 && std.sys.Clock.now() - start > (secs * 1000000000.0).to_u64() { why = "Killed after $secs seconds." }
+        if why.len() > 0 { break }
+        if quiet { status = child.wait_within(if open { 0 } else { 50000000 }) ?? .None }
+    }
+    let text = plain_output(std.text.from_utf8_lossy(out.view_of()))
+    let .Some(exit) = status else {
+        std.sys.IoChild.abort(move child)
+        return failed("${keep_tail(text, MAX_LINES, MAX_BYTES).text.trim_end()}\n\n[$why]")
+    }
+    let left = std.sys.IoChild.detach(move child)
+    match move left {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+    finish_bash(std.sys.Output { status: exit, stdout: text, stderr: "" })
+}
+
+priv fn finish_bash(out: std.sys.Output) -> ToolOut {
+    let cut = keep_tail(out.stdout, MAX_LINES, MAX_BYTES)
+    let text = if out.stdout.len() == 0 { "(no output)" } else { cut.text.clone() }
+    if cut.truncated { text.push("\n\n[Last ${cut.kept_lines} of ${cut.total_lines} lines.]") }
+    match out.status {
+        .Code(code) => if code == 0 { ToolOut { text } } else { failed("$text\n\n[Exit code $code]") }
+        .Signal(number) => failed("$text\n\n[Killed by signal $number]")
+        .Unknown => failed("$text\n\n[Ended without an exit code]")
+    }
+}

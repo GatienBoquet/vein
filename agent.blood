@@ -1,0 +1,463 @@
+/// The agent loop. It draws nothing itself: every step is an `Event` for whoever runs it.
+namespace vein
+
+pub enum Event {
+    /// A prompt from a replayed session, or one that joins a running task. A prompt that starts a
+    /// task is already on screen.
+    User { text: str, images: u64 }
+    Turn
+    Text { delta: str }
+    Reply { text: str, finish: str, calls: u64, input: u64, cached: u64, output: u64 }
+    /// The server searches the web. What it did follows as a call of `WEB_SEARCH`.
+    Searching
+    /// `model` reviews the call that started last, or has done so when empty.
+    Reviewing { model: str }
+    ToolStart { id: str, name: str, args: str }
+    ToolEnd { id: str, text: str, is_error: bool }
+    Retry { message: str }
+    /// Something the user should know that stops nothing.
+    Note { message: str }
+    /// The older part of the conversation is being summarised.
+    Compacting
+    /// It was replaced by `summary`. The numbers are estimated tokens.
+    Compacted { summary: str, before: u64, after: u64 }
+}
+
+/// The name under which searches of the server are told of.
+pub const WEB_SEARCH: str = "web_search"
+
+/// What `allow` says to a call.
+pub enum Word { Yes, No { why: str }, Review }
+
+pub struct Agent {
+    pub model: Model
+    pub system: str
+    pub history: History
+    pub session: Session
+    pub max_turns: u64 = 0
+    pub hub: Hub
+    pub auto_compact: bool = true
+    /// The model that reviews calls, empty for Vein's choice, and the folder the work is in.
+    pub reviewer: str = ""
+    pub cwd: str = ""
+}
+
+pub const RETRIES: u64 = 3
+const STOPPED: str = "Interrupted by the user."
+
+/// How a command the user ran is told to the model.
+const RAN: str = "I ran this command myself:\n\n"
+const PRINTED: str = "\n\nIt printed:\n\n"
+
+/// The command and its output in a message that tells of one, for showing it as it was typed.
+pub fn read_shell_note(text: str) -> Option<(str, str)> {
+    if !text.starts_with(RAN) { return .None }
+    let end = (try text.find(PRINTED)).ok()?
+    .Some((text[RAN.len()..end].clone(), text[end + PRINTED.len()..].clone()))
+}
+
+const FULL: str = "The conversation no longer fits what the model can take in."
+/// Stands in front of pictures that came out of tools, as tool results only hold text.
+pub const TOOL_PICTURES: str = "[Pictures from the tool results above.]"
+
+priv fn Agent.remember(mut a: Agent, message: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    a.history.add_as(a.session.next_id(), message.view_of())
+    a.session.save(message.view_of())?
+}
+
+/// Estimated tokens of the next request.
+pub fn Agent.context(a: Agent) -> u64 { a.history.tokens(overhead(a.system, a.hub.specs)) }
+
+/// Lets the model know about a command the user ran on their own and what it printed.
+pub fn Agent.note_command(mut a: Agent, command: str, output: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let cut = keep_tail(output, MAX_LINES, MAX_BYTES)
+    let text = "$RAN$command$PRINTED${if output.len() == 0 { "(no output)" } else { cut.text }}"
+    if cut.truncated { text.push("\n\n[Last ${cut.kept_lines} of ${cut.total_lines} lines.]") }
+    a.remember(user_message(a.model.in_items(), Input.of(text)))?
+}
+
+/// Summarises all but the recent part of the conversation now. `focus` is what to pay attention
+/// to. When it fails, the conversation is as it was.
+pub fn Agent.compact(mut a: Agent, focus: str, say: Event -> ())
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError, std.sys.IoError } {
+    if !a.shorten(focus, Sizes.of(a.model.window), say)? {
+        fail ChatError { message: "There is nothing to summarise yet: the conversation is still short." }
+    }
+}
+
+/// Puts a summary in place of the older part. The answer is false when there is no older part.
+priv fn Agent.shorten(mut a: Agent, focus: str, sizes: Sizes, say: Event -> ()) -> bool
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError, std.sys.IoError } {
+    let cut = a.history.older(sizes.keep, sizes.most)
+    if cut == 0 { return false }
+    say(Event.Compacting)
+    let before = a.context()
+    let summary = a.summarise(cut, focus, sizes, say)?
+    let next = a.history.shortened(cut, summary)
+    let after = next.tokens(overhead(a.system, a.hub.specs))
+    a.session.save_compaction(summary, a.history.id_at(cut), before, after)?
+    a.history = next
+    say(Event.Compacted { summary, before, after })
+    true
+}
+
+/// How often a summary is asked for: again with less when it did not fit, or when the model did
+/// something else.
+const SUMMARY_TRIES: u64 = 4
+
+priv fn Agent.summarise(a: Agent, cut: u64, focus: str, sizes: Sizes, say: Event -> ()) -> str
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    let record = transcript(a.history, cut)
+    let used = overhead(SUMMARISER, []) + 500
+    // Three bytes a token rather than four, as code and logs take more tokens than prose.
+    let budget = std.num.max(sizes.room - std.num.min(used, sizes.room), 1000) * 3
+    let strayed = false
+    for _ in 0..SUMMARY_TRIES {
+        let ask = History.new()
+        ask.add(text_message("user", summary_prompt(a.history.summary, record, focus, budget)).view_of())
+        let partial = ""
+        let quiet = a.model.clone()
+        if quiet.tools == .Web { quiet.tools = .Own }
+        let got = try call_model(quiet, SUMMARISER, ask, [], { e => if e is .Retry { .. } { say(e) } }, mut partial)
+        if std.tasks.scope_cancelled() { fail ChatError { message: STOPPED.clone() } }
+        match move got {
+            .Ok(r) => {
+                let text = std.text.from_utf8_lossy(r.text.view_of()).trim().clone()
+                // A few words before a call are not a summary; one with headings is.
+                if text.len() > 0 && (r.calls.len() == 0 || text.contains("## ")) { return text }
+                if strayed { break }
+                strayed = true
+            }
+            .Err(e) => {
+                if !e.overflow { fail ChatError { message: e.message.clone() } }
+                budget /= 2
+            }
+        }
+    }
+    fail ChatError { message: if strayed { "The model did not write a summary." } else { "Even a shortened record of the conversation does not fit the model." } }
+}
+
+/// Gives the conversation its name for the server: that of its session, which it keeps when it is
+/// opened again.
+priv fn Agent.name_thread(mut a: Agent) needs { std.sys.Clock, std.sys.Random } {
+    if a.session.path.len() > 0 {
+        a.model.thread = a.session.id.clone()
+    } else if a.model.thread.len() == 0 {
+        a.model.thread = try { std.Uuid.v7()?.text() } catch { _ => "${std.sys.Clock.wall().ns}" }
+    }
+}
+
+/// Runs one prompt until the model answers without calling a tool. `allow` decides whether a call
+/// may run. When it leaves that to the reviewer, it is asked again if that one has a doubt. `more` gives the messages the user sent meanwhile; it is asked only when the model
+/// will see them, so what it was not asked for stays with the caller. Cancelling the task scope
+/// stops it at any point and leaves a history that a server still accepts: what was said so far,
+/// and a result for every call.
+pub fn Agent.prompt(mut a: Agent, input: Input, say: Event -> (), allow: (str, str, Option<str>) -> Word, more: () -> Vec<Input>)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ChatError, std.sys.IoError } {
+    let plan = a.model.in_items()
+    a.name_thread()
+    a.remember(user_message(plan, input))?
+    let used = overhead(a.system, a.hub.specs)
+    let turn: u64 = 0
+    let compact = a.auto_compact
+    while true {
+        if compact { compact = a.make_room(say)? }
+        turn += 1
+        say(Event.Turn)
+        let partial = ""
+        let got: Result<Reply, ChatError> = try { .Ok(a.answer(say, mut partial)?) } catch {
+            ChatError { message, retry, overflow } => .Err(ChatError { message, retry, overflow })
+            _ => ?
+        }
+        let r = match move got {
+            .Ok(r) => r
+            .Err(e) => {
+                if partial.len() > 0 { a.remember(text_message("assistant", partial))? }
+                fail ChatError { message: if std.tasks.scope_cancelled() { STOPPED.clone() } else { e.message.clone() }, overflow: e.overflow }
+            }
+        }
+        // A call cut short is never run, so it must not stay in the history without its result.
+        if r.finish == "length" { r.calls.clear() }
+        // Saved first: were it to stay in the conversation after a failure, its calls would have no
+        // results, and the server would refuse every request from then on.
+        let id = a.session.next_id()
+        let entry = if plan { turn_entry(r) } else { reply_message(r) }
+        a.session.save(entry.view_of())?
+        a.history.add_as(id, if plan { r.items.wire.view_of() } else { entry.view_of() })
+        a.history.measured(r.input + r.output, used)
+        say(Event.Reply {
+            text: std.text.from_utf8_lossy(r.text.view_of()), finish: r.finish.clone()
+            calls: r.calls.len(), input: r.input, cached: r.cached, output: r.output
+        })
+        if r.finish == "length" { fail ChatError { message: "The reply hit the output token limit." } }
+        let last = a.max_turns > 0 && turn >= a.max_turns
+        if r.calls.len() == 0 {
+            if last || std.tasks.scope_cancelled() || !a.take(more(), say)? { return }
+            continue
+        }
+        a.run_calls(r.calls, say, allow)?
+        if std.tasks.scope_cancelled() { fail ChatError { message: STOPPED.clone() } }
+        if last { fail ChatError { message: "Stopped after ${a.max_turns} turns." } }
+        let _ = a.take(more(), say)?
+    }
+}
+
+/// Adds messages the user sent while the agent worked, and answers whether there were any. All of
+/// them are in the conversation before a failure to save one is reported.
+priv fn Agent.take(mut a: Agent, sent: Vec<Input>, say: Event -> ()) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let plan = a.model.in_items()
+    let wrong: Option<std.sys.IoError> = .None
+    for i in sent {
+        try { a.remember(user_message(plan, i))? } catch { e => { wrong = .Some(e) } }
+        say(Event.User { text: i.text.clone(), images: i.images.len() })
+    }
+    if move wrong is .Some(e) { fail e }
+    sent.len() > 0
+}
+
+/// Runs the calls of one reply and stores a result for each, then the pictures they brought. After a
+/// failure to save one the rest are not run, but each still gets a result in the conversation.
+priv fn Agent.run_calls(mut a: Agent, calls: Vec<ToolCall>, say: Event -> (), allow: (str, str, Option<str>) -> Word)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let plan = a.model.in_items()
+    let pictures: Vec<Image> = []
+    let wrong: Option<std.sys.IoError> = .None
+    let from: u64 = 0
+    while from < calls.len() {
+        let lanes = if wrong.is_none() { lanes_of(calls, from, a.hub) } else { [] }
+        let outs: Vec<ToolOut> = []
+        if lanes.len() > 1 {
+            outs = a.run_lanes(calls, from, move lanes, say, allow)
+        } else {
+            let args = std.text.from_utf8_lossy(calls[from].args.view_of())
+            match move a.start_call(calls[from], args, wrong.is_some(), say, allow) {
+                .Some(refused) => outs.push(refused)
+                .None => {
+                    outs.push(if a.hub.has(calls[from].name) { a.hub.call(calls[from].name, args) } else { run_tool(calls[from].name, args) })
+                    end_call(calls[from], outs[0], say)
+                }
+            }
+        }
+        for out in outs {
+            let result = if plan { plan_tool_message(calls[from].id, out.text) } else { tool_message(calls[from].id, out.text) }
+            try { a.remember(result)? } catch { e => { if wrong.is_none() { wrong = .Some(e) } } }
+            pictures.append_cloned(out.images)
+            from += 1
+        }
+    }
+    if pictures.len() > 0 { a.remember(user_message(plan, Input { text: TOOL_PICTURES.clone(), images: pictures }))? }
+    if move wrong is .Some(e) { fail e }
+}
+
+/// Announces a call and asks whether it may run. When it may not, it ends here, and the answer
+/// is its result.
+priv fn Agent.start_call(a: Agent, call: ToolCall, args: str, unsaved: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Option<ToolOut>
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    say(Event.ToolStart { id: call.id.clone(), name: call.name.clone(), args: args.clone() })
+    let why: str = if std.tasks.scope_cancelled() {
+        STOPPED
+    } else if unsaved {
+        "Not run, because the session could not be saved."
+    } else {
+        let word = allow(call.name, args, .None)
+        if word is .Review {
+            say(Event.Reviewing { model: reviewer_model(a.model, a.reviewer).id })
+            let doubt = review(a.model, a.reviewer, a.history, call.name, args, a.cwd)
+            say(Event.Reviewing { model: "" })
+            word = if std.tasks.scope_cancelled() { .No { why: STOPPED } } else if doubt.len() == 0 { .Yes } else { allow(call.name, args, .Some(doubt)) }
+        }
+        match word {
+            .Yes => return .None
+            .No(why) => if std.tasks.scope_cancelled() { STOPPED } else { why }
+            .Review => "Not run, because nobody decided about it."
+        }
+    }
+    let refused = ToolOut { text: why, is_error: true }
+    end_call(call, refused, say)
+    .Some(move refused)
+}
+
+priv fn end_call(call: ToolCall, out: ToolOut, say: Event -> ()) {
+    say(Event.ToolEnd { id: call.id.clone(), text: out.text.clone(), is_error: out.is_error })
+}
+
+/// Which calls from `from` on may run side by side: each lane holds calls to run one after the
+/// other. Fewer than two lanes mean that the call at `from` runs alone.
+///
+/// Models put the calls of one reply in the order they should happen, so only what is known to
+/// stand by itself leaves that order: calls to different MCP servers, which are programs of their
+/// own. Each server still gets its calls in order. Everything else runs alone. Nothing tells
+/// whether `git commit` needs the `git add` before it, and reads are over so soon that tasks for
+/// them cost more time and memory than they save.
+priv fn lanes_of(calls: Vec<ToolCall>, from: u64, hub: Hub) -> Vec<Vec<u64>> {
+    let lanes: Vec<Vec<u64>> = []
+    let links: Vec<u64> = []
+    for i in from..calls.len() {
+        let link = hub.link_of(calls[i].name)
+        // The end of a call is told by its id, so two with the same one can't be under way together.
+        if link == 0 || calls.view_of()[from..i].any({ c => c.id == calls[i].id }) { break }
+        match links.find_index({ l => l == link }) {
+            .Some(at) => lanes[at].push(i)
+            .None => {
+                lanes.push([i])
+                links.push(link)
+            }
+        }
+    }
+    lanes
+}
+
+/// Runs the calls in `lanes`, which start at `from` and leave none out, a few lanes at a time. The
+/// questions come first, one after the other, so that nothing happens behind an open one. Each end
+/// is told when it comes; the results are in the order of the calls. When the task scope is
+/// cancelled, the calls that have no result yet get one that says so.
+fn Agent.run_lanes(a: Agent, calls: Vec<ToolCall>, from: u64, move lanes: Vec<Vec<u64>>, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Vec<ToolOut>
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let args: Vec<str> = []
+    let outs: Vec<Option<ToolOut>> = []
+    let count: u64 = 0
+    for lane in lanes { count += lane.len() }
+    for i in from..from + count {
+        args.push(std.text.from_utf8_lossy(calls[i].args.view_of()))
+        outs.push(a.start_call(calls[i], args[i - from], false, say, allow))
+    }
+    for lane in mut lanes { lane.retain({ i => outs[i - from].is_none() }) }
+    lanes.retain({ lane => lane.len() > 0 })
+    let ends = std.sync.Channel.unbounded<(u64, ToolOut)>()
+    defer std.sync.Channel.release(ends)
+    scope {
+        let work = fork { work_lanes(calls, from, args, lanes, a.hub, ends) }
+        gather(calls, from, ends, mut outs, say)
+        std.tasks.Task.join_ok(move work)
+    }
+    std.sync.Channel.close(ends)
+    gather(calls, from, ends, mut outs, say)
+    let all: Vec<ToolOut> = []
+    for out in move outs { all.push(move out ?? stopped_out()) }
+    all
+}
+
+priv fn stopped_out() -> ToolOut { ToolOut { text: STOPPED.clone(), is_error: true } }
+
+/// Tells of every end that comes in until all calls have one, or the task scope is cancelled. After
+/// that `ends` still holds what ended while nobody listened; once it is closed, the calls that are
+/// not in it never ran to their end.
+priv fn gather(calls: Vec<ToolCall>, from: u64, ends: std.sync.Channel<(u64, ToolOut)>, mut outs: Vec<Option<ToolOut>>, say: Event -> ()) {
+    while outs.find_index({ o => o.is_none() }) is .Some(first) {
+        let got = (try ends.recv()).ok()
+        if got.is_none() && !ends.is_closed() { return }
+        let (i, out) = move got ?? (from + first, stopped_out())
+        end_call(calls[i], out, say)
+        outs[i - from] = .Some(move out)
+    }
+}
+
+/// Runs the lanes side by side, eight at once at most.
+priv fn work_lanes(calls: Vec<ToolCall>, from: u64, args: Vec<str>, lanes: Vec<Vec<u64>>, hub: Hub, ends: std.sync.Channel<(u64, ToolOut)>)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    scope(max_concurrency = 8) {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for at in 0..lanes.len() { tasks.push_linear(fork { run_lane(calls, from, args, lanes[at], hub, ends) }) }
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Runs the calls of one lane in order.
+priv fn run_lane(calls: Vec<ToolCall>, from: u64, args: Vec<str>, lane: Vec<u64>, hub: Hub, ends: std.sync.Channel<(u64, ToolOut)>)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    for i in lane {
+        if std.tasks.scope_cancelled() { return }
+        let _ = ends.send((i, hub.call(calls[i].name, args[i - from])))
+    }
+}
+
+/// Summarises before the conversation outgrows the model. When that fails the conversation goes
+/// on in full, and the answer is false: not to try again before every call of this prompt.
+priv fn Agent.make_room(mut a: Agent, say: Event -> ()) -> bool
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError, std.sys.IoError } {
+    let sizes = Sizes.of(a.model.window)
+    if a.context() <= sizes.room { return true }
+    // Instructions that nearly fill the model would otherwise mean a summary before every call.
+    if a.history.tokens_before(a.history.older(sizes.keep, sizes.most)) < sizes.room / 10 { return true }
+    try { a.shorten("", sizes, say)? } catch {
+        ChatError { message, .. } => {
+            if std.tasks.scope_cancelled() { fail ChatError { message: STOPPED.clone() } }
+            say(Event.Note { message: "The conversation could not be summarised and goes on in full: $message" })
+            false
+        }
+        _ => ?
+    }
+}
+
+/// One reply to the conversation. When the server says it is too long, it is summarised and sent
+/// once more.
+priv fn Agent.answer(mut a: Agent, say: Event -> (), mut partial: str) -> Reply
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError, std.sys.IoError } {
+    let got = try call_model(a.model, a.system, a.history, a.hub.specs, say, mut partial)
+    let e = match move got {
+        .Ok(r) => { return r }
+        .Err(e) => e
+    }
+    if !e.overflow || partial.len() > 0 || std.tasks.scope_cancelled() { fail e }
+    if !a.auto_compact { fail ChatError { message: "$FULL Use /compact to summarise it, or /new to start over.", overflow: true } }
+    // The model takes less than was thought: what it took before, unless another model took that.
+    let size = a.context()
+    let known = a.history.known()
+    let window = if known < size { std.num.max(known, size / 2) } else { size / 2 }
+    if a.model.window > 0 { window = std.num.min(window, a.model.window) }
+    let done = try { a.shorten("", Sizes.of(window), say)? } catch {
+        ChatError { message, .. } => fail ChatError { message: "$FULL Summarising it failed: $message", overflow: true }
+        _ => ?
+    }
+    if !done { fail ChatError { message: "$FULL There is nothing older to summarise; use /new to start over, with a shorter message.", overflow: true } }
+    try { call_model(a.model, a.system, a.history, a.hub.specs, say, mut partial)? } catch {
+        ChatError { message, retry, overflow } => fail ChatError { message: if overflow { "$FULL Summarising it was not enough; use /new to start over." } else { message }, retry, overflow }
+    }
+}
+
+/// One model call. A failure worth retrying is retried with a doubling pause, but only while none
+/// of the reply has been shown. `partial` collects the text as it arrives.
+priv fn call_model(m: Model, system: str, h: History, extra: Vec<str>, say: Event -> (), mut partial: str) -> Reply
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    let tries: u64 = 0
+    loop {
+        // A search cannot be taken back any more than text on the screen.
+        let searched = false
+        let got = try chat(m, system, h, extra, { p =>
+            match p {
+                .Text(delta) => {
+                    partial.push(delta)
+                    say(Event.Text { delta: delta.clone() })
+                }
+                .Searching => say(Event.Searching)
+                .Searched { id, args } => {
+                    searched = true
+                    say(Event.ToolStart { id: id.clone(), name: WEB_SEARCH.clone(), args: args.clone() })
+                    say(Event.ToolEnd { id: id.clone(), text: "", is_error: false })
+                }
+            }
+        })
+        match move got {
+            .Ok(r) => { return r }
+            .Err(e) => {
+                if !e.retry || searched || partial.len() > 0 || tries >= RETRIES || std.tasks.scope_cancelled() {
+                    fail ChatError { message: e.message.clone(), retry: e.retry, overflow: e.overflow }
+                }
+                say(Event.Retry { message: e.message.clone() })
+                for _ in 0..(10 << tries) {
+                    if std.tasks.scope_cancelled() { break }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+                tries += 1
+            }
+        }
+    }
+}

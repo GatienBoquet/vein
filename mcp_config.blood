@@ -1,0 +1,240 @@
+/// Reading `mcp.json`: which MCP servers there are, and how to start or reach them.
+namespace vein
+
+pub struct McpServer {
+    pub name: str
+    /// Set for a server that Vein starts itself.
+    pub command: str = ""
+    pub args: Vec<str> = []
+    /// `KEY=VALUE` entries: only those of the file at first, the whole environment once resolved.
+    pub env: Vec<str> = []
+    pub cwd: str = ""
+    /// Set for a server reached over HTTP.
+    pub url: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub enabled: bool = true
+    /// Seconds that one request may take.
+    pub timeout: u64 = 60
+}
+
+/// The servers in the order they were found, and what is wrong with the entries left out.
+pub struct McpConfig {
+    pub servers: Vec<McpServer>
+    pub problems: Vec<str>
+}
+
+/// Reads the user's `mcp.json` and, when the folder is trusted, the project's. A project entry
+/// replaces the user's entry of the same name. `env` is what `${NAME}` refers to and what started
+/// servers inherit; get it from `std.sys.Env.vars()`.
+pub fn load_mcp(config: str, cwd: str, trusted: bool, env: Vec<(str, str)>) -> McpConfig needs { std.sys.Fs } {
+    let c = McpConfig { servers: [], problems: [] }
+    let own = std.path.join(config, "mcp.json")
+    let project = std.path.join(std.path.join(cwd, ".vein"), "mcp.json")
+    c.add_file(own)
+    if trusted && project != own { c.add_file(project) }
+    c.resolve(env)
+    c
+}
+
+priv fn McpConfig.add_file(mut c: McpConfig, path: str) needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return }
+        c.add(std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()), path)
+    } catch { e => c.problems.push(io_message(e)) }
+}
+
+/// Adds the servers in `text`, the content of the file `path`.
+pub fn McpConfig.add(mut c: McpConfig, text: str, path: str) {
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes.view_of())
+    // A mistake anywhere in the file has to show, not only one before the servers.
+    if !is_json(bytes.view_of()) {
+        c.problems.push("$path is not valid JSON, so its MCP servers are left out.")
+        return
+    }
+    try {
+        let .Some(list) = doc.opt_field("mcpServers")? else { return }
+        while list.next_field()? is .Some(f) {
+            let name = field_name(f)
+            match try read_server(name, f.value) {
+                .Ok(s) => c.put(s, path)
+                .Err(e) => c.problems.push("$name in $path: ${e.message}")
+            }
+        }
+    } catch { std.json.Bad { .. } => c.problems.push("`mcpServers` in $path has to be an object.") }
+}
+
+/// An entry that only says `enabled` switches the server that is there already.
+priv fn McpConfig.put(mut c: McpConfig, s: McpServer, path: str) {
+    let old = c.servers.find_index { o => o.name == s.name }
+    if s.command.len() == 0 && s.url.len() == 0 {
+        match old {
+            .Some(i) => { c.servers[i].enabled = s.enabled }
+            .None => c.problems.push("${s.name} in $path: it needs a `command` to start or a `url` to reach.")
+        }
+        return
+    }
+    match old {
+        .Some(i) => { c.servers[i] = s.clone() }
+        .None => c.servers.push(s.clone())
+    }
+}
+
+/// Fills in the variables of the servers in use, and leaves out those that miss one.
+pub fn McpConfig.resolve(mut c: McpConfig, env: Vec<(str, str)>) {
+    let good: Vec<McpServer> = []
+    for s in c.servers {
+        if !s.enabled {
+            good.push(s.clone())
+            continue
+        }
+        match try resolve_server(s, env) {
+            .Ok(r) => good.push(r.clone())
+            .Err(e) => c.problems.push("${s.name}: ${e.message}")
+        }
+    }
+    c.servers = good
+}
+
+/// Why something about an MCP server failed. With `lost` the request never reached the server and
+/// the connection is gone, so it may be sent again on a new one.
+pub struct McpError {
+    pub message: str
+    pub lost: bool = false
+}
+
+priv fn field_name(f: std.json.Field) -> str {
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_byte('"')
+    quoted.push_bytes(f.key_raw)
+    quoted.push_byte('"')
+    let c = std.json.Cursor.new(quoted.view_of())
+    c.as_str() ?? std.text.from_utf8_lossy(f.key_raw)
+}
+
+priv fn read_server(name: str, c: std.json.Cursor) -> McpServer fails { McpError } {
+    if !((try c.kind()) is .Ok(.Object)) { fail McpError { message: "the entry has to be an object." } }
+    let s = McpServer { name: name.clone() }
+    s.command = text_field(c, "command")?
+    s.cwd = text_field(c, "cwd")?
+    s.url = text_field(c, "url")?
+    match text_field(c, "type")? {
+        "" | "stdio" | "http" | "streamable-http" => {}
+        "sse" => fail McpError { message: "the older SSE transport is not supported. Many servers also offer HTTP, often at /mcp instead of /sse." }
+        t => fail McpError { message: "the type $t is not known; use stdio or http." }
+    }
+    if s.command.len() > 0 && s.url.len() > 0 { fail McpError { message: "it has both a `command` and a `url`; keep one." } }
+    try {
+        s.enabled = c.bool_or("enabled", true)?
+    } catch { std.json.Bad { .. } => fail McpError { message: "`enabled` has to be true or false." } }
+    try {
+        if c.opt_field("args")? is .Some(found) {
+            let list = found
+            while list.next_elem()? is .Some(a) { s.args.push(a.as_str()?) }
+        }
+    } catch { std.json.Bad { .. } => fail McpError { message: "`args` has to be a list of strings." } }
+    for p in pairs_field(c, "env")? {
+        if p.0.len() == 0 || p.0.contains("=") { fail McpError { message: "`env` has a name that no variable can have." } }
+        s.env.push("${p.0}=${p.1}")
+    }
+    s.headers = pairs_field(c, "headers")?
+    try {
+        if c.opt_f64("timeout")? is .Some(n) {
+            if !(n > 0.0) || n > 86400.0 { fail McpError { message: "`timeout` has to be between 0 and 86400 seconds." } }
+            s.timeout = std.num.max(n.to_u64(), 1)
+        }
+    } catch {
+        McpError { message, .. } => fail McpError { message }
+        std.json.Bad { .. } => fail McpError { message: "`timeout` has to be a number of seconds." }
+    }
+    s
+}
+
+priv fn text_field(c: std.json.Cursor, key: str) -> str fails { McpError } {
+    try { c.opt_str(key)? ?? "" } catch { std.json.Bad { .. } => fail McpError { message: "`$key` has to be a string." } }
+}
+
+/// An object of texts. Numbers and true or false are taken as they are written.
+priv fn pairs_field(c: std.json.Cursor, key: str) -> Vec<(str, str)> fails { McpError } {
+    let out: Vec<(str, str)> = []
+    try {
+        let .Some(found) = c.opt_field(key)? else { return out }
+        let list = found
+        while list.next_field()? is .Some(f) {
+            let value = match f.value.kind()? {
+                .Str => f.value.as_str()?
+                .Number | .Bool => std.text.from_utf8_lossy(f.value.raw()?)
+                _ => fail McpError { message: "`$key` has a value that is not a string." }
+            }
+            out.push((field_name(f), value))
+        }
+    } catch {
+        McpError { message, .. } => fail McpError { message }
+        std.json.Bad { .. } => fail McpError { message: "`$key` has to be an object of strings." }
+    }
+    out
+}
+
+priv fn resolve_server(s: McpServer, env: Vec<(str, str)>) -> McpServer fails { McpError } {
+    let r = s.clone()
+    r.command = at_home(expand(s.command, env)?, env)
+    r.cwd = at_home(expand(s.cwd, env)?, env)
+    r.url = expand(s.url, env)?
+    for i in 0..r.args.len() { r.args[i] = at_home(expand(s.args[i], env)?, env) }
+    for i in 0..r.headers.len() { r.headers[i] = (s.headers[i].0.clone(), expand(s.headers[i].1, env)?) }
+    if r.url.len() > 0 {
+        if !r.url.starts_with("http://") && !r.url.starts_with("https://") { fail McpError { message: "`url` has to start with http:// or https://." } }
+        return r
+    }
+    r.env = []
+    for v in env {
+        if !(s.env.any { e => e.starts_with("${v.0}=") }) { r.env.push("${v.0}=${v.1}") }
+    }
+    for e in s.env { r.env.push(expand(e, env)?) }
+    r
+}
+
+priv fn at_home(path: str, env: Vec<(str, str)>) -> str {
+    if !path.starts_with("~/") { return path.clone() }
+    match value_of(env, "HOME") {
+        .Some(home) => "$home${path[1..path.len()]}"
+        .None => path.clone()
+    }
+}
+
+priv fn value_of(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for v in env {
+        if v.0 == name { return .Some(v.1.clone()) }
+    }
+    .None
+}
+
+/// `s` with every `${NAME}` replaced by that variable, and `${NAME:-text}` by `text` when it is unset
+/// or empty. A variable that is not set is an error, as a missing token is better noticed here.
+pub fn expand(s: str, env: Vec<(str, str)>) -> str fails { McpError } {
+    let out = ""
+    let at: u64 = 0
+    while (try s.find_from("$${", at)).ok() is .Some(open) {
+        let .Some(end) = (try s.find_from("}", open)).ok() else { break }
+        let before: view str = s[at..open]
+        out.push(before)
+        let inside = s[open + 2..end].clone()
+        let split = (try inside.find(":-")).ok()
+        let name = match split { .Some(i) => inside[0..i].clone(), .None => inside.clone() }
+        let value = value_of(env, name)
+        match split {
+            .Some(i) => {
+                let set = value ?? ""
+                out.push(if set.len() > 0 { set } else { inside[i + 2..inside.len()].clone() })
+            }
+            .None => {
+                let .Some(v) = value else { fail McpError { message: "the environment variable $name is not set." } }
+                out.push(v)
+            }
+        }
+        at = end + 1
+    }
+    let rest: view str = s[at..s.len()]
+    out.push(rest)
+    out
+}

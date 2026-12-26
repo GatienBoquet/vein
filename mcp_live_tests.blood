@@ -1,0 +1,314 @@
+/// The hub against real servers: the badly behaved ones in `tests/`, which need `node`.
+namespace vein
+
+priv bundle Live = { std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks }
+
+/// One started server per mode in `modes`, each named after its mode.
+priv fn modes(names: Vec<str>) -> McpConfig needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for m in names { entries.push("\"$m\":{\"command\":\"node\",\"args\":[\"tests/mcp_stdio_server.mjs\",\"$m\"],\"env\":{\"COLOR\":\"green\"},\"timeout\":2}") }
+    config_of(entries)
+}
+
+priv fn config_of(entries: Vec<str>) -> McpConfig needs { std.sys.Env } {
+    let c = McpConfig { servers: [], problems: [] }
+    c.add("{\"mcpServers\":{${std.text.join(entries, ",")}}}", "test")
+    c.resolve(std.sys.Env.vars())
+    c
+}
+
+priv fn alive(pid: str) -> bool needs { std.sys.Process } {
+    match try std.sys.Process.kill(std.num.parse_u64(pid) ?? 0, 0) { .Ok(_) => true, .Err(_) => false }
+}
+
+/// Whether `pid` ends soon. Some systems take a second to clear away an orphan.
+priv fn ends(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..250 {
+        if !alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
+
+test "a started server's tools can be called" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good", "junk", "old", "paged"]), 10)
+        defer h.close()
+        assert std.text.join(h.report, ",") == "good: 16 tools,junk: 16 tools,old: 16 tools,paged: 16 tools"
+        assert h.specs.len() == 64 && h.has("mcp__good__echo") && h.has("mcp__paged__bare") && !h.has("echo")
+        assert h.call("mcp__junk__echo", r#"{"text":"a\nb é"}"#).text == "a\nb é"
+        assert h.call("mcp__good__env", r#"{"name":"COLOR"}"#).text.starts_with("green in /")
+        assert h.call("mcp__good__asks", "").text == "[{},-32601]"
+        let mixed = h.call("mcp__good__mixed", "{}").text
+        assert mixed == "one\n[Resource file:///a.txt]\ntwo\n[Resource b: file:///b.txt]\n[Audio of type audio/wav, which Vein can't pass on.]"
+        assert h.call("mcp__good__structured", "{}").text == r#"{"answer":42}"#
+        let fails = h.call("mcp__good__fails", "{}")
+        assert fails.is_error && fails.text == "it went wrong"
+        let refused = h.call("mcp__good__refuses", "{}")
+        assert refused.is_error && refused.text == "MCP server good: bad arguments"
+        assert h.call("mcp__good__echo", "[").is_error && h.call("mcp__good__nope", "{}").is_error
+        assert h.call("mcp__good__echo", r#"{"text":"still here"}"#).text == "still here"
+    }
+}
+
+test "big messages go both ways" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good"]), 10)
+        defer h.close()
+        let cut = h.call("mcp__good__big", r#"{"bytes":9000000}"#).text
+        assert cut.starts_with("xxx") && cut.ends_with("[First 51200 of 9000000 bytes.]")
+        assert h.call("mcp__good__image", r#"{"bytes":8000000}"#).images[0].data.len() == 8000000
+        assert h.call("mcp__good__noisy", "{}").text == "quiet again"
+        let text = std.bytes.Bytes.new()
+        text.resize(3000000, 'z')
+        assert h.call("mcp__good__echo", "{\"text\":\"${text.to_str()?}\"}").text.contains("of 3000000 bytes")
+    }
+}
+
+test "servers that do not come up are reported and hold up nobody" {
+    provide { Live, DeadPeer.Unwatched } {
+        let start = std.sys.Clock.now()
+        let entries: Vec<str> = []
+        for m in ["mute", "dead", "alien", "flood", "toolless", "good"] { entries.push("\"$m\":{\"command\":\"node\",\"args\":[\"tests/mcp_stdio_server.mjs\",\"$m\"]}") }
+        entries.push(r#""gone":{"command":"no-such-program"}"#)
+        entries.push(r#""off":{"command":"x","enabled":false}"#)
+        let h = Hub.open(config_of(entries), 3)
+        defer h.close()
+        assert since(start) < 6000
+        let all = std.text.join(h.report, "\n")
+        assert all.contains("mute: it did not answer in time.")
+        assert all.contains("dead: it stopped with exit code 7. It said: | no config found | please run setup")
+        assert all.contains("alien: it speaks MCP version \"1999-01-01\"")
+        assert all.contains("toolless: 0 tools") && all.contains("good: 16 tools") && all.contains("off: turned off")
+        assert all.contains("gone: it could not be started. no-such-program: no such file or directory")
+        assert all.contains("flood: it ") && h.report.len() == 8
+        assert !h.call("mcp__good__echo", "{}").is_error
+    }
+}
+
+test "a server that dies says why, and is started again for the next call" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good"]), 10)
+        defer h.close()
+        let died = h.call("mcp__good__die", "{}")
+        assert died.is_error && died.text == "MCP server good: it stopped with exit code 3. It said:\nfatal: out of cheese"
+        assert h.call("mcp__good__echo", r#"{"text":"back"}"#).text == "back"
+        assert h.call("mcp__good__die_later", "{}").text == "bye"
+        std.sys.Clock.sleep(std.time.millis(500))
+        assert h.call("mcp__good__echo", r#"{"text":"again"}"#).text == "again"
+    }
+}
+
+test "a call that takes too long is given up and the server told" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good", "deaf"]), 10)
+        defer h.close()
+        let start = std.sys.Clock.now()
+        let late = h.call("mcp__good__slow", r#"{"ms":2500}"#)
+        assert late.is_error && late.text == "MCP server good: it did not answer in time." && since(start) < 2400
+        assert h.call("mcp__good__notes", "{}").text == "notifications/initialized,cancelled 3"
+        std.sys.Clock.sleep(std.time.millis(700))
+        assert h.call("mcp__good__echo", r#"{"text":"new"}"#).text == "new"
+        // This one stops reading, so a long message never gets through.
+        let text = std.bytes.Bytes.new()
+        text.resize(3000000, 'z')
+        assert h.call("mcp__deaf__echo", "{}").is_error
+        assert h.call("mcp__deaf__echo", "{\"text\":\"${text.to_str()?}\"}").is_error
+        assert h.call("mcp__deaf__echo", "{}").is_error && since(start) < 15000
+    }
+}
+
+/// What a call gives when the user stops it after 300 ms.
+priv fn interrupted(h: Hub, name: str) -> ToolOut
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let call = fork { h.call(name, r#"{"ms":2000}"#) }
+        std.sys.Clock.sleep(std.time.millis(300))
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move call)
+    }
+}
+
+test "a call stops with its scope and leaves the connection usable" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good"]), 10)
+        defer h.close()
+        let start = std.sys.Clock.now()
+        let out = interrupted(h, "mcp__good__slow")
+        assert out.is_error && out.text == "Interrupted by the user." && since(start) < 1000
+        assert h.call("mcp__good__notes", "{}").text == "notifications/initialized,cancelled 3"
+        assert h.call("mcp__good__echo", r#"{"text":"on"}"#).text == "on"
+    }
+}
+
+priv fn jot(log: std.sync.Mutex<str>, what: str) { log.with { mut l => l.push(what) } }
+
+/// Runs the calls (server, tool and arguments) as one batch and tells what happened, with the ids
+/// of the calls. The tool `refuses` is not allowed, and `stop_at` presses stop.
+priv fn batch(h: Hub, calls: Vec<(str, str, str)>, stop_at: str) -> (str, Vec<ToolOut>)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let list: Vec<ToolCall> = []
+    let a = Agent { model: Model { base_url: "", key: "", id: "" }, system: "", history: History.new(), session: Session.none(), hub: h.clone() }
+    for c in calls { list.push(call_of("${list.len()}", "mcp__${c.0}__${c.1}", c.2)) }
+    // Both closures write to it.
+    let log = std.sync.Mutex.new("")
+    let outs: Vec<ToolOut> = []
+    scope {
+        let token = std.tasks.scope_token()
+        outs = a.run_lanes(list, 0, lanes_of(list, 0, h), { e =>
+            let what: str = match e { .ToolStart { id, .. } => "start$id ", .ToolEnd { id, .. } => "end$id ", _ => "" }
+            jot(log, what)
+            if what == stop_at { token.cancel() }
+        }, { name, _, _ =>
+            jot(log, "ask ")
+            if name.ends_with("refuses") { Word.No { why: "The user did not allow this call." } } else { Word.Yes }
+        })
+    }
+    (std.sync.Mutex.into_inner(move log), outs)
+}
+
+test "servers work side by side, each on its own calls in order" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good", "old", "paged"]), 10)
+        defer h.close()
+        let start = std.sys.Clock.now()
+        let (log, outs) = batch(h, [
+            ("good", "slow", r#"{"ms":1500}"#), ("good", "echo", r#"{"text":"after"}"#), ("paged", "refuses", "{}")
+            ("old", "slow", r#"{"ms":1200}"#), ("paged", "fails", "{}"), ("old", "echo", r#"{"text":"last"}"#)
+        ], "")
+        assert since(start) < 2600
+        assert log == "start0 ask start1 ask start2 ask end2 start3 ask start4 ask start5 ask end4 end3 end5 end0 end1 "
+        assert std.text.join([o.text.clone() for o in outs], ",") == "slept,after,The user did not allow this call.,slept,it went wrong,last"
+        assert outs[2].is_error && outs[4].is_error && !outs[5].is_error
+    }
+}
+
+test "results go back and are saved in the order of the calls, whatever ends first" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good", "old"]), 10)
+        defer h.close()
+        let dir = std.r#test.TempDir.with_prefix("vein")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = Reply.new()
+        for c in [("mcp__good__slow", r#"{"ms":500}"#), ("mcp__old__echo", r#"{"text":"quick"}"#), ("read", r#"{"path":"/no/such"}"#), ("bash", r#"{"command":"echo then"}"#)] {
+            r.calls.push(call_of("c${r.calls.len()}", c.0, c.1))
+        }
+        let done = run_case(Case { script: [reply_line(r, 10), says("done", [], 20)], hub: h.clone() }, History.new(), Session.create(dir.path(), "/")?)?
+        assert done.error == "" && done.events == "turn reply call call result result call result call result turn reply "
+        let at: u64 = 0
+        for (id, text) in [("c0", "slept"), ("c1", "quick"), ("c2", "/no/such: no such file"), ("c3", "then")] {
+            let next = done.asked[1].find("\"tool_call_id\":\"$id\",\"content\":\"$text")?
+            assert next > at
+            at = next
+        }
+        let back = History.new()
+        let _ = Session.open(done.agent.session.path, mut back)?
+        assert back.wire.to_str()? == done.agent.history.wire.to_str()?
+    }
+}
+
+test "a stop ends a whole batch, with a result for every call" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good", "old", "paged"]), 10)
+        defer h.close()
+        let start = std.sys.Clock.now()
+        let (log, outs) = batch(h, [("good", "slow", r#"{"ms":1900}"#), ("good", "echo", "{}"), ("paged", "echo", r#"{"text":"quick"}"#), ("old", "slow", r#"{"ms":1900}"#)], "end2 ")
+        assert since(start) < 1700
+        assert std.text.join([o.text.clone() for o in outs], ",") == "$STOPPED,$STOPPED,quick,$STOPPED"
+        for i in 0..4 { assert log.split("end$i ").len() == 2 }
+        assert h.call("mcp__good__echo", r#"{"text":"on"}"#).text == "on"
+        // During the questions: nothing runs, and nothing more is asked.
+        let (asked, none) = batch(h, [("good", "echo", "{}"), ("old", "echo", "{}")], "start1 ")
+        assert asked.starts_with("start0 ask start1 end1 end0") && none[0].text == STOPPED && none[1].text == STOPPED
+    }
+}
+
+test "closing the hub leaves no process behind" {
+    provide { Live, DeadPeer.Unwatched } {
+        let h = Hub.open(modes(["good", "stubborn"]), 10)
+        let a = h.call("mcp__good__child", "{}").text
+        let b = h.call("mcp__stubborn__child", "{}").text
+        assert alive(a) && alive(b)
+        let copy = h.clone()
+        let start = std.sys.Clock.now()
+        h.close()
+        assert since(start) < 3000 && ends(a) && ends(b)
+        assert copy.call("mcp__good__echo", "{}").text == "MCP server good: the connection was closed."
+        h.close()
+        // Stopping while a slow server still connects gives up the quick one too.
+        let slow = modes(["good", "mute"])
+        scope {
+            let open = fork { Hub.open(slow, 10) }
+            std.sys.Clock.sleep(std.time.millis(500))
+            std.tasks.scope_token().cancel()
+            let none = std.tasks.Task.join_ok(move open)
+            assert none.report.len() == 0 && !none.has("mcp__good__echo") && since(start) < 6000
+        }
+    }
+}
+
+/// The HTTP test server, and the address it listens at.
+priv fn serve_mcp() -> (std.sys.IoChild, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    cmd.args = ["tests/mcp_http_server.mjs"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    errdefer std.sys.IoChild.abort(move child)
+    let out = std.bytes.Bytes.new()
+    let _ = child.read_stdout_within(mut out, 5000000000)?
+    (child, "http://127.0.0.1:${std.text.from_utf8_lossy(out.view_of()).trim()}")
+}
+
+priv fn site(at: str, path: str, more: str) -> str { "\"$path\":{\"url\":\"$at/$path\",\"timeout\":3$more}" }
+
+test "a server over HTTP answers in JSON and in events" {
+    provide { Live, DeadPeer.Unwatched } {
+        let (child, at) = serve_mcp()?
+        defer std.sys.IoChild.abort(move child)
+        let h = Hub.open(config_of([site(at, "json", ""), site(at, "sse", ""), site(at, "resume", "")]), 5)
+        assert std.text.join(h.report, ",") == "json: 16 tools,sse: 16 tools,resume: 16 tools"
+        for m in ["json", "sse", "resume"] {
+            assert h.call("mcp__${m}__echo", r#"{"text":"é"}"#).text == "é"
+            assert h.call("mcp__${m}__refuses", "{}").is_error
+        }
+        assert h.call("mcp__sse__asks", "{}").text == "[{},-32601]"
+        assert h.call("mcp__sse__image", r#"{"bytes":8000000}"#).images[0].data.len() == 8000000
+        let start = std.sys.Clock.now()
+        assert interrupted(h, "mcp__sse__slow").text == "Interrupted by the user."
+        assert interrupted(h, "mcp__json__slow").text == "Interrupted by the user." && since(start) < 1500
+        let late = h.call("mcp__sse__slow", r#"{"ms":5000}"#)
+        assert late.text == "MCP server sse: it did not answer in time."
+        assert h.call("mcp__json__notes", "{}").text.split("cancelled").len() == 4
+        h.close()
+        let after = Hub.open(config_of([site(at, "json", "")]), 5)
+        assert after.call("mcp__json__notes", "{}").text.split("deleted session-").len() == 4
+        after.close()
+    }
+}
+
+test "a session that is over is made anew, once" {
+    provide { Live, DeadPeer.Unwatched } {
+        let (child, at) = serve_mcp()?
+        defer std.sys.IoChild.abort(move child)
+        let h = Hub.open(config_of([site(at, "expire", "")]), 5)
+        defer h.close()
+        for t in ["a", "b", "c"] { assert h.call("mcp__expire__echo", "{\"text\":\"$t\"}").text == t }
+    }
+}
+
+test "HTTP servers that do not work say what to do" {
+    provide { Live, DeadPeer.Unwatched } {
+        let (child, at) = serve_mcp()?
+        defer std.sys.IoChild.abort(move child)
+        let key = r#","headers":{"Authorization":"Bearer secret"}"#
+        let h = Hub.open(config_of([site(at, "auth", ""), site(at, "html", ""), site(at, "moved", ""), site(at, "mute", ""), site(at, "cut", ""), "\"keyed\":{\"url\":\"$at/auth\"$key}", r#""down":{"url":"http://127.0.0.1:1/mcp"}"#]), 2)
+        defer h.close()
+        let all = std.text.join(h.report, "\n")
+        assert all.contains("auth: it wants to know who you are (HTTP 401). Put a token in its `headers`") && all.contains("who are you?")
+        assert all.contains("html: it answered with text/html instead of an MCP message.")
+        assert all.contains("moved: it moved to /json (HTTP 307)") && all.contains("mute: it did not answer in time.")
+        assert all.contains("down: it could not be reached") && all.contains("keyed: 16 tools")
+        assert h.call("mcp__cut__echo", "{}").text == "MCP server cut: the stream ended before the answer."
+    }
+}

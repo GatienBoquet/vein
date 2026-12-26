@@ -1,0 +1,278 @@
+namespace vein
+
+test "a streamed tool call is put back together" {
+    let r = Reply.new()
+    let _ = r.take(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":""}}]}}]}"#)?
+    let _ = r.take(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}"#)?
+    let _ = r.take(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}"#)?
+    let _ = r.take(r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#)?
+    assert r.finish == "tool_calls" && r.input == 7 && r.output == 3
+    assert r.calls.len() == 1 && r.calls[0].name == "read"
+    assert reply_message(r).to_str()? == r#"{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"c1","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]}"#
+}
+
+test "null content and null usage are fine" {
+    let r = Reply.new()
+    assert r.take(r#"{"choices":[{"delta":{"content":null},"finish_reason":null}],"usage":null}"#)? == ""
+    assert r.take(r#"{"choices":[{"delta":{"content":"hé"}}]}"#)? == "hé"
+}
+
+test "a request is valid JSON with every message in it" {
+    let h = History.new()
+    h.add(text_message("user", "say \"hi\"\n").view_of())
+    h.add(tool_message("c1", "ok").view_of())
+    let body = request_body(Model { base_url: "", key: "", id: "m" }, "sys", h, []).to_str()?
+    let v = std.json.Value.parse(body)?
+    assert (v.get("messages")?).len() == 3 && (v.get("tools")?).len() == 4
+}
+
+test "whole calls without an index stay apart" {
+    let r = Reply.new()
+    let _ = r.take(r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}},{"id":"b","function":{"name":"bash","arguments":"{}"}}]}}]}"#)?
+    assert r.calls.len() == 2 && r.calls[1].name == "bash"
+}
+
+test "the request fits old and new servers" {
+    let new = request_body(Model { base_url: "", key: "", id: "m" }, "s", History.new(), []).to_str()?
+    assert !new.contains("max_") && new.contains("include_usage")
+    let old = request_body(Model { base_url: "", key: "", id: "m", max_tokens: 9, limit_field: "max_tokens", usage: false }, "s", History.new(), []).to_str()?
+    assert old.contains(r#""max_tokens":9"#) && !old.contains("stream_options")
+}
+
+test "an error inside the stream is noticed" {
+    assert stream_error(r#"{"error":{"message":"overloaded","code":502}}"#)? == Option.Some("overloaded")
+    assert stream_error(r#"{"choices":[]}"#)? == Option.None
+}
+
+priv fn model(thinking: str) -> Model { Model { base_url: "", key: "", id: "m", thinking: thinking.clone() } }
+
+test "the thinking level goes where each API wants it" {
+    for (level, sent) in [("off", "none"), ("minimal", "minimal"), ("xhigh", "xhigh"), ("max", "max")] {
+        let chat = std.json.Value.parse(request_body(model(level), "s", History.new(), []).to_str()?)?
+        assert (chat.get("reasoning_effort")?.as_str() ?? "") == sent
+        let plan = std.json.Value.parse(plan_request_body(model(level), "s", History.new(), []).to_str()?)?
+        assert (plan.get("reasoning")?.get("effort")?.as_str() ?? "") == sent
+        assert (plan.get("include")?.at(0)?.as_str() ?? "") == "reasoning.encrypted_content"
+    }
+    assert !request_body(model(""), "s", History.new(), []).to_str()?.contains("reasoning")
+    assert !plan_request_body(model(""), "s", History.new(), []).to_str()?.contains(r#""reasoning":"#)
+}
+
+test "images go along as data URLs, in the form of each API" {
+    let i = Input { text: "what \"is\" this?", images: [Image { mime: "image/png", data: "QUJD" }, Image { mime: "image/webp", data: "RA==" }] }
+    let chat = std.json.Value.parse(user_message(false, i).to_str()?)?.get("content")?
+    assert chat.len() == 3 && (chat.at(0)?.get("type")?.as_str() ?? "") == "text" && (chat.at(0)?.get("text")?.as_str() ?? "") == i.text
+    assert (chat.at(1)?.get("type")?.as_str() ?? "") == "image_url"
+    assert (chat.at(2)?.get("image_url")?.get("url")?.as_str() ?? "") == "data:image/webp;base64,RA=="
+    let plan = std.json.Value.parse(user_message(true, i).to_str()?)?.get("content")?
+    assert plan.len() == 3 && (plan.at(0)?.get("type")?.as_str() ?? "") == "input_text"
+    assert (plan.at(1)?.get("type")?.as_str() ?? "") == "input_image" && (plan.at(1)?.get("image_url")?.as_str() ?? "") == "data:image/png;base64,QUJD"
+}
+
+test "a message is plain text without images, and has no empty text part with them" {
+    for plan in [true, false] { assert user_message(plan, Input.of("hi")).to_str()? == r#"{"role":"user","content":"hi"}"# }
+    let only = Input { text: "", images: [Image { mime: "image/png", data: "QUJD" }] }
+    assert std.json.Value.parse(user_message(false, only).to_str()?)?.get("content")?.len() == 1
+}
+
+/// Specs as a hub keeps them.
+priv fn kept_specs(raw: Vec<str>) -> Vec<str> { raw.map { s => tool_spec(s) ?? "" } }
+
+test "outside tools join both requests, and a bad spec can't spoil them" {
+    let extra: Vec<str> = [
+        r#"{"name":"good","description":"d","parameters":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},"annotations":{}}"#,
+        r#"{ "name": "none" }"#,
+        r#"{"name":"nulls","description":null,"parameters":null}"#,
+        r#"{"name":"list","description":"d","parameters":["a"]}"#,
+        r#"{"name":"bare","parameters":{"type":"object","additionalProperties":false}}"#,
+        r#"{"name":"untyped","parameters":{"properties":{"a":{}}}}"#,
+        r#"{"description":"no name"}"#, r#"{"name":"cut","param"#, "", "{}"
+    ]
+    let chat = std.json.Value.parse(request_body(model(""), "s", History.new(), kept_specs(extra)).to_str()?)?.get("tools")?
+    let plan = std.json.Value.parse(plan_request_body(model(""), "s", History.new(), kept_specs(extra)).to_str()?)?.get("tools")?
+    assert chat.len() == 10 && plan.len() == 10
+    for i in 0..10 {
+        assert (chat.at(i)?.get("type")?.as_str() ?? "") == "function" && (plan.at(i)?.get("type")?.as_str() ?? "") == "function"
+        let f = chat.at(i)?.get("function")?
+        assert (f.get("name")?.as_str() ?? "") == (plan.at(i)?.get("name")?.as_str() ?? "")
+        for p in [f.get("parameters")?, plan.at(i)?.get("parameters")?] {
+            assert (p.get("type")?.as_str() ?? "") == "object" && (try p.get("properties")).is_ok()
+        }
+    }
+    assert chat.at(4)?.get("function")?.get("parameters")?.get("required")?.len() == 1
+    assert (try chat.at(4)?.get("function")?.get("annotations")).is_err()
+    assert (try chat.at(8)?.get("function")?.get("parameters")?.get("additionalProperties")).is_ok()
+}
+
+test "schemas of outside tools are changed where OpenAI would refuse them" {
+    let extra: Vec<str> = [r#"{"name":"t","parameters":{"type":"object","anyOf":[{"required":["a"]}],"required":["a"],"$defs":{"d":{"type":"array"}},"properties":{"a":{"type":"array"},"type":{"type":["array","null"],"items":{"type":"array","description":"x"}},"c":{"anyOf":[{"type":"array"},{"enum":["array"]}]},"d":true}}}"#]
+    let body = plan_request_body(model(""), "s", History.new(), kept_specs(extra)).to_str()?
+    assert std.json.Value.parse(body)?.get("tools")?.len() == 5
+    assert body.contains(r#""parameters":{"type":"object","required":["a"],"$defs":{"d":{"type":"array","items":{}}},"properties":{"a":{"type":"array","items":{}},"type":{"type":["array","null"],"items":{"type":"array","description":"x","items":{}}},"c":{"anyOf":[{"type":"array","items":{}},{"enum":["array"]}]},"d":true}}"#)
+}
+
+priv fn body_of(plan: bool, m: Model, h: History) -> str fails { std.Malformed } {
+    if plan { plan_request_body(m, "sys", h, []).to_str()? } else { request_body(m, "sys", h, []).to_str()? }
+}
+
+test "a later request starts with all the bytes of the one before, so servers can reuse their work" {
+    let h = History.new()
+    h.add(text_message("user", "go").view_of())
+    let m = Model { base_url: "https://api.openai.com/v1", key: "", id: "gpt-5.2", thinking: "low" }
+    for plan in [false, true] {
+        let before = body_of(plan, m, h)?
+        let more = h.clone()
+        more.add(tool_message("c1", "ok").view_of())
+        let after = body_of(plan, m, more)?
+        let same = before.find("],\"tools\":")?
+        assert after.starts_with(before[0..same]) && after.ends_with(before[same..before.len()])
+    }
+}
+
+test "on a ChatGPT plan the system prompt is the first message" {
+    let h = History.new()
+    for n in 0..2 {
+        let input = std.json.Value.parse(plan_request_body(model(""), "be \"brief\"", h, []).to_str()?)?.get("input")?
+        assert input.len() == n + 1
+        assert (input.at(0)?.get("role")?.as_str() ?? "") == "developer" && (input.at(0)?.get("content")?.as_str() ?? "") == "be \"brief\""
+        h.add(text_message("user", "hi").view_of())
+    }
+}
+
+priv fn sends(url: str, id: str) -> bool fails { std.Malformed } {
+    let h = History.new()
+    h.add(text_message("user", "hi").view_of())
+    body_of(false, Model { base_url: url.clone(), key: "", id: id.clone() }, h)?.contains("\"prompt_cache_key\":\"${h.cache_key()}\"")
+}
+
+test "only OpenAI's own server gets a cache key, and only for the models it helps" {
+    let own = "https://api.openai.com/v1"
+    for id in ["gpt-4o", "gpt-4.1-mini", "gpt-5", "gpt-5-mini", "gpt-5.2", "gpt-5.5-2026-04-01", "o3", "o4-mini"] { assert sends(own, id)? }
+    for id in ["gpt-5.6", "gpt-5.6-sol", "gpt-5.10", "gpt-6-luna", "gpt-6.2-sol", "gpt-10", "gpt-", "gpt-oss-120b", "chat-latest", "o", "omni", ""] { assert !sends(own, id)? }
+    for url in ["http://127.0.0.1:8080/v1", "https://openrouter.ai/api/v1", "https://api.openai.com.example.org/v1", "http://api.openai.com/v1"] { assert !sends(url, "gpt-5.2")? }
+}
+
+test "a picture's data is escaped only when it needs to be" {
+    for data in ["QUJD", "", "a\"b\\"] {
+        let i = Input { text: "", images: [Image { mime: "image/\"x", data: data.clone() }] }
+        assert (std.json.Value.parse(user_message(true, i).to_str()?)?.get("content")?.at(0)?.get("image_url")?.as_str() ?? "") == "data:image/\"x;base64,$data"
+    }
+}
+
+test "errors that mean the conversation is too long" {
+    for (status, body) in [
+        (400u16, r#"{"error":{"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 130011 tokens. Please reduce the length of the messages.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#),
+        (400, r#"{"error":{"message":"Your input exceeds the context window of this model. Please adjust your input and try again.","code":"context_length_exceeded","param":"input"}}"#),
+        (0, r#"{"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model.","param":"input"}"#),
+        (400, r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error","n_prompt_tokens":9000,"n_ctx":4096}}"#),
+        (500, r#"{"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}}"#),
+        (400, r#"{"object":"error","message":"This model's maximum context length is 8192 tokens. However, you requested 9216 tokens (8704 in the messages, 512 in the completion). Please reduce the length of the messages or completion.","type":"BadRequestError","code":400}"#),
+        (400, r#"{"error":{"message":"prompt too long; exceeded max context length by 412 tokens","type":"invalid_request_error"}}"#),
+        (400, r#"{"error":"The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input"}"#),
+        (0, r#"{"error":{"message":"Reached context length of 4096 tokens with model (arch: qwen2) which does not currently support mid-generation context overflow. Try reloading with a larger context length or shortening the prompt/chat."}}"#),
+        (400, r#"{"error":{"message":"This endpoint's maximum context length is 131072 tokens. However, you requested about 140210 tokens (139000 of text input, 1210 of tool input). Please reduce the length of either one.","code":400,"metadata":{"provider_name":null}}}"#),
+        (400, r#"{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"message\":\"prompt is too long: 213462 tokens > 200000 maximum\"}","provider_name":"X"}}}"#),
+        (400, r#"{"error":{"message":"input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"}}"#),
+        (400, r#"{"error":{"message":"The input token count (1196265) exceeds the maximum number of tokens allowed (1048575).","status":"INVALID_ARGUMENT"}}"#),
+        (400, r#"{"error":{"message":"litellm.ContextWindowExceededError: litellm.BadRequestError"}}"#),
+        (422, r#"{"error":"Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 5000 `inputs` tokens and 512 `max_new_tokens`"}"#),
+        (413, "<html><body>413 Request Entity Too Large</body></html>")
+    ] {
+        assert is_overflow(status, body)
+        let e = chat_error(status, body)
+        assert e.overflow && !e.retry
+        assert plan_error(status, body).overflow && !plan_error(status, body).retry
+    }
+}
+
+test "errors that a shorter conversation would not cure" {
+    for (status, body) in [
+        (429u16, r#"{"error":{"message":"Rate limit reached for m on tokens per min (TPM): Limit 30000, Used 28000, Requested 4000. Please try again in 4s.","type":"tokens","code":"rate_limit_exceeded"}}"#),
+        (429, r#"{"error":{"message":"Request too large for m: Limit 30000, Requested 41000. The input or output tokens must be reduced in order to run successfully.","code":"rate_limit_exceeded"}}"#),
+        (413, r#"{"error":{"message":"Request too large for model `m` on tokens per minute (TPM): Limit 6000, Requested 7411, please reduce your message size and try again.","type":"tokens","code":"rate_limit_exceeded"}}"#),
+        (0, r#"{"error":{"message":"Too many tokens, please wait before trying again. Too many requests","code":429}}"#),
+        (400, r#"{"error":{"message":"max_tokens is too large: 200000. This model supports at most 128000 completion tokens, whereas you provided 200000.","param":"max_tokens","code":"invalid_value"}}"#),
+        (400, r#"{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 9000. This model's maximum context length is 8192 tokens and your request has 20 input tokens (9000 > 8192 - 20).","code":400}}"#),
+        (400, r#"{"error":{"message":"max_tokens: 200000 > 128000, which is the maximum allowed number of output tokens"}}"#),
+        (429, r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#),
+        (402, r#"{"error":{"message":"This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 1200.","code":402}}"#),
+        (500, r#"{"error":"Post \"http://127.0.0.1:1/completion\": context deadline exceeded"}"#),
+        (404, r#"{"error":{"message":"The model `m` does not exist","code":"model_not_found"}}"#),
+        (401, r#"{"error":{"message":"Incorrect API key provided"}}"#),
+        (503, ""), (400, "{}")
+    ] {
+        assert !is_overflow(status, body)
+        assert !chat_error(status, body).overflow && !plan_error(status, body).overflow
+        assert chat_error(status, body).retry == (status == 429 || status >= 500)
+    }
+}
+
+test "a refused thinking level says how to change it" {
+    let refused = [
+        chat_error(400, r#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'max' with this model.","param":"reasoning_effort","code":"unsupported_value"}}"#),
+        plan_error(400, r#"{"error":{"message":"Unsupported value: 'max' is not supported with this model.","param":"reasoning.effort","code":"unsupported_value"}}"#),
+        chat_error(0, "\"m\" does not support thinking")
+    ]
+    for e in refused {
+        let said = with_advice(model("max"), e).message
+        assert said.contains("/thinking") && said.contains("\"max\"") && said.contains(e.message)
+    }
+    let other = chat_error(400, r#"{"error":{"message":"bad tool"}}"#)
+    assert with_advice(model("max"), other).message == other.message
+    let long = with_advice(model("max"), chat_error(400, r#"{"error":{"code":"context_length_exceeded"}}"#))
+    assert long.overflow && !long.retry && !long.message.contains("/thinking")
+}
+
+test "thinking text stays out of the answer" {
+    let r = Reply.new()
+    for key in ["reasoning_content", "reasoning"] {
+        assert r.take(r#"{"choices":[{"delta":{"role":"assistant","content":null,"KEY":"hmm"}}]}"#.replace("KEY", key))? == ""
+        assert r.take(r#"{"choices":[{"delta":{"content":"","KEY":"hmm"}}]}"#.replace("KEY", key))? == ""
+    }
+    assert r.take(r#"{"choices":[{"delta":{"content":"yes"}}]}"#)? == "yes"
+    let p = Reply.new()
+    for kind in ["response.reasoning_text.delta", "response.reasoning_summary_text.delta"] {
+        assert p.take_plan(r#"{"type":"KIND","delta":"hmm"}"#.replace("KIND", kind))?.is_none()
+    }
+    assert p.take_plan(r#"{"type":"response.output_text.delta","delta":"yes"}"#)? is .Some(Piece.Text { delta: "yes" })
+    assert r.text.to_str()? == "yes" && p.text.to_str()? == "yes"
+}
+
+test "model lists give the context size where servers put it" {
+    let list = read_models(r#"{"object":"list","data":[
+        {"id":"router","context_length":1000000,"top_provider":{"context_length":200000,"max_completion_tokens":null}},
+        {"id":"vllm","max_model_len":32768},
+        {"id":"llama","context_length":131072,"meta":{"n_ctx":8192,"n_ctx_train":131072}},
+        {"id":"trained","meta":{"n_ctx_train":131072}},
+        {"id":"odd","context_length":null,"top_provider":null,"meta":"x","max_model_len":"big"},
+        {"id":"openai","object":"model","owned_by":"openai"}]}"#, false)?
+    let sizes: Vec<u64> = [200000, 32768, 8192, 0, 0, 0]
+    assert list.len() == 6
+    for i in 0..6 { assert list[i].window == sizes[i] && list[i].efforts.len() == 0 }
+}
+
+test "a plan's list gives its levels by Vein's names" {
+    let list = read_models(r#"{"models":[
+        {"slug":"a","visibility":"list","context_window":500000,"supported_reasoning_levels":[{"effort":"high","description":"x"},{"effort":"none","description":""},{"effort":"ultra"}]},
+        {"slug":"b","visibility":"hide"}, {"slug":"c","visibility":"list","context_window":null,"supported_reasoning_levels":[]}]}"#, true)?
+    assert list.len() == 2 && list[0].id == "a" && list[0].window == 500000
+    assert std.text.join(list[0].efforts, " ") == "off high"
+    assert list[1].window == 0 && list[1].efforts.len() == 0
+    assert (try read_models("[]", false)).is_err()
+}
+
+test "known models and their snapshots have a size, others none" {
+    assert known_window("gpt-6.2-sol") == 922000 && known_window("gpt-5.4-mini-2026-03-17") == 272000
+    assert known_window("gpt-6.2-sol-pro") == 0 && known_window("openai/gpt-oss-20b") == 0 && known_window("") == 0
+}
+
+test "errors are told in the server's sentence, not its JSON" {
+    let refused = r#"{"error":{"message":"Incorrect API key provided: bad.","code":"invalid_api_key"}}"#
+    assert chat_error(401, refused).message == "HTTP 401: Incorrect API key provided: bad."
+    assert server_words(r#"{"detail":"Not here"}"#) == "Not here" && server_words(r#"{"error":"gone"}"#) == "gone"
+    assert server_words("<html>") == "<html>" && server_words("{}") == "{}" && server_words("") == ""
+    let m = model("")
+    m.key = NO_KEY.clone()
+    assert with_advice(m, chat_error(401, refused)).message.starts_with("The server wants an API key: set OPENAI_API_KEY.")
+    assert no_answer(http.RequestError.Connect { detail: "h:1: Connection refused" }).starts_with("No connection to h:1: Connection refused. Check")
+}

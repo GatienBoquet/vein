@@ -1,0 +1,148 @@
+/// The Responses API, which is what a ChatGPT plan and OpenAI's newest models can be used with. Nothing is stored at OpenAI,
+/// so each turn's output items, encrypted reasoning included, are sent back as they came.
+namespace vein
+
+/// The system prompt goes in as the first message rather than as `instructions`: from GPT-6.2 on
+/// OpenAI puts those behind the conversation, where they are read anew and paid for in full every time.
+/// https://developers.openai.com/api/docs/guides/prompt-caching (December 2026)
+pub fn plan_request_body(m: Model, system: str, h: History, extra: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(h.wire.len() + system.len() + 4096)
+    b.push_str(r#"{"model":"#)
+    std.json.push_str(mut b, m.id)
+    push_cache_key(mut b, m, h)
+    b.push_str(r#","store":false,"stream":true"#)
+    if reasons(m.id) { b.push_str(r#","include":["reasoning.encrypted_content"]"#) }
+    if m.max_tokens > 0 {
+        b.push_str(r#","max_output_tokens":"#)
+        b.push_u64(m.max_tokens)
+    }
+    // Short answers: what the model writes is read again with every later call.
+    if m.terse && talks_to_measure(m.id) { b.push_str(r#","text":{"verbosity":"low"}"#) }
+    if m.thinking.len() > 0 {
+        b.push_str(r#","reasoning":{"effort":"#)
+        std.json.push_str(mut b, effort_name(m.thinking))
+        b.push_byte('}')
+    }
+    b.push_str(r#","input":["#)
+    b.push_bytes(text_message("developer", system).view_of())
+    if h.wire.len() > 0 { b.push_byte(',') }
+    b.push_bytes(h.wire.view_of())
+    b.push_byte(']')
+    if m.tools != .None { push_tools(mut b, true, m.tools == .Web, extra) }
+    b.push_byte('}')
+    b
+}
+
+pub fn plan_tool_message(id: str, text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 64)
+    b.push_str(r#"{"type":"function_call_output","call_id":"#)
+    std.json.push_str(mut b, id)
+    b.push_str(r#","output":"#)
+    std.json.push_str(mut b, text)
+    b.push_byte('}')
+    b
+}
+
+/// A whole turn as one session entry, so a turn is saved with all its items or not at all.
+pub fn turn_entry(r: Reply) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(r.items.wire.len() + 64)
+    b.push_str(r#"{"type":"turn","calls":"#)
+    b.push_u64(r.calls.len())
+    b.push_str(r#","items":["#)
+    b.push_bytes(r.items.wire.view_of())
+    b.push_str("]}")
+    b
+}
+
+/// Folds one Responses stream event into `r` and returns what it brought. `r.finish` is set by
+/// the event that ends the reply.
+pub fn Reply.take_plan(mut r: Reply, data: str) -> Option<Piece> fails { std.json.Bad, ChatError } {
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match c.str_or("type", "")? {
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let t = c.str_or("delta", "")?
+            r.text.push_str(t)
+            return if t.len() > 0 { .Some(Piece.Text { delta: t }) } else { .None }
+        }
+        "response.output_item.added" => {
+            let kind = c.field("item")?.str_or("type", "")?
+            if kind == "web_search_call" { return .Some(Piece.Searching) }
+            // What the model says around a search comes as messages of their own.
+            if kind == "message" && r.text.len() > 0 {
+                r.text.push_str("\n\n")
+                return .Some(Piece.Text { delta: "\n\n" })
+            }
+        }
+        "response.output_item.done" => {
+            let item = c.field("item")?
+            let kind = item.str_or("type", "")?
+            if kind == "web_search_call" {
+                r.items.add(item.raw()?)
+                return .Some(Piece.Searched { id: item.str_or("id", "")?, args: search_args(item)? })
+            }
+            if kind == "function_call" {
+                r.calls.push(ToolCall {
+                    id: item.field("call_id")?.as_str()?
+                    name: item.field("name")?.as_str()?
+                    args: text_bytes(item.str_or("arguments", "")?)
+                })
+            }
+            // Reasoning without its encrypted content can't be sent back.
+            if kind != "reasoning" || item.opt_str("encrypted_content")?.is_some() { r.items.add(item.raw()?) }
+        }
+        "response.completed" => {
+            r.finish = "stop"
+            if c.field("response")?.opt_field("usage")? is .Some(u) {
+                r.input = u.u64_or("input_tokens", 0)?
+                r.cached = cached_of(u, "input_tokens_details")
+                r.output = u.u64_or("output_tokens", 0)?
+            }
+        }
+        "response.incomplete" => {
+            // Keep the text only: a call or reasoning cut short can't be continued from.
+            r.finish = "length"
+            r.items = History.new()
+            if r.text.len() > 0 { r.items.add(text_message("assistant", std.text.from_utf8_lossy(r.text.view_of())).view_of()) }
+        }
+        "response.failed" => {
+            let raw = std.text.from_utf8_lossy(c.field("response")?.field("error")?.raw()?)
+            fail plan_error(0, raw)
+        }
+        "error" => fail plan_error(0, data)
+        _ => {}
+    }
+    .None
+}
+
+/// What a `web_search_call` item did, as JSON.
+pub fn search_args(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    match item.opt_field("action")? {
+        .Some(action) => std.text.from_utf8_lossy(action.raw()?)
+        .None => "{}"
+    }
+}
+
+priv fn text_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// What a failed request on a ChatGPT plan means for the user, and whether to try again.
+pub fn plan_error(status: u16, body: str) -> ChatError {
+    let detail = server_words(body)
+    if body.contains("usage_limit_exceeded") {
+        return ChatError { message: "Your ChatGPT plan's usage limit for this app is reached. Check or change it at $USAGE_URL\n$detail" }
+    }
+    if body.contains("subscription_sharing_user_not_eligible") {
+        return ChatError { message: "This ChatGPT account or workspace can't use its plan in other apps.\n$detail" }
+    }
+    if status == 401 || body.contains("subscription_sharing_invalid_user") {
+        return ChatError { message: "ChatGPT refused the sign-in. If it keeps happening, run vein --login again.\n$detail" }
+    }
+    let busy = body.contains("subscription_sharing_usage_unavailable") || body.contains("subscription_sharing_user_unavailable")
+        || body.contains("\"server_error\"") || body.contains("\"rate_limit_exceeded\"")
+    let overflow = is_overflow(status, body)
+    ChatError { message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }, retry: !overflow && (busy || status == 429 || status >= 500), overflow }
+}

@@ -1,0 +1,106 @@
+# The Vein manual
+
+Everything beyond the [README](../README.md). `vein --help` lists every option.
+
+## With an API key
+
+```sh
+export OPENAI_API_KEY=...
+vein --list-models                   # tests the address and the key
+vein                                 # chat; asks for a model the first time
+vein -p --model MODEL "fix the failing test"     # one answer, then exit
+```
+
+For another server that speaks OpenAI's API, a local one included, name it:
+
+```sh
+export OPENAI_BASE_URL=http://localhost:11434/v1
+```
+
+OpenAI itself is asked through its Responses API, every other server through Chat Completions. If one refuses `stream_options` or `max_completion_tokens`, add `--legacy`.
+
+## With a ChatGPT plan
+
+```sh
+vein --login                       # opens the browser; add --paste if it is on another machine
+vein --chatgpt                     # chat, or add -p for one answer
+vein --logout
+```
+
+To use the plan without `--chatgpt`, turn it on in `/settings`; `--api` then goes back to the key for one run.
+
+This uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) for open-source tools and personal projects that run locally. A paid or hosted app needs OpenAI's approval first. Usage counts against your plan: see <https://chatgpt.com/settings/usage>.
+
+The sign-in is kept in `~/.vein/chatgpt.json`, readable only by you. Treat it like a password. Commands the agent runs have your rights, so they can read it too. If signing in again keeps failing, delete that file to register afresh.
+
+The plan keeps its own sessions, so `--continue` does not carry over from API-key chats. `--max-tokens`, `--legacy` and `--base-url` don't apply to it.
+
+Vein names each conversation to OpenAI (`session-id`), so that all its calls reach the machine that has the earlier ones in its cache, where they cost a tenth or less. `/session` shows how much came from there, and `--mode json` reports it as `cached`.
+
+
+## Searching the web
+
+On a ChatGPT plan the model can search the web, on OpenAI's side, and links its sources. `--no-web` or `/settings` turns that off.
+
+## The screen
+
+| Key | Does |
+|---|---|
+| Enter | sends; while the agent works, it reads the message at its next step |
+| Ctrl-Q, Alt-Enter | sends once the agent is done |
+| Ctrl-J, or `\` then Enter | new line; Shift-Enter too, in terminals that tell it from Enter |
+| Esc | stops the agent and what it started, or closes a menu |
+| Ctrl-C | stops the agent, or clears the input; twice to leave |
+| Up, Down | move in the input, then through earlier prompts |
+| `@`, Tab | find a file |
+| Alt-V, Ctrl-V | attach the picture on the clipboard; Backspace in an empty input removes it |
+| Ctrl-L, Shift-Tab | the model; how hard it thinks |
+| Ctrl-O | long output, prompts and summaries in full |
+| Page Up, Page Down, wheel | scroll |
+
+Windows Terminal keeps Alt-Enter and Ctrl-V for itself, hence Ctrl-Q and Alt-V. Drag over text with the mouse to copy it; at the top or bottom edge the view moves on. Shift gives the mouse back to the terminal. The path of a picture (PNG, JPEG, GIF or WebP), pasted or dropped, attaches the picture.
+
+`!command` runs a command and shows it to the model; `!!command` keeps it from the model.
+
+| Command | Does |
+|---|---|
+| `/model`, `/thinking` | choose; what you choose is kept |
+| `/compact` | summarises the conversation; words after it say what to keep in mind |
+| `/new`, `/resume`, `/name` | sessions |
+| `/session`, `/export`, `/copy` (`/copy all` for the whole conversation) | facts about the session; write it as HTML or `.md`; copy the last answer |
+| `/settings`, `/mcp`, `/help` | defaults; MCP servers; keys |
+| `/permissions` | who decides about commands: you, a second model, or nobody |
+| `/auto` | stops or starts asking before commands |
+| `/quit` | leaves |
+
+Commands, MCP tools, and changes outside the working folder, through a link or to hidden files and folders such as `.git` ask first: `y` once, `a` for the rest of this run, `n` no. `--auto` or `/auto` turns that off. **`-p` and `--plain` never ask**, and run everything unless review is on. 
+
+**`/permissions review`** (or `--permission review`) puts a second model in between: it reads each of those calls next to what you asked for, lets ordinary work run, and leaves the rest to you with its reason. On a ChatGPT plan that is GPT-6 Luna, elsewhere the model in use; `"reviewer"` in `settings.json` names another. Commands that plainly only look, such as `ls` or `grep`, skip it. It never forbids, and an answer that is unclear, late or missing counts as a doubt. With `-p` and `--plain`, where nobody can be asked, a doubt means the call is not run. It does not see what is inside a script that a command starts, and it can be wrong.
+
+All of this is a check on the agent, not a sandbox: a command you allow has all your rights. Reading never asks, wherever the file is. Commands and MCP servers inherit your environment, `OPENAI_API_KEY` included.
+
+`--plain` is a simpler chat, line by line. `--mode json` prints one event per line.
+
+
+## Its files
+
+They are in `~/.vein`, or the folder in `VEIN_DIR`.
+
+- `settings.json`: `model`, `base_url`, `chatgpt`, `thinking`, `window` (tokens the model takes, when the server doesn't say), `auto_compact`, `web_search`, `permission` (`ask`, `review` or `auto`) and `reviewer`. Options come first, then the environment, then this file.
+- `AGENTS.md`, or else `CLAUDE.md`: instructions for every project. Those of the project and the folders above it are read too, without asking; `--no-context-files` leaves all of them out.
+- `skills/NAME/SKILL.md`: skills in the [Agent Skills](https://agentskills.io) format, also read from `~/.agents/skills`. The model reads one when it needs it, or you call it with `/skill:NAME`.
+- `prompts/NAME.md`: prompt templates, called with `/NAME arguments`. `$1`, `$2` and `$@` stand for the arguments.
+- `mcp.json`: MCP servers, over stdio or HTTP.
+- `sessions/`, with a folder of its own for the ChatGPT plan (`chatgpt/`) and for OpenAI with a key (`openai/`): one JSONL file per session, by folder. `-c` carries on the latest, `--resume` lists them.
+
+```json
+{ "mcpServers": {
+  "files": { "command": "npx", "args": ["-y", "some-mcp-server"] },
+  "tickets": { "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${MY_TOKEN}" } }
+} }
+```
+
+A project can bring its own `.vein/skills`, `.agents/skills`, `.vein/prompts` and `.vein/mcp.json`. Vein asks once per project whether to load them and keeps the answer in `trust.json`. A yes holds for that repository, also for what a later `git pull` brings, but not for another one cloned into it. `-p` and `--plain` cannot ask: they leave them out until you have said yes in the screen.
+
+Long conversations are summarised before they reach the model's limit, unless you turn that off in `/settings`.
+

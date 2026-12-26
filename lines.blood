@@ -1,0 +1,694 @@
+/// Styled lines, already wrapped to a width: what the conversation is made of on screen. Pure.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Text, Strong, Em, Quiet, Faint, Accent, Link, Ok, Warn, Danger, Code, Keyword, Quoted, Number, Type }
+
+@derive(Copy, Eq, Show)
+pub enum Back { None, User, Added, Removed, Code }
+
+pub struct Seg {
+    pub text: str
+    pub ink: Ink
+}
+
+/// How a line goes on from the one above, for text that is copied.
+@derive(Copy, Eq)
+pub enum Join {
+    Own
+    /// The same paragraph, wrapped at a space.
+    Spaced
+    /// The same word or line, cut because it was too long.
+    Direct
+}
+
+pub struct Line {
+    pub segs: Vec<Seg>
+    pub back: Back
+    pub join: Join = .Own
+    /// Cells at its start that only set it in.
+    pub margin: u64 = 0
+}
+
+pub struct Page {
+    pub lines: Vec<Line>
+    pub width: u64
+}
+
+pub fn seg(text: str, ink: Ink) -> Seg { Seg { text: text.clone(), ink } }
+
+/// `s` without anything a terminal would act on, and with tabs as spaces.
+pub fn clean(s: str) -> str { if s.contains("\t") { terminal.sanitize(s.replace("\t", "    ")) } else { terminal.sanitize(s) } }
+
+/// `s` with everything a terminal would act on, or a reader could miss, spelled out. For what a call
+/// will do: `clean` drops whole escape sequences, and a command could hide half of itself in one.
+pub fn visible(s: str) -> str {
+    let text = s.replace("\r\n", "\n").replace("\t", "    ")
+    if !terminal.has_term_hazard(text) { return text }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line: view str = text[at..end]
+        if terminal.has_term_hazard(line) {
+            for c in line.chars() {
+                let one = std.text.from_scalar(c)
+                out.push(if terminal.is_term_hazard(c) { terminal.sanitize_visible(one) } else { one })
+            }
+        } else { out.push(line) }
+        if end < text.len() { out.push("\n") }
+        at = end + 1
+    }
+    out
+}
+
+pub fn cells(s: str) -> u64 { ui.tokens.str_width_with(s, ui.tokens.WidthMethod.Unicode) }
+
+pub fn Page.blank(mut p: Page) { p.lines.push(Line { segs: [], back: .None }) }
+
+/// Adds one paragraph, wrapped. `first` starts its first row and `rest` the others.
+pub fn Page.para(mut p: Page, segs: Vec<Seg>, first: str, rest: str, gutter: Ink, back: Back) {
+    let text = ""
+    for s in segs { text.push(s.text) }
+    let at: u64 = 0
+    let head = first.clone()
+    let join = Join.Own
+    // The segments that end before `at`, and their length: a long line has many, and many rows.
+    let past: u64 = 0
+    let gone: u64 = 0
+    loop {
+        let used = cells(head)
+        let room = if p.width > used + 4 { p.width - used } else { 4 }
+        let cut = ui.tokens.wrap_break_with(text, at, text.len(), room, ui.tokens.WidthMethod.Unicode)
+        let line = Line { segs: [], back, join, margin: if join != .Own || head.trim().len() == 0 { used } else { 0 } }
+        if head.len() > 0 { line.segs.push(seg(head, gutter)) }
+        while past < segs.len() && gone + segs[past].text.len() <= at {
+            gone += segs[past].text.len()
+            past += 1
+        }
+        let from = gone
+        for i in past..segs.len() {
+            if from >= cut.end { break }
+            let s = segs[i]
+            let to = from + s.text.len()
+            let lo = std.num.max(from, at)
+            let hi = std.num.min(to, cut.end)
+            if lo < hi { line.segs.push(Seg { text: s.text[lo - from..hi - from].clone(), ink: s.ink }) }
+            from = to
+        }
+        p.lines.push(line)
+        if cut.next <= at || cut.next >= text.len() { break }
+        at = cut.next
+        join = if cut.next > cut.end { .Spaced } else { .Direct }
+        head = rest.clone()
+    }
+}
+
+priv fn code_ink(t: syntax.Tone) -> Ink {
+    match t {
+        .Keyword | .Operator => .Keyword
+        .StringLit => .Quoted
+        .Comment => .Faint
+        .Number | .Constant => .Number
+        .Type | .Function => .Type
+        .Addition => .Ok
+        .Deletion => .Danger
+        _ => .Text
+    }
+}
+
+/// Source text in `language` (a name or a file extension).
+pub fn Page.code(mut p: Page, text: str, language: str, first: str, gutter: Ink, back: Back) {
+    let lexer = syntax.start(language)
+    let n: u64 = 0
+    let total = count_lines(text)
+    for raw in text.split("\n") {
+        if n >= total { break }
+        n += 1
+        p.code_line(mut lexer, clean(raw), first, gutter, back)
+    }
+}
+
+priv fn Page.code_line(mut p: Page, mut lexer: syntax.Lexer, line: str, first: str, gutter: Ink, back: Back) {
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    let segs: Vec<Seg> = []
+    let at: u64 = 0
+    for s in spans {
+        if s.start > at { segs.push(seg(line[at..s.start].clone(), .Text)) }
+        if s.end > s.start { segs.push(seg(line[s.start..s.end].clone(), code_ink(s.tone))) }
+        at = std.num.max(at, s.end)
+    }
+    if at < line.len() { segs.push(seg(line[at..line.len()].clone(), .Text)) }
+    p.para(segs, first, first, gutter, back)
+}
+
+priv fn text_of(bytes: [u8]) -> str { clean(std.text.from_utf8_lossy(bytes)) }
+
+/// Inline Markdown as segments, one list per hard line break.
+priv fn inline(mut inl: md.Inlines, bytes: [u8], base: Ink) -> Vec<Vec<Seg>> {
+    let rows: Vec<Vec<Seg>> = []
+    let row: Vec<Seg> = []
+    let strong: u64 = 0
+    let em: u64 = 0
+    let link = ""
+    inl.parse(bytes) { ev =>
+        let ink = if link.len() > 0 { Ink.Link } else if strong > 0 { Ink.Strong } else if em > 0 { Ink.Em } else { base }
+        match ev {
+            .Text(text) => row.push(Seg { text: text_of(text).replace("\n", " "), ink })
+            .Code(text) => row.push(Seg { text: text_of(text), ink: .Code })
+            .Html(text) => row.push(Seg { text: text_of(text), ink: .Faint })
+            .Autolink { text, .. } => row.push(Seg { text: text_of(text), ink: .Link })
+            .Open(tag) => if tag is .Strong { strong += 1 } else { em += 1 }
+            .Close(tag) => if tag is .Strong { strong -= 1 } else { em -= 1 }
+            .Link { dest, .. } => { link = text_of(dest) }
+            .EndLink => {
+                if row.len() > 0 && row[row.len() - 1].text != link { row.push(Seg { text: " ($link)", ink: .Faint }) }
+                link = ""
+            }
+            .Image { dest, .. } => row.push(Seg { text: "[image ${text_of(dest)}] ", ink: .Faint })
+            .EndImage => {}
+            .Break(kind) => if kind is .Hard {
+                rows.push(row.clone())
+                row.clear()
+            } else {
+                row.push(Seg { text: " ", ink: base })
+            }
+        }
+    }
+    rows.push(row)
+    rows
+}
+
+pub fn spaces(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(" ") }
+    s
+}
+
+/// Where the next block goes: inside which quotes and lists.
+priv struct Nest {
+    quotes: u64 = 0
+    /// Cells each open list indents by.
+    lists: Vec<u64>
+    /// The marker waiting for the first block of its item.
+    marker: str = ""
+}
+
+priv fn Nest.prefix(mut n: Nest) -> (str, str) {
+    let bar = ""
+    for _ in 0..n.quotes { bar.push("▌ ") }
+    let pad: u64 = 0
+    for w in n.lists { pad += w }
+    let rest = "$bar${spaces(pad)}"
+    if n.marker.len() == 0 { return (rest.clone(), rest) }
+    let first = "$bar${spaces(pad - std.num.min(pad, cells(n.marker)))}${n.marker}"
+    n.marker = ""
+    (first, rest)
+}
+
+/// Adds a Markdown document.
+pub fn Page.markdown(mut p: Page, src: str) {
+    let nest = Nest { lists: [] }
+    let start = p.lines.len()
+    md.parse_events(src, md.Flavor.Gfm) { batch, mut inl =>
+        for ev in batch.events { p.block(ev, batch.text, mut inl, mut nest, start) }
+    }
+}
+
+/// The language in what follows an opening fence.
+priv fn code_language(info: [u8]) -> str {
+    let lang = text_of(info).trim().clone()
+    let end = (try lang.find(" ")).ok() ?? lang.len()
+    lang[0..end].clone()
+}
+
+/// Adds one event of a document whose lines begin at `top`.
+priv fn Page.block(mut p: Page, ev: md.Block, source: [u8], mut inl: md.Inlines, mut nest: Nest, top: u64) {
+    let opens = match ev {
+        .Quote(_) | .EndQuote(_) | .EndList { .. } | .EndItem => false
+        .Item { position, .. } => position is .First { .. }
+        _ => nest.marker.len() == 0
+    }
+    if opens && nest.lists.len() == 0 && p.lines.len() > top { p.blank() }
+    match ev {
+        .Quote(count) => { nest.quotes += count }
+        .EndQuote(count) => { nest.quotes -= std.num.min(nest.quotes, count) }
+        .EndList { count, .. } => for _ in 0..count { let _ = try nest.lists.pop() }
+        .EndItem => {}
+        .Item { kind, position, task } => {
+            let marker = match kind { .Bullet => "• ", .Ordered(start) => "$start. " }
+            match task {
+                .Checked => { marker = "☑ " }
+                .Unchecked => { marker = "☐ " }
+                .None => {}
+            }
+            if position is .First { .. } { nest.lists.push(cells(marker)) }
+            nest.marker = marker
+        }
+        .Heading { text, .. } => {
+            let (first, rest) = nest.prefix()
+            for row in inline(mut inl, text.slice(source), .Accent) { p.para(row, first, rest, .Faint, .None) }
+        }
+        .Para { text, .. } => {
+            let (first, rest) = nest.prefix()
+            for row in inline(mut inl, text.slice(source), if nest.quotes > 0 { .Quiet } else { .Text }) {
+                p.para(row, first, rest, .Quiet, .None)
+                first = rest.clone()
+            }
+        }
+        .Rule => p.para([seg("────────", .Faint)], "", "", .Faint, .None)
+        .Code { info, text } => {
+            let (first, _) = nest.prefix()
+            p.code(text_of(text.slice(source)), code_language(info.slice(source)), "$first  ", .Faint, .Code)
+        }
+        .Raw(text) => for row in text_of(text.slice(source)).split("\n") { p.para([seg(row, .Faint)], "", "", .Faint, .None) }
+        .Table { text, .. } => p.table(mut inl, text.slice(source))
+    }
+}
+
+/// The start of a block that no list or quote holds: where it is in the text, the lines before it,
+/// and the marker of an empty list item that waits for it.
+priv struct Mark {
+    at: u64 = 0
+    lines: u64 = 0
+    marker: str = ""
+}
+
+/// An open code block, whose lines are added as they come.
+priv struct Fence {
+    ch: u8
+    run: u64
+    /// Goes before each line of code.
+    first: str
+    /// The first line that is not final: where it is, the lines before it, and the lexer there.
+    at: u64
+    lines: u64
+    lexer: syntax.Lexer
+    /// Holds what only the text as a whole can be cleaned of, so it is laid out as a whole.
+    odd: bool = false
+}
+
+/// How much of an answer that still grows is laid out for good: all before `mark`. Text only ever
+/// comes after what is there.
+pub struct Grown {
+    priv width: u64 = 0
+    priv mark: Mark = Mark {}
+    priv fence: Option<Fence> = .None
+    /// The final blocks that may define links, for the parser to read before the others.
+    priv defs: str = ""
+    /// The first final block with a link that a later definition could complete, and the length of
+    /// `defs` there.
+    priv links: Option<(Mark, u64)> = .None
+}
+
+/// Lays out the answer `src` in a page that `g` was the last to fill, or an empty one: the same
+/// lines as `markdown`, but the final ones stay as they are.
+pub fn Page.grow(mut p: Page, src: str, mut g: Grown) {
+    let kept = if g.fence is .Some(f) { f.lines } else { g.mark.lines }
+    if g.width != p.width || p.lines.len() < kept { g = Grown { width: p.width } }
+    loop {
+        if g.fence.is_none() && open_fence(src, g.mark) is .Some(f) {
+            p.lines.truncate(g.mark.lines)
+            if f.lines > g.mark.lines { p.blank() }
+            g.fence = .Some(f)
+        }
+        if g.fence is .Some(open) && !open.odd {
+            let f = open.clone()
+            let closed = p.fence_lines(src, mut f)
+            if closed {
+                g.mark = Mark { at: f.at, lines: p.lines.len() }
+                g.fence = .None
+                continue
+            }
+            let odd = f.odd
+            g.fence = .Some(f)
+            if !odd { return }
+        }
+        if p.grow_blocks(src, mut g) { return }
+    }
+}
+
+/// The code block that starts at `m`, once its first line is whole.
+priv fn open_fence(src: str, m: Mark) -> Option<Fence> {
+    let b: [u8] = src
+    if m.at >= b.len || (b[m.at] != '`' && b[m.at] != '~') { return .None }
+    let ch = b[m.at]
+    let end = std.bytes.find_byte(b, m.at, b.len, '\n')
+    let info = m.at
+    while info < end && b[info] == ch { info += 1 }
+    let run = info - m.at
+    if run < 3 || end == b.len || std.bytes.find_byte(b, info, end, '\r') < end { return .None }
+    if ch == '`' && std.bytes.find_byte(b, info, end, '`') < end { return .None }
+    let nest = Nest { lists: [], marker: m.marker.clone() }
+    let (first, _) = nest.prefix()
+    // A blank line comes before it, as before every block.
+    let lines = if m.marker.len() == 0 && m.lines > 0 { m.lines + 1 } else { m.lines }
+    .Some(Fence { ch, run, first: "$first  ", at: end + 1, lines, lexer: syntax.start(code_language(b[info..end])) })
+}
+
+/// Adds the lines of `f` that came since the last time. Returns whether its end came too.
+priv fn Page.fence_lines(mut p: Page, src: str, mut f: Fence) -> bool {
+    let b: [u8] = src
+    p.lines.truncate(f.lines)
+    while f.at < b.len {
+        let end = std.bytes.find_byte(b, f.at, b.len, '\n')
+        if closes_fence(b[f.at..end], f) {
+            if end == b.len { return false }
+            f.at = end + 1
+            return true
+        }
+        let line = src[f.at..end].clone()
+        if line.contains("\t") { line = line.replace("\t", "    ") }
+        if terminal.has_term_hazard(line) {
+            f.odd = true
+            return false
+        }
+        // What follows a line without its end may still change it.
+        let lexer = f.lexer
+        p.code_line(mut lexer, line, f.first, .Faint, .Code)
+        if end == b.len { return false }
+        f.lexer = lexer
+        f.at = end + 1
+        f.lines = p.lines.len()
+    }
+    false
+}
+
+priv fn closes_fence(line: [u8], f: Fence) -> bool {
+    let i: u64 = 0
+    while i < 3 && i < line.len && line[i] == ' ' { i += 1 }
+    let from = i
+    while i < line.len && line[i] == f.ch { i += 1 }
+    if i - from < f.run { return false }
+    while i < line.len && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    i == line.len
+}
+
+/// Lays out all that follows the final part, and makes final what has become so. Returns false
+/// when that turned out to begin too late: the text must be laid out again from the new `g.mark`.
+///
+/// The parser works line by line, and never goes back to a block once a line after it has begun
+/// another. So the blocks before the last one that begins on a whole line are final. A new parser
+/// that begins with that last one sees what the first one would, but for the definitions of links.
+priv fn Page.grow_blocks(mut p: Page, src: str, mut g: Grown) -> bool {
+    let b: [u8] = src
+    p.lines.truncate(g.mark.lines)
+    let nest = Nest { lists: [], marker: g.mark.marker.clone() }
+    // Where a new parser could begin, and the code, which defines no links.
+    let marks: Vec<Mark> = []
+    let codes: Vec<md.Span> = []
+    // The parser reads `defs` first. All else here counts from the start of `src`.
+    let defs = g.defs.len()
+    let base = g.mark.at
+    let done = base
+    md.parse_events("${g.defs}${src[base..]}", md.Flavor.Gfm) { batch, mut inl =>
+        for i in 0..batch.events.len {
+            let from = batch.sources[i]
+            if from.start < defs { continue }
+            let at = md.Span { start: from.start - defs + base, end: from.end - defs + base }
+            let ev = batch.events[i]
+            if nest.quotes == 0 && nest.lists.len() == 0 && line_after(b, done, at.start, base) is .Some(line) && settled(b, line, ev) {
+                marks.push(Mark { at: line, lines: p.lines.len(), marker: nest.marker.clone() })
+            }
+            done = std.num.max(done, at.end)
+            if ev is .Code { .. } { codes.push(at) }
+            p.block(ev, batch.text, mut inl, mut nest, 0)
+        }
+    }
+    g.settle(b, marks, codes)
+}
+
+/// The start of the line of `at`, when only blanks are between `done`, the end of the block before,
+/// and `at`. Anything else there would be a definition, and what follows one may be its paragraph.
+priv fn line_after(b: [u8], done: u64, at: u64, base: u64) -> Option<u64> {
+    if at < done { return .None }
+    let line: Option<u64> = if done == base { .Some(base) } else { .None }
+    for i in done..at {
+        if b[i] == '\n' { line = .Some(i + 1) } else if b[i] != ' ' && b[i] != '\t' && b[i] != '\r' { return .None }
+    }
+    line
+}
+
+/// Whether a block that begins with the line at `at` is there to stay, and is the same to a parser
+/// that begins with it.
+priv fn settled(b: [u8], at: u64, ev: md.Block) -> bool {
+    let end = std.bytes.find_byte(b, at, b.len, '\n')
+    if end == b.len { return false }
+    // Such a mark is dropped at the start of a text, and only there.
+    if b[at] == 0xEF && b.len - at >= 3 && b[at + 1] == 0xBB && b[at + 2] == 0xBF { return false }
+    // The line below makes it a table, not the end of a paragraph, where it could also look like
+    // the start of a list.
+    if ev is .Table { .. } { return b[at] == '|' && std.bytes.find_byte(b, end + 1, b.len, '\n') < b.len }
+    true
+}
+
+/// Takes the blocks before the last of `marks` as final. Returns false when a new definition may
+/// change what was final before; `g` is then as it was before that.
+priv fn Grown.settle(mut g: Grown, b: [u8], marks: Vec<Mark>, codes: Vec<md.Span>) -> bool {
+    let from = g.mark.at
+    let last = if marks.len() > 0 { marks[marks.len() - 1].at } else { from }
+    let any = defines(b, from, b.len, codes)
+    if any && g.links is .Some(l) {
+        g.mark = l.0.clone()
+        g.defs = g.defs[0..l.1].clone()
+        g.links = .None
+        g.fence = .None
+        return false
+    }
+    // A definition still being written changes what links to it with each step. Taking that as
+    // final would only be undone at the next one.
+    let open = any && defines(b, last, b.len, codes)
+    for m in marks {
+        if m.at == g.mark.at { continue }
+        if g.links.is_none() && has_bracket(b, g.mark.at, m.at, codes) {
+            if open { break }
+            g.links = .Some((g.mark.clone(), g.defs.len()))
+        }
+        if any && defines(b, g.mark.at, m.at, codes) {
+            let part = std.text.from_utf8_lossy(b[g.mark.at..m.at])
+            // The rule ends whatever list or quote the definition is in.
+            g.defs.push("$part\n\n***\n\n")
+        }
+        g.mark = m.clone()
+        g.fence = .None
+    }
+    true
+}
+
+/// Whether `b[from..to]` has a bracket outside code: only such text can use a definition.
+priv fn has_bracket(b: [u8], from: u64, to: u64, codes: Vec<md.Span>) -> bool {
+    let at = from
+    loop {
+        at = std.bytes.find_byte(b, at, to, '[')
+        if at >= to { return false }
+        let .Some(end) = code_end(codes, at) else { return true }
+        at = std.num.min(end, to)
+    }
+}
+
+/// The end of the code that holds `at`, if any does.
+priv fn code_end(codes: Vec<md.Span>, at: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = codes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if codes[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < codes.len() && codes[lo].start <= at { .Some(codes[lo].end) } else { .None }
+}
+
+/// Whether `b[from..to]` could define a link: outside code, a paragraph that begins with `[` and
+/// has `]:`. It may say so of other text too, never the other way round.
+priv fn defines(b: [u8], from: u64, to: u64, codes: Vec<md.Span>) -> bool {
+    let label = false
+    let at = from
+    // Where the next `]:` is; without one there is nothing to look for.
+    let hit = find_colon(b, from, to)
+    while hit < to {
+        // Line by line, with `hit` at or after `at`.
+        let end = std.bytes.find_byte2(b, at, to, '\n', '\r')
+        let i = at
+        while i < end && holds_block(b[i]) { i += 1 }
+        if code_end(codes, i) is .Some(stop) {
+            label = false
+            at = std.num.min(std.num.max(stop, end + 1), to)
+            if hit < at { hit = find_colon(b, at, to) }
+            continue
+        }
+        if i == end { label = false } else if b[i] == '[' { label = true }
+        if hit < end {
+            if label { return true }
+            hit = find_colon(b, end, to)
+        }
+        at = end + 1
+    }
+    false
+}
+
+/// The first `]:` in `b[from..to]`, or `to`.
+priv fn find_colon(b: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    loop {
+        at = std.bytes.find_byte(b, at, to, ']')
+        if at + 1 >= to { return to }
+        if b[at + 1] == ':' { return at }
+        at += 1
+    }
+}
+
+/// What may come before a paragraph on its line: marks of lists and quotes, and a byte order mark.
+priv fn holds_block(c: u8) -> bool {
+    match c {
+        ' ' | '\t' | '>' | '-' | '+' | '*' | '.' | ')' | 0xEF | 0xBB | 0xBF => true
+        _ => c >= '0' && c <= '9'
+    }
+}
+
+priv fn Page.table(mut p: Page, mut inl: md.Inlines, text: [u8]) {
+    let rows: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    let n: u64 = 0
+    for raw in std.text.from_utf8_lossy(text).split("\n") {
+        n += 1
+        if n == 2 || raw.trim().len() == 0 { continue }
+        let bytes = std.bytes.of_str(raw)
+        let spans: Vec<md.Span> = []
+        md.split_table_row(bytes.view_of(), mut spans)
+        let row: Vec<str> = []
+        for s in spans {
+            let cell = ""
+            for part in inline(mut inl, s.slice(bytes.view_of()), .Text) {
+                for x in part { cell.push(x.text) }
+            }
+            if widths.len() <= row.len() { widths.push(0) }
+            widths[row.len()] = std.num.max(widths[row.len()], cells(cell))
+            row.push(cell)
+        }
+        rows.push(row)
+    }
+    let total: u64 = 0
+    for w in widths { total += w + 3 }
+    for i in 0..rows.len() {
+        let line = ""
+        for c in 0..rows[i].len() {
+            if c > 0 { line.push(" │ ") }
+            line.push(rows[i][c])
+            // Too wide for columns: the cells still read in order.
+            if total <= p.width + 3 && c + 1 < rows[i].len() { line.push(spaces(widths[c] - cells(rows[i][c]))) }
+        }
+        p.para([seg(line, if i == 0 { .Strong } else { .Text })], "", "  ", .Faint, .None)
+    }
+}
+
+/// What a tool call says it will do, read from the arguments the model sent.
+pub struct CallView {
+    pub title: str
+    pub path: str = ""
+    pub body: str = ""
+    pub edits: Vec<Edit>
+}
+
+pub fn call_view(name: str, args: str) -> CallView {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        match name {
+            "bash" => CallView { title: c.str_or("command", "")?, edits: [] }
+            "read" => {
+                let path = c.str_or("path", "")?
+                let title = path.clone()
+                if c.opt_f64("offset")? is .Some(n) { title.push(" from line ${n.to_u64()}") }
+                CallView { title, path, edits: [] }
+            }
+            "write" => {
+                let path = c.str_or("path", "")?
+                CallView { title: path.clone(), path, body: c.str_or("content", "")?, edits: [] }
+            }
+            "edit" => {
+                let path = c.str_or("path", "")?
+                CallView { title: path.clone(), path, edits: read_edits(c)? }
+            }
+            "web_search" => CallView { title: search_title(c)?, edits: [] }
+            _ => CallView { title: args.clone(), edits: [] }
+        }
+    } catch { std.json.Bad { .. } => CallView { title: args.clone(), edits: [] } }
+}
+
+/// One step of a web search in a line: the words searched for, or the page.
+priv fn search_title(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let url = c.str_or("url", "")?
+    let pattern = c.str_or("pattern", "")?
+    if pattern.len() > 0 { return "\"$pattern\" in $url" }
+    if url.len() > 0 { return url }
+    let words: Vec<str> = []
+    if c.opt_field("queries")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(q) { words.push(q.as_str()?) }
+    }
+    if words.len() == 0 { c.str_or("query", "")? } else { std.text.join(words, " · ") }
+}
+
+/// The lines of `old` and `new` that differ, with up to two equal ones around them.
+pub fn Page.change(mut p: Page, old: str, new: str) {
+    let a = visible(old).split("\n")
+    let b = visible(new).split("\n")
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while head + tail < a.len() && head + tail < b.len() && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    for i in (if head > 2 { head - 2 } else { 0 })..head { p.para([seg(a[i], .Quiet)], "    ", "    ", .Faint, .None) }
+    for i in head..a.len() - tail { p.para([seg(a[i], .Danger)], "  - ", "    ", .Danger, .Removed) }
+    for i in head..b.len() - tail { p.para([seg(b[i], .Ok)], "  + ", "    ", .Ok, .Added) }
+    for i in a.len() - tail..a.len() - tail + std.num.min(tail, 2) { p.para([seg(a[i], .Quiet)], "    ", "    ", .Faint, .None) }
+}
+
+/// The first `most` lines of `s`, ends included.
+priv fn first_lines(s: str, most: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..most {
+        end = std.num.min(std.bytes.find_byte(s, end, s.len(), '\n') + 1, s.len())
+        if end == s.len() { break }
+    }
+    s[0..end].clone()
+}
+
+/// A tool call and what came of it. `out` is absent while it runs or waits for the user's word, and
+/// then all it will do is shown; `full` shows everything.
+pub fn Page.tool(mut p: Page, name: str, args: str, out: Option<str>, is_error: bool, full: bool) {
+    let c = call_view(name, args)
+    let ink: Ink = if is_error { .Danger } else if out.is_some() { .Ok } else { .Warn }
+    let most: u64 = if full || out.is_none() { 2000 } else { 10 }
+    let first = true
+    for row in visible(c.title).split("\n") {
+        if first {
+            p.para([seg("${visible(name)} ", .Strong), seg(row, .Text)], "● ", "  ", ink, .None)
+        } else {
+            p.para([seg(row, .Text)], "  ", "  ", .Faint, .None)
+        }
+        first = false
+    }
+    if c.body.len() > 0 {
+        let total = count_lines(c.body)
+        p.code(visible(first_lines(c.body, most)), std.path.extension(c.path) ?? "", "  ", .Faint, .Code)
+        if total > most { p.para([seg("${total - most} more lines", .Faint)], "  ", "  ", .Faint, .None) }
+    }
+    for i in 0..c.edits.len() {
+        if i > 0 { p.para([seg("⋯", .Faint)], "  ", "  ", .Faint, .None) }
+        p.change(c.edits[i].old, c.edits[i].new)
+    }
+    let .Some(text) = out else { return }
+    if name == "bash" || is_error {
+        let shown = clean(text).trim_end().clone()
+        let total = count_lines(shown)
+        let skip = if total > most { total - most } else { 0 }
+        if skip > 0 { p.para([seg("$skip earlier lines (Ctrl-O shows all)", .Faint)], "  ", "  ", .Faint, .None) }
+        let n: u64 = 0
+        for row in shown.split("\n") {
+            n += 1
+            if n > skip { p.para([seg(row, if is_error { .Danger } else { .Quiet })], "  ", "  ", .Faint, .None) }
+        }
+    } else if name == "read" {
+        p.para([seg("${count_lines(text)} lines", .Faint)], "  ", "  ", .Faint, .None)
+    }
+}

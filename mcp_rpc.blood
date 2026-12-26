@@ -1,0 +1,314 @@
+/// What MCP says over any transport: JSON-RPC messages, tool lists and tool results. All pure.
+namespace vein
+
+/// The revision Vein asks for, and the older ones it can also speak: for a client that only lists
+/// and calls tools they are the same.
+pub const MCP_VERSION: str = "2025-11-25"
+priv const MCP_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// One message from a server. `id` is as we sent it, or 0 when an error names no request.
+pub enum McpMessage {
+    Answer { id: u64, result: str }
+    Refusal { id: u64, message: str }
+    /// A request of the server's own. Its `id` is kept as JSON.
+    Ask { id: str, method: str }
+    Note { method: str }
+}
+
+/// Whether `text` is one JSON value from its start to its end.
+pub fn is_json(text: [u8]) -> bool {
+    let c = std.json.Cursor.new(text)
+    (try c.skip_value()).is_ok() && c.at_end()
+}
+
+/// The messages in `text`: one, several in an array, or none when it is something else.
+pub fn read_messages(text: [u8]) -> Vec<McpMessage> {
+    let out: Vec<McpMessage> = []
+    if !is_json(text) { return out }
+    let c = std.json.Cursor.new(text)
+    try {
+        if c.kind()? is .Array {
+            while c.next_elem()? is .Some(e) {
+                if read_message(e)? is .Some(m) { out.push(m.clone()) }
+            }
+        } else if read_message(c)? is .Some(m) {
+            out.push(m.clone())
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+priv fn read_message(c: std.json.Cursor) -> Option<McpMessage> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return .None }
+    let id = c.opt_field("id")?
+    if c.opt_str("method")? is .Some(method) {
+        return match id {
+            .Some(i) => .Some(McpMessage.Ask { id: std.text.from_utf8_lossy(i.raw()?), method })
+            .None => .Some(McpMessage.Note(method))
+        }
+    }
+    let ours = match id { .Some(i) => i.as_u64()?, .None => 0 }
+    if c.opt_field("error")? is .Some(e) {
+        return .Some(McpMessage.Refusal { id: ours, message: e.str_or("message", "it gave no reason")? })
+    }
+    if c.get_field("result")? is .Some(r) { return .Some(McpMessage.Answer { id: ours, result: std.text.from_utf8_lossy(r.raw()?) }) }
+    .None
+}
+
+/// A request, or a notification when `id` is 0. `params` is JSON.
+pub fn rpc_text(id: u64, method: str, params: str) -> str {
+    let out: str = if id > 0 { r#"{"jsonrpc":"2.0","id":"# } else { r#"{"jsonrpc":"2.0""# }
+        if id > 0 { out.push_u64(id) }
+    out.push(r#","method":""#)
+    out.push(method)
+    out.push(r#"","params":"#)
+    out.push(params)
+    out.push("}")
+    out
+}
+
+/// The answer to a request of the server's: Vein is there, and offers nothing else.
+pub fn answer_ask(id: str, method: str) -> str {
+    let out: str = r#"{"jsonrpc":"2.0","id":"#
+    out.push(id)
+    if method == "ping" {
+        out.push(r#","result":{}}"#)
+    } else {
+        out.push(r#","error":{"code":-32601,"message":"Vein does not offer this method."}}"#)
+    }
+    out
+}
+
+pub fn hello_params() -> str {
+    let out: str = r#"{"capabilities":{},"clientInfo":{"name":"vein","version":"0.1.0"},"protocolVersion":""#
+    out.push(MCP_VERSION)
+    out.push("\"}")
+    out
+}
+
+/// What an `initialize` result settles: the version to speak, and whether there are tools.
+pub struct McpHello {
+    pub version: str
+    pub tools: bool
+}
+
+pub fn read_hello(result: str) -> McpHello fails { McpError } {
+    let bytes = std.bytes.of_str(result)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        let version = c.str_or("protocolVersion", "")?
+        for v in MCP_VERSIONS {
+            if v != version { continue }
+            let tools = if c.opt_field("capabilities")? is .Some(can) { can.opt_field("tools")?.is_some() } else { false }
+            return McpHello { version, tools }
+        }
+        fail McpError { message: "it speaks MCP version \"$version\", which Vein does not know." }
+    } catch {
+        McpError { message, .. } => fail McpError { message }
+        std.json.Bad { .. } => fail McpError { message: "its answer to initialize is not valid." }
+    }
+}
+
+/// A tool as its server describes it. `schema` is JSON.
+pub struct McpTool {
+    pub name: str
+    pub description: str
+    pub schema: str
+}
+
+/// Adds the tools of one `tools/list` page to `tools` and answers the cursor of the next, if any.
+pub fn read_tools(result: str, mut tools: Vec<McpTool>) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(result)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if c.opt_field("tools")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(t) {
+            let name = t.str_or("name", "")?
+            if name.len() == 0 { continue }
+            let title = t.str_or("title", name)?
+            tools.push(McpTool { name, description: t.str_or("description", title)?, schema: read_schema(t)? })
+        }
+    }
+    c.str_or("nextCursor", "")?
+}
+
+/// The input schema of a tool. Model servers want `properties` even where there are none.
+priv fn read_schema(t: std.json.Cursor) -> str fails { std.json.Bad } {
+    let none: str = r#"{"type":"object","properties":{}}"#
+    let .Some(s) = t.opt_field("inputSchema")? else { return none }
+    if !(s.kind()? is .Object) { return none }
+    let raw = std.text.from_utf8_lossy(s.raw()?)
+    if s.opt_field("properties")?.is_some() { return raw }
+    let inside: view str = raw[1..raw.len() - 1]
+    if inside.trim().len() == 0 { return none }
+    "{\"properties\":{},$inside}"
+}
+
+/// The longest name that model servers take for a tool.
+priv const NAME_MAX: u64 = 64
+
+/// The name the model sees for a tool. It is unlike any in `taken`: names that become equal, by
+/// their odd characters or their length, get a number.
+pub fn tool_name(server: str, tool: str, taken: Vec<str>) -> str {
+    let plain = "mcp__${name_part(server)}__${name_part(tool)}"
+    let name = plain[0..std.num.min(plain.len(), NAME_MAX)].clone()
+    let n: u64 = 2
+    while taken.contains(name) {
+        let tail = "_$n"
+        name = "${plain[0..std.num.min(plain.len(), NAME_MAX - tail.len())]}$tail"
+        n += 1
+    }
+    name
+}
+
+priv fn name_part(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        out.push_byte(if ok { c.to_u8() } else { '_' })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A tool in the form of `TOOL_SPECS`.
+pub fn mcp_spec(name: str, t: McpTool) -> str {
+    let b = std.bytes.Bytes.with_capacity(t.schema.len() + t.description.len() + 128)
+    b.push_str(r#"{"name":""#)
+    b.push_str(name)
+    b.push_str(r#"","description":"#)
+    std.json.push_str(mut b, t.description)
+    b.push_str(r#","parameters":"#)
+    b.push_str(t.schema)
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// The parameters of `tools/call`. `args` comes from the model, so it is checked, and put on one
+/// line because a line is a message on some transports.
+pub fn call_params(tool: str, args: str) -> str fails { McpError } {
+    let given: str = if args.trim().len() == 0 { "{}" } else { args.clone() }
+    let bytes = std.bytes.of_str(given)
+    if !given.trim().starts_with("{") || !is_json(bytes.view_of()) { fail McpError { message: "the arguments are not a JSON object: $args" } }
+    let b = std.bytes.Bytes.with_capacity(given.len() + 64)
+    b.push_str(r#"{"name":"#)
+    std.json.push_str(mut b, tool)
+    b.push_str(r#","arguments":"#)
+    b.push_str(given.replace("\n", " ").replace("\r", " "))
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Turns a `tools/call` result into what the model gets.
+pub fn read_result(result: str) -> ToolOut fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(result)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let parts: Vec<str> = []
+    let images: Vec<Image> = []
+    if c.opt_field("content")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(e) { read_part(e, mut parts, mut images)? }
+    }
+    if parts.len() == 0 && images.len() == 0 {
+        if c.opt_field("structuredContent")? is .Some(s) { parts.push(std.text.from_utf8_lossy(s.raw()?)) }
+    }
+    let text = std.text.join(parts, "\n")
+    if text.len() == 0 { text = if images.len() > 0 { "[${images.len()} image(s)]" } else { "(no output)" } }
+    ToolOut { text: clip(text), is_error: c.bool_or("isError", false)?, images }
+}
+
+priv fn read_part(e: std.json.Cursor, mut parts: Vec<str>, mut images: Vec<Image>) fails { std.json.Bad } {
+    match e.str_or("type", "")? {
+        "text" => parts.push(e.str_or("text", "")?)
+        "image" => push_picture(e.str_or("mimeType", "unknown")?, e.str_or("data", "")?, "", mut parts, mut images)
+        "audio" => parts.push("[Audio of type ${e.str_or("mimeType", "unknown")?}, which Vein can't pass on.]")
+        "resource_link" => parts.push("[Resource ${e.str_or("name", "")?}: ${e.str_or("uri", "")?}]")
+        "resource" => {
+            let .Some(r) = e.opt_field("resource")? else { return }
+            let uri = r.str_or("uri", "")?
+            let mime = r.str_or("mimeType", "unknown")?
+            if r.opt_str("text")? is .Some(t) {
+                parts.push(if uri.len() > 0 { "[Resource $uri]\n$t" } else { t })
+            } else if mime.starts_with("image/") {
+                push_picture(mime, r.str_or("blob", "")?, uri, mut parts, mut images)
+            } else {
+                parts.push("[Resource $uri of type $mime, which is not text.]")
+            }
+        }
+        t => parts.push("[Content of type $t, which Vein does not know.]")
+    }
+}
+
+/// A picture goes on only when a model can take it. One of another kind, or damaged, would stay in
+/// the conversation, and the model's server would refuse every request from then on.
+priv fn push_picture(mime: str, data: str, name: str, mut parts: Vec<str>, mut images: Vec<Image>) {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard) ?? []
+    let found = picture_of(raw.view_of(), name) ?? .None
+    match found {
+        .Some(image) => images.push(image.clone())
+        .None => parts.push("[Picture of type $mime, which is damaged, too large or not a PNG, JPEG, GIF or WebP.]")
+    }
+}
+
+/// `text` within the limits of a tool result. Its lines are kept whole, unless the first alone is
+/// too long, as JSON often is.
+priv fn clip(text: str) -> str {
+    let cut = keep_head(text, MAX_LINES, MAX_BYTES)
+    if !cut.truncated { return cut.text }
+    if cut.kept_lines > 0 { return "${cut.text}\n\n[First ${cut.kept_lines} of ${cut.total_lines} lines.]" }
+    "${text[0..text.floor_char_boundary(MAX_BYTES)]}\n\n[First $MAX_BYTES of ${text.len()} bytes.]"
+}
+
+/// Puts the events of a `text/event-stream` body together from its pieces. The one in `http` caps a
+/// line at 1 MB, which an image passes easily.
+pub struct McpEvents {
+    priv line: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+    /// The last event id, for picking a broken stream up again.
+    pub last_id: str = ""
+    /// Milliseconds the server wants us to wait before that.
+    pub retry: u64 = 1000
+}
+
+pub fn McpEvents.new() -> McpEvents { McpEvents { line: std.bytes.Bytes.new(), data: std.bytes.Bytes.new() } }
+
+/// Bytes held for an event that is not complete yet.
+pub fn McpEvents.held(e: McpEvents) -> u64 { e.line.len() + e.data.len() }
+
+/// Takes the next piece and answers the data of the events it completes.
+pub fn McpEvents.feed(mut e: McpEvents, piece: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < piece.len() {
+        let end = at
+        while end < piece.len() && piece[end] != '\n' { end += 1 }
+        e.line.push_bytes(piece[at..end])
+        if end == piece.len() { break }
+        at = end + 1
+        let line = std.mem.replace(mut e.line, std.bytes.Bytes.new())
+        if line.len() > 0 && line.byte(line.len() - 1) == '\r' { line.truncate(line.len() - 1) }
+        if line.len() > 0 {
+            e.field(line)
+        } else if e.data.len() > 0 {
+            out.push(std.mem.replace(mut e.data, std.bytes.Bytes.new()))
+        }
+    }
+    out
+}
+
+priv fn McpEvents.field(mut e: McpEvents, line: std.bytes.Bytes) {
+    let all = line.view_of()
+    let colon: u64 = 0
+    while colon < all.len() && all[colon] != ':' { colon += 1 }
+    let from = std.num.min(colon + 1, all.len())
+    if from < all.len() && all[from] == ' ' { from += 1 }
+    let value = all[from..all.len()]
+    match std.text.from_utf8_lossy(all[0..colon]) {
+        "data" => {
+            if e.data.len() > 0 { e.data.push_byte('\n') }
+            e.data.push_bytes(value)
+        }
+        "id" => { e.last_id = std.text.from_utf8_lossy(value) }
+        "retry" => { e.retry = std.num.parse_u64(std.text.from_utf8_lossy(value)) ?? e.retry }
+        _ => {}
+    }
+}

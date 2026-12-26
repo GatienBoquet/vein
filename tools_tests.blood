@@ -1,0 +1,158 @@
+namespace vein
+
+priv fn call(name: str, args: str) -> ToolOut needs { std.sys.Fs } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } { run_tool(name, args) }
+}
+
+test "write, edit and read a file" {
+    provide { std.sys.MemFs } {
+        assert !call("write", r#"{"path":"a.txt","content":"one\ntwo\nthree\n"}"#).is_error
+        assert !call("edit", r#"{"path":"a.txt","edits":[{"oldText":"two","newText":"2"}]}"#).is_error
+        assert call("read", r#"{"path":"a.txt"}"#).text == "one\n2\nthree\n"
+        assert call("read", r#"{"path":"a.txt","offset":2,"limit":1}"#).text.starts_with("2\n")
+        assert call("read", r#"{"path":"a.txt","offset":9}"#).is_error
+    }
+}
+
+test "mistakes come back as error results" {
+    provide { std.sys.MemFs } {
+        assert call("read", r#"{"path":"none"}"#).is_error
+        assert call("read", r#"{"path":"#).is_error
+        assert call("read", "{}").is_error
+        assert call("fly", "{}").is_error
+    }
+}
+
+priv fn sh(args: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { run_tool("bash", args) }
+
+test "bash merges streams and reports how it ended" {
+    provide { std.sys.Host } {
+        assert sh(r#"{"command":"echo a; echo b >&2"}"#).text == "a\nb\n"
+        let bad = sh(r#"{"command":"echo x; exit 3"}"#)
+        assert bad.is_error && bad.text.contains("Exit code 3")
+        assert sh(r#"{"command":"echo hi","timeout":5}"#).text == "hi\n"
+        assert !sh(r#"{"command":"printf '\\xff\\xfe'"}"#).is_error
+    }
+}
+
+test "a timeout keeps the output so far" {
+    provide { std.sys.Host } {
+        let out = sh(r#"{"command":"echo early; sleep 20","timeout":0.3}"#)
+        assert out.is_error && out.text.starts_with("early\n") && out.text.contains("Killed after")
+    }
+}
+
+test "a background process does not hold the tool, and lives on" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        assert sh(r#"{"command":"sleep 3.31 & echo started"}"#).text == "started\n"
+        assert std.sys.Clock.now() - start < 2000000000
+        assert sh(r#"{"command":"pgrep -f '^sleep 3.31'"}"#).text.len() > 0
+    }
+}
+
+test "a timeout stops what the command started" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        assert sh(r#"{"command":"sleep 9.87; echo x","timeout":0.2}"#).is_error
+        assert std.sys.Clock.now() - start < 2000000000
+        assert sh(r#"{"command":"pgrep -f '^sleep 9.87' | wc -l"}"#).text.trim() == "0"
+    }
+}
+
+test "a command has no terminal to read from, and big output keeps its end" {
+    provide { std.sys.Host } {
+        assert sh(r#"{"command":"cat; (: < /dev/tty) 2>/dev/null || echo none"}"#).text == "none\n"
+        assert sh(r#"{"command":"seq 1 2000000"}"#).text.contains("\n2000000\n")
+        assert sh(r#"{"command":"exec >&- 2>&-; sleep 0.2; exit 4"}"#).text.contains("Exit code 4")
+    }
+}
+
+test "read shows a picture instead of its bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.dat", png())?
+        let out = call("read", r#"{"path":"a.dat","offset":5}"#)
+        assert !out.is_error && out.text == "[Picture a.dat, image/png, 1 KB]"
+        assert out.images.len() == 1 && out.images[0].mime == "image/png" && out.images[0].data == PNG64
+        assert call("read", r#"{"path":"none"}"#).images.len() == 0
+        std.sys.Fs.make_dir_all("d")?
+        assert call("read", r#"{"path":"d"}"#).text.contains("folder")
+    }
+}
+
+test "pipes and devices are refused at once, links and /proc are read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        assert !sh("{\"command\":\"cd $d && mkfifo pipe && echo hi > f && ln -s f link\"}").is_error
+        for path in ["$d/pipe", "/dev/zero", "/dev/tty", "/dev/null"] {
+            let out = run_tool("read", "{\"path\":\"$path\"}")
+            assert out.is_error && out.text.len() < 200
+        }
+        assert run_tool("edit", "{\"path\":\"$d/pipe\",\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}").is_error
+        assert run_tool("read", "{\"path\":\"$d/link\"}").text == "hi\n"
+        assert run_tool("read", "{\"path\":\"/proc/self/status\"}").text.contains("Pid:")
+    }
+}
+
+test "edit forgives what a model gets wrong when copying" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "say “hi”  \r\nkeep ‘this’  \r\n")?
+        assert !call("edit", r#"{"path":"a.txt","edits":[{"oldText":"say \"hi\"\n","newText":"bye\n"}]}"#).is_error
+        assert std.sys.Fs.read_text("a.txt")? == "bye\r\nkeep ‘this’  \r\n"
+        std.sys.Fs.write("b.bin", [0xff, 0xfe, 65])?
+        assert call("edit", r#"{"path":"b.bin","edits":[{"oldText":"A","newText":"B"}]}"#).text.contains("not UTF-8")
+    }
+}
+
+/// What `read` answers when the whole file is made text first, to compare with.
+priv fn read_whole(raw: Vec<u8>, path: str, first: u64, limit: u64) -> str {
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let total = count_lines(text)
+    if first > 1 && first > total { return "$path has $total lines, so offset $first is past its end." }
+    let rest = text[lines_end(text, first - 1)..text.len()].clone()
+    let cut = keep_head(rest[0..lines_end(rest, limit)].clone(), MAX_LINES, MAX_BYTES)
+    if cut.truncated && cut.kept_lines == 0 { return "[Line $first of $path is longer than $MAX_BYTES bytes. Use bash to read part of it.]" }
+    let last = first + cut.kept_lines
+    if last > total { return cut.text.clone() }
+    "${cut.text}\n\n[Lines $first-${last - 1} of $total. Continue with offset=$last.]"
+}
+
+test "read answers the same in pieces as from the whole file" {
+    provide { std.sys.MemFs } {
+        let letters: [u8; 8] = [97, 0xc3, 0xa9, 0xff, 98, 0xe2, 0x82, 13]
+        let firsts: [u64; 5] = [1, 2, 4390, 131073, 900000]
+        let limits: [u64; 2] = [3, 5000]
+        // Broken UTF-8, long and empty lines, and breaks on both sides of a piece's edge.
+        for shape in 0..4 {
+            let raw: Vec<u8> = []
+            let widths: [u64; 4] = [1, 63, 51200, 262143]
+            let width = widths[shape]
+            for i in 0..280000 {
+                let b: u8 = if i % (width + 1) == width { '\n' } else { letters[(i * 7 + i / 9) % 8] }
+                raw.push(b)
+            }
+            if shape % 2 == 0 { raw.push('\n') }
+            std.sys.Fs.write("f", raw.clone())?
+            for first in firsts {
+                for limit in limits {
+                    let got = call("read", "{\"path\":\"f\",\"offset\":$first,\"limit\":$limit}").text
+                    assert got == read_whole(raw, "f", first, limit)
+                }
+            }
+        }
+        std.sys.Fs.write("empty", Vec.new<u8>())?
+        assert call("read", r#"{"path":"empty"}"#).text == ""
+        std.sys.write_text("few", "a\nb\n")?
+        assert call("read", r#"{"path":"few","limit":1e30}"#).text == "a\nb\n"
+    }
+}
+
+test "output reaches the model without what only a terminal needs" {
+    assert plain_output("a\u{1b}[1;36mb\u{1b}[0m é\n") == "ab é\n"
+    assert plain_output("10%\r50%\rdone\nnext\r\nlast\r") == "done\nnext\nlast"
+    assert plain_output("\u{1b}]8;;https://x.dev\u{1b}\\link\u{1b}]8;;\u{1b}\\ \u{1b}]0;title\u{7}ok\u{1b}(B!") == "link ok!"
+    assert plain_output("cut \u{1b}[3") == "cut " && plain_output("\u{1b}") == "" && plain_output("x\u{1b}\n") == "x\n"
+    assert plain_output("plain\ttext") == "plain\ttext"
+}

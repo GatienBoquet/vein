@@ -1,0 +1,86 @@
+namespace vein
+
+priv fn ed(old: str, new: str) -> Edit { Edit { old: old.clone(), new: new.clone() } }
+
+test "lines are counted without a phantom last one" {
+    assert count_lines("") == 0
+    assert count_lines("a") == 1
+    assert count_lines("a\n") == 1
+    assert count_lines("a\nb") == 2
+}
+
+test "head keeps whole lines within both limits" {
+    let c = keep_head("a\nb\nc\n", 2, 100)
+    assert c.text == "a\nb" && c.kept_lines == 2 && c.total_lines == 3 && c.truncated
+    let d = keep_head("aaaa\nbbbb\ncccc\n", 10, 9)
+    assert d.text == "aaaa\nbbbb"
+    assert !keep_head("a\nb\n", 5, 50).truncated
+}
+
+test "tail keeps whole lines, or the end of one huge line" {
+    let c = keep_tail("a\nb\nc\n", 2, 100)
+    assert c.text == "b\nc\n" && c.kept_lines == 2 && c.truncated
+    assert keep_tail("xxxxxxxxxx", 5, 4).text == "xxxx"
+    assert keep_tail("éééé", 5, 3).text == "é"
+}
+
+test "several edits match the original text" {
+    let out = apply_edits("one two three", [ed("three", "one"), ed("one", "1")])?
+    assert out == "1 two one"
+}
+
+test "CRLF files keep their endings" {
+    assert apply_edits("a\r\nb\r\nc\r\n", [ed("a\nb", "x\ny")])? == "x\r\ny\r\nc\r\n"
+}
+
+test "bad edits are refused" {
+    assert (try apply_edits("a a", [ed("a", "b")])) == Result.Err(EditError.Ambiguous { index: 0, count: 2 })
+    assert (try apply_edits("aaa", [ed("aa", "b")])) == Result.Err(EditError.Ambiguous { index: 0, count: 2 })
+    assert (try apply_edits("abc", [ed("z", "b")])) == Result.Err(EditError.Missing(0))
+    assert (try apply_edits("abc", [ed("ab", "x"), ed("bc", "y")])) == Result.Err(EditError.Overlap(1))
+    assert (try apply_edits("abc", [ed("a", "a")])) == Result.Err(EditError.NoChange)
+    assert (try apply_edits("abc", [ed("", "a")])) == Result.Err(EditError.EmptyOld(0))
+}
+
+test "an edit leaves mixed line endings and the rest alone" {
+    let src = "a\r\nb\nc  \r\nd"
+    assert apply_edits(src, [ed("b", "x\ny")])? == "a\r\nx\ny\nc  \r\nd"
+    assert apply_edits(src, [ed("a\nb\nc", "1\n2")])? == "1\r\n2  \r\nd"
+    assert apply_edits(src, [ed("d", "d\ne")])? == "a\r\nb\nc  \r\nd\r\ne"
+    assert apply_edits(src, [ed("a\r\n", "")])? == "b\nc  \r\nd"
+}
+
+test "spaces at line ends are forgiven" {
+    let src = "x  \nfoo(1)\t \n  bar  \nend  \n"
+    assert apply_edits(src, [ed("foo(1)\n  bar", "one")])? == "x  \none\nend  \n"
+    assert apply_edits(src, [ed("foo(1)\n  bar\n", "one\n")])? == "x  \none\nend  \n"
+    assert apply_edits("foo\nbar\n", [ed("foo   \nbar ", "x")])? == "x\n"
+    assert apply_edits("a\n\n b", [ed("a\n  \n b", "x")])? == "x"
+    // Within a line, dropped spaces must not turn a word into the start of another.
+    assert (try apply_edits("letter\nx\n", [ed("let ", "var ")])) == Result.Err(EditError.Missing(0))
+    assert (try apply_edits("abc", [ed("  \t", "x")])) == Result.Err(EditError.Missing(0))
+}
+
+test "typographic characters are forgiven, and kept outside the match" {
+    let src = "“a” – ‘b’\u{a0}c, “d”\n“e”\n"
+    assert apply_edits(src, [ed("\"a\" - 'b' c", "x")])? == "x, “d”\n“e”\n"
+    assert apply_edits("say \"é - 1\"\n", [ed("“é — 1”", "2")])? == "say 2\n"
+    assert apply_edits(src, [ed("“d”", "\"d\"")])? == "“a” – ‘b’\u{a0}c, \"d\"\n“e”\n"
+}
+
+test "a loose match has to be the only one, and an exact one goes first" {
+    assert (try apply_edits("“a”\n‘’\n„a”\n", [ed("\"a\"", "x")])) == Result.Err(EditError.Ambiguous { index: 0, count: 2 })
+    assert apply_edits("“a” \"a\"", [ed("\"a\"", "x")])? == "“a” x"
+    assert apply_edits("“a”  \nb\n", [ed("\"a\"", "x"), ed("b", "y")])? == "x\ny\n"
+    assert (try apply_edits("“ab”", [ed("\"ab", "x"), ed("ab\"", "y")])) == Result.Err(EditError.Overlap(1))
+}
+
+test "folding keeps every place in step with the original" {
+    let src = "é “x”  \r\n\t \n\u{3000}z—\0\r  "
+    let f = fold(src, true)
+    assert f.text == "é \"x\"\n\n z-\0\r"
+    for i in 1..f.text.len() {
+        assert folded_origin(f, i - 1) <= folded_origin(f, i)
+        if f.text.is_char_boundary(i) { assert src.is_char_boundary(folded_origin(f, i)) }
+    }
+}

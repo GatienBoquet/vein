@@ -1,0 +1,145 @@
+namespace vein
+
+priv fn call_reply(id: str) -> std.bytes.Bytes {
+    let r = Reply.new()
+    r.calls.push(ToolCall { id: id.clone(), name: "read", args: std.bytes.Bytes.new() })
+    reply_message(r)
+}
+
+/// `n` tokens of text, give or take the message around it.
+priv fn long(n: u64) -> str { "word".repeat(n) }
+
+test "results are never cut from their calls, in either API" {
+    let chat = History.new()
+    chat.add(text_message("user", long(100)).view_of())
+    chat.add(call_reply("a").view_of())
+    chat.add(tool_message("a", long(300)).view_of())
+    chat.add(call_reply("b").view_of())
+    chat.add(tool_message("b", long(300)).view_of())
+    // The middle of the last result is where 100 tokens end, so its call is the nearest place.
+    assert chat.older(100, 1000) == 3
+    assert chat.older(400, 1000) == 3
+    assert chat.older(750, 1000) == 1
+
+    let plan = History.new()
+    plan.add(text_message("user", long(100)).view_of())
+    plan.add(b"{\"type\":\"reasoning\"},{\"type\":\"function_call\",\"call_id\":\"a\"},{\"type\":\"function_call\",\"call_id\":\"b\"}")
+    plan.add(plan_tool_message("a", long(300)).view_of())
+    plan.add(plan_tool_message("b", long(300)).view_of())
+    assert plan.older(100, 1000) == 1
+    assert plan.older(350, 1000) == 1
+}
+
+test "a batch too large to keep is summarised whole, but never the last prompt" {
+    let h = History.new()
+    h.add(text_message("user", "go").view_of())
+    h.add(call_reply("a").view_of())
+    h.add(tool_message("a", long(3000)).view_of())
+    assert h.older(100, 1000) == 3
+    h.add(text_message("user", long(3000)).view_of())
+    assert h.older(100, 1000) == 3
+}
+
+test "a message sent behind fresh results does not push them out" {
+    let h = History.new()
+    h.add(text_message("user", long(500)).view_of())
+    h.add(call_reply("a").view_of())
+    h.add(tool_message("a", long(300)).view_of())
+    h.add(text_message("user", "also this").view_of())
+    assert h.older(100, 1000) == 1
+    // Results beyond what may stay are given up, the message is not.
+    assert h.older(100, 200) == 3
+}
+
+test "a short conversation has nothing older, and a summary is not summarised alone" {
+    let h = History.new()
+    assert h.older(100, 200) == 0
+    h.add(text_message("user", "hi").view_of())
+    assert h.older(100, 200) == 0
+    h.add(text_message("assistant", "hello").view_of())
+    assert h.older(100, 200) == 0
+    h.add(text_message("user", long(150)).view_of())
+    let short = h.shortened(2, long(500))
+    assert short.len() == 2
+    assert short.older(100, 200) == 0
+}
+
+test "shortening keeps the recent messages as they were" {
+    let h = History.new()
+    h.add_as("m1", text_message("user", "one").view_of())
+    h.add_as("m2", text_message("assistant", "two, {\"x\"},").view_of())
+    h.add_as("m3", text_message("user", "three").view_of())
+    let s = h.shortened(1, "notes")
+    let want = History.new()
+    want.add(summary_message("notes").view_of())
+    want.add(text_message("assistant", "two, {\"x\"},").view_of())
+    want.add(text_message("user", "three").view_of())
+    assert s.wire.to_str()? == want.wire.to_str()?
+    assert s.id_at(1) == "m2" && s.find("m3") == Option.Some(2)
+    assert h.shortened(3, "notes").wire.to_str()? == summary_message("notes").to_str()?
+    assert h.array(1, 2).to_str()? == "[${text_message("assistant", "two, {\"x\"},").to_str()?}]"
+}
+
+test "pictures cost the same whatever their size" {
+    let data = "A".repeat(400000)
+    let chat = r#"{"role":"user","content":[{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,DATA"}}]}"#.replace("DATA", data)
+    let plan = r#"{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,DATA"}]}"#.replace("DATA", data)
+    let a = estimate(std.bytes.of_str(chat))
+    let b = estimate(std.bytes.of_str(plan))
+    assert a > 1500 && a < 1600
+    assert b > 1500 && b < 1600
+    assert estimate(text_message("user", "\"url\":\"data:$data").view_of()) > 100000
+}
+
+/// The size of a message counted byte by byte.
+priv fn slow_estimate(m: [u8]) -> u64 {
+    let bytes: u64 = 0
+    let pictures: u64 = 0
+    let i: u64 = 0
+    while i < m.len() {
+        if std.bytes.starts_with(m[i..m.len()], PICTURE_START) {
+            pictures += 1
+            i += PICTURE_START.len()
+            while i < m.len() && m[i] != '"' { i += 1 }
+        }
+        i += 1
+        bytes += 1
+    }
+    (bytes + 3) / 4 + pictures * PICTURE_TOKENS
+}
+
+test "every byte outside of pictures counts, wherever the pictures are" {
+    let pic = "url\":\"data:AAAA"
+    for m in ["", "abc", "url", "url\":\"data", "$pic\"", "$pic\"}", "x$pic\"$pic\"yy", "$pic\"url\":\"dat", "uurl\":\"$pic\"\"\"\""] {
+        let raw = std.bytes.of_str(m)
+        assert estimate(raw.view_of()) == slow_estimate(raw.view_of())
+    }
+}
+
+test "a conversation keeps its cache key when it grows, is shortened or is opened again" {
+    let h = History.new()
+    h.add(text_message("user", long(5000)).view_of())
+    let key = h.cache_key()
+    h.add(text_message("assistant", "ok").view_of())
+    assert key > 0 && h.cache_key() == key
+    let short = h.shortened(1, "notes")
+    assert short.cache_key() == key && short.shortened(2, "more notes").cache_key() == key
+    let other = History.new()
+    other.add(text_message("user", "else").view_of())
+    assert other.cache_key() != key
+}
+
+test "the size goes by the server's count and estimates only what came since" {
+    let h = History.new()
+    h.add(text_message("user", long(1000)).view_of())
+    let guess = h.tokens(50)
+    assert guess > 1050 && guess < 1070
+    h.measured(0, 50)
+    assert h.tokens(50) == guess && h.known() == guess
+    h.measured(7000, 50)
+    assert h.known() == 7000
+    assert h.tokens(50) == 7000
+    h.add(tool_message("a", long(100)).view_of())
+    assert h.tokens(50) > 7100 && h.tokens(50) < 7130
+    assert h.shortened(1, "n").tokens(50) < 250
+}

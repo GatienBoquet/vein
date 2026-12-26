@@ -1,0 +1,172 @@
+/// Keeping connections, against a small server that closes them in every awkward way.
+namespace vein
+
+priv bundle Wired = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, http.tls.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live }
+
+const SAYS_OK: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+/// What the server saw.
+priv struct Seen { conns: u64 = 0, asked: u64 = 0 }
+
+/// Does one step of `script` for each request, on whichever connection it comes: the newest one
+/// takes the place of the one before.
+priv fn awkward(listener: std.os.Fd, script: Vec<str>, seen: std.sync.Mutex<Seen>, done: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let conn: Option<std.os.Fd> = .None
+    let got = std.bytes.Bytes.new()
+    while !done.load(.SeqCst) {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                seen.with { mut s => s.conns += 1 }
+                if move std.mem.replace(mut conn, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+                got.clear()
+            }
+            .Err(_) => {}
+        }
+        let whole = if conn is .Some(fd) {
+            let _ = try std.sys.Net.recv(fd, mut got)
+            is_whole(std.text.from_utf8_lossy(got.view_of()))
+        } else { false }
+        if !whole {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        got.clear()
+        let at = seen.with { mut s =>
+            s.asked += 1
+            s.asked - 1
+        }
+        let step = if at < script.len() { script[at].clone() } else { "ends" }
+        let stays = if conn is .Some(fd) { do_step(fd, step) } else { false }
+        if !stays && move std.mem.replace(mut conn, .None) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+    if move conn is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn is_whole(text: str) -> bool {
+    let .Some(end) = (try text.find("\r\n\r\n")).ok() else { return false }
+    for line in text[0..end].lines() {
+        if line.starts_with("Content-Length: ") { return text.len() >= end + 4 + (std.num.parse_u64(line[16..].trim()) ?? 0) }
+    }
+    true
+}
+
+/// Answers whether the connection stays open.
+priv fn do_step(fd: std.os.Fd, step: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let head = "HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n"
+    let body = "\r\n55\r\n$SAYS_OK\r\n"
+    let end = "0\r\n\r\n"
+    let text = match step {
+        "ends" | "closes" => "$head$body$end"
+        "ends late" | "never ends" => "$head$body"
+        "says close" => "${head}Connection: close\r\n$body$end"
+        "is old" => "HTTP/1.0 200 X\r\nContent-Length: ${SAYS_OK.len()}\r\n\r\n$SAYS_OK"
+        "fails" => "HTTP/1.1 500 X\r\nContent-Length: 2\r\n\r\nno"
+        "error in stream" => "$head\r\n1e\r\ndata: {\"error\":\"overloaded\"}\n\n\r\n"
+        "half a head" => "HTTP/1.1 200 X\r\nConte"
+        _ => ""
+    }
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(text).view_of())
+    if step == "ends late" {
+        std.sys.Clock.sleep(std.time.millis(15))
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(end).view_of())
+    }
+    step != "closes" && step != "half a head" && step != "vanishes"
+}
+
+/// Makes one call for each step after another and tells how they went: `ok`, or the error.
+priv fn call_awkward(script: Vec<str>, times: u64, line: u64) -> (Vec<str>, Seen)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let seen = std.sync.Mutex.new(Seen {})
+    let done = std.sync.Atomic.new(false)
+    let out: Vec<str> = []
+    scope {
+        let server = fork { awkward(listener, script, seen, done) }
+        let m = Model { base_url: "http://127.0.0.1:$port/v1", key: "k", id: "m", line }
+        for _ in 0..times {
+            // Stopped after a while, as the user would do with a server that stays silent.
+            let got = race {
+                try chat(m, "s", History.new(), [], { _ => () }),
+                {
+                    let _ = try std.tasks.sleep(std.time.millis(2000))
+                    Result<Reply, ChatError>.Err(ChatError { message: STOPPED.clone() })
+                },
+            }
+            match move got {
+                .Ok(r) => out.push(std.text.from_utf8_lossy(r.text.view_of()))
+                .Err(e) => out.push("${if e.retry { "again: " } else { "" }}${e.message}")
+            }
+        }
+        done.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move server)
+    }
+    (out, std.sync.Mutex.into_inner(move seen))
+}
+
+test "calls share a connection for as long as the server keeps it" {
+    provide { Wired } {
+        // What the server does at each of three calls, and the connections that takes.
+        let cases: Vec<(str, u64)> = [("ends", 1), ("ends late", 1), ("never ends", 3), ("closes", 3), ("says close", 3), ("is old", 3)]
+        for (step, conns) in cases {
+            let line = new_line()
+            defer close_line(line)
+            let (out, seen) = call_awkward(Vec.filled(3, step.clone()), 3, line)?
+            assert std.text.join(out, ",") == "ok,ok,ok"
+            assert seen.asked == 3 && seen.conns == conns
+        }
+        let (out, seen) = call_awkward([], 3, 0)?
+        assert std.text.join(out, ",") == "ok,ok,ok" && seen.conns == 3
+    }
+}
+
+test "an error is read to its end and the connection kept, but not after an error in a stream" {
+    provide { Wired } {
+        let line = new_line()
+        defer close_line(line)
+        let (out, seen) = call_awkward(["fails", "error in stream"], 3, line)?
+        assert out[0] == "again: HTTP 500: no" && out[1].contains("overloaded") && out[2] == "ok"
+        assert seen.asked == 3 && seen.conns == 2
+    }
+}
+
+test "a request is sent again only over a kept connection that said nothing" {
+    provide { Wired } {
+        let line = new_line()
+        defer close_line(line)
+        let (out, seen) = call_awkward(["ends", "vanishes", "ends"], 2, line)?
+        assert std.text.join(out, ",") == "ok,ok" && seen.asked == 3 && seen.conns == 2
+        // A new connection gets no second try, and neither does an answer that broke off.
+        let (first, once) = call_awkward(["vanishes"], 1, line)?
+        assert first[0].starts_with("again: The connection broke") && once.asked == 1
+        let (half, twice) = call_awkward(["ends", "half a head"], 2, line)?
+        assert half[1].starts_with("again: ") && twice.asked == 2 && twice.conns == 1
+    }
+}
+
+test "a stopped call takes its connection with it and is not sent again" {
+    provide { Wired } {
+        let line = new_line()
+        defer close_line(line)
+        let (out, seen) = call_awkward(["ends", "is silent", "ends"], 3, line)?
+        assert out[0] == "ok" && out[1] == STOPPED && out[2] == "ok"
+        assert seen.asked == 3 && seen.conns == 2
+    }
+}
+
+test "a connection leads to one place" {
+    assert origin_of("https://a.b/v1/x") == "https://a.b" && origin_of("http://a:80?x") == "http://a:80"
+    assert origin_of("http://a:80") != origin_of("http://a:81") && origin_of("http://a") != origin_of("https://a")
+}
+
+test "the clock that counted more says how long a connection was idle" {
+    let start = Moment { wall: 5000, steady: 100 }
+    assert idle_ms(start, Moment { wall: 5300, steady: 400 }) == Option.Some(300)
+    // The computer slept, and the wall clock was set back a little.
+    assert idle_ms(start, Moment { wall: 905000, steady: 900 }) == Option.Some(900000)
+    assert idle_ms(start, Moment { wall: 5001, steady: 9100 }) == Option.Some(9000)
+    assert idle_ms(start, Moment { wall: 4999, steady: 200 }).is_none()
+}

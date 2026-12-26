@@ -1,0 +1,196 @@
+/// Copying, exporting and other small conveniences.
+namespace vein
+
+/// What decides how a copy is made. Read it once at the start: the environment is out of reach
+/// in the task that later does the copying.
+@derive(Copy)
+pub struct CopyHost {
+    pub ssh: bool = false
+    pub wsl: bool = false
+    pub mac: bool = false
+    pub wayland: bool = false
+    pub x11: bool = false
+    pub tmux: bool = false
+}
+
+pub fn CopyHost.read() -> CopyHost needs { std.sys.Env } {
+    CopyHost {
+        ssh: is_set("SSH_CONNECTION") || is_set("SSH_TTY")
+        wsl: is_set("WSL_DISTRO_NAME") || is_set("WSL_INTEROP")
+        mac: std.os.target() is .MacOs
+        wayland: is_set("WAYLAND_DISPLAY")
+        x11: is_set("DISPLAY")
+        tmux: is_set("TMUX")
+    }
+}
+
+priv fn is_set(name: str) -> bool needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").len() > 0 }
+
+/// The command lines worth trying, best first. Over SSH there are none: they would fill the
+/// clipboard of the far machine.
+priv fn copy_tools(h: CopyHost) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if h.ssh { return out }
+    if h.wsl {
+        out.push(["clip.exe"])
+        // Where it is when WSL does not add the Windows folders to PATH.
+        out.push(["/mnt/c/Windows/System32/clip.exe"])
+    }
+    // Without a UTF-8 locale pbcopy misreads accents.
+    if h.mac { out.push(["env", "LC_CTYPE=UTF-8", "pbcopy"]) }
+    if h.wayland { out.push(["wl-copy", "--type", "text/plain"]) }
+    if h.x11 {
+        out.push(["xclip", "-selection", "clipboard"])
+        out.push(["xsel", "--clipboard", "--input"])
+    }
+    out
+}
+
+const COPY_LIMIT_NS: u64 = 3000000000
+
+/// The most a copy through the terminal may hold: common terminals drop a sequence with more
+/// than 100000 bytes of base64.
+const OSC_MOST: u64 = 74994
+
+/// Puts `text` on the clipboard: through the system's tool when there is one, else the terminal.
+/// The answer is what the terminal has to be sent (an OSC 52 sequence), or empty when it is done.
+pub fn copy_text(h: CopyHost, text: str) -> str needs { std.sys.Process, std.sys.Clock } fails { ChatError } {
+    if copy_with(copy_tools(h), text) { "" } else { osc52(text, h.tmux)? }
+}
+
+/// Tries each command until one takes the text, for three seconds in all.
+priv fn copy_with(tools: Vec<Vec<str>>, text: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    for line in tools {
+        let spent = std.sys.Clock.now() - start
+        if spent >= COPY_LIMIT_NS { return false }
+        let bytes = if line[0].ends_with("clip.exe") { utf16_file(text) } else { std.bytes.of_str(text) }
+        if feed(line, bytes.view_of(), COPY_LIMIT_NS - spent) { return true }
+    }
+    false
+}
+
+/// UTF-16LE with a byte order mark, the one encoding clip.exe does not guess at.
+priv fn utf16_file(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(text.len() * 2 + 2)
+    b.push_u16_le(0xFEFF)
+    for u in std.utf16.utf8_to_utf16(text) { b.push_u16_le(u) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Runs a command with `bytes` as its input; true when it ended well in time. xclip and wl-copy
+/// leave a child behind that serves the clipboard, so nothing waits for their output to close.
+priv fn feed(line: Vec<str>, bytes: [u8], limit: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(line[0])
+    for a in line.view_of()[1..] { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = limit
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { .. } => { return false } }
+    let status: Option<std.sys.Exit> = try {
+        child.write_all(bytes)?
+        child.close_stdin()
+        child.wait_within(limit)?
+    } catch { std.sys.IoError { .. } => .None }
+    if status is .Some(.Code(0)) {
+        // Aborting would also stop the child that serves the clipboard.
+        let left = std.sys.IoChild.detach(move child)
+        match move left {
+            .Ok(_) => {}
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                std.sys.IoChild.abort(move child)
+            }
+        }
+        return true
+    }
+    std.sys.IoChild.abort(move child)
+    false
+}
+
+/// The sequence that asks the terminal to fill its clipboard. tmux passes it on only inside one
+/// of its own, with every escape doubled.
+priv fn osc52(text: str, tmux: bool) -> str fails { ChatError } {
+    if text.len() > OSC_MOST {
+        fail ChatError { message: "This is too long to copy through the terminal (${text.len() / 1024} KB, at most ${OSC_MOST / 1024}). Use /export to write it to a file." }
+    }
+    let data = std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)
+    if tmux { "\x1bPtmux;\x1b\x1b]52;c;$data\x07\x1b\\" } else { "\x1b]52;c;$data\x07" }
+}
+
+pub struct SessionStats {
+    /// Messages from the user.
+    pub users: u64 = 0
+    pub answers: u64 = 0
+    pub calls: u64 = 0
+    /// Size of the file.
+    pub bytes: u64 = 0
+}
+
+/// Counts what a saved session holds; all zero when there is no such file.
+pub fn session_stats(path: str) -> SessionStats needs { std.sys.Fs } {
+    let s = SessionStats {}
+    if path.len() == 0 { return s }
+    s.bytes = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+    // An answer can come in several pieces.
+    let speaking = false
+    replay(path) { e =>
+        match e {
+            .User { .. } => { s.users += 1 }
+            .Text(_) => if !speaking { s.answers += 1 }
+            .ToolStart { .. } => { s.calls += 1 }
+            _ => {}
+        }
+        speaking = e is .Text(_)
+    }
+    s
+}
+
+/// Writes a session as one HTML file, or as Markdown when `to` ends in `.md`; answers its path.
+/// `to` may also be a folder, or empty for the current one. A file that exists is never replaced.
+/// An empty `title` stands for the first prompt.
+pub fn export_session(from: str, to: str, title: str) -> str needs { std.sys.Fs } fails { ChatError } {
+    if from.len() == 0 { fail ChatError { message: "This session is not being saved, so there is nothing to export. Start vein without --no-session to keep one." } }
+    let raw = try { std.sys.Fs.read(from)? } catch { e => fail ChatError { message: "The session could not be read: ${io_message(e)}" } }
+    let t = read_talk(raw.view_of(), title)
+    if t.parts.len() == 0 { fail ChatError { message: "This session has no messages yet. Export it after the first answer." } }
+    let ending = to.trim().clone()
+    let folder = ending.len() == 0 || ending.ends_with("/") || (try std.sys.Fs.list(ending)).is_ok()
+    if !folder {
+        let text = if ending.ends_with(".md") || ending.ends_with(".markdown") { talk_markdown(t) } else { talk_html(t) }
+        try { write_new(ending, text)? } catch { e => fail ChatError { message: export_error(e) } }
+        return ending
+    }
+    let page = talk_html(t)
+    let name = std.path.join(ending, "vein-session${if t.label.len() > 0 { "-" } else { "" }}${t.label}")
+    for n in 1..1000 {
+        let path = if n == 1 { "$name.html" } else { "$name-$n.html" }
+        try {
+            write_new(path, page)?
+            return path
+        } catch { e => if !(e.kind is .Exists) { fail ChatError { message: export_error(e) } } }
+    }
+    fail ChatError { message: "There are too many exports named $name here. Give a file name: /export name.html" }
+}
+
+/// Creates `path` with `text`. What a failed write leaves behind is removed.
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match done {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(path)
+            fail std.sys.IoError { path: path.clone(), kind: e.kind }
+        }
+    }
+}
+
+priv fn export_error(e: std.sys.IoError) -> str {
+    match e.kind {
+        .Exists => "${e.path} already exists. Choose another name, or delete it first."
+        .NotFound | .NotDir => "The folder for ${e.path} does not exist. Create it first, or choose another place."
+        .Denied => "You may not write ${e.path}. Choose another place: /export folder/name.html"
+        _ => "The export was not written: ${io_message(std.sys.IoError { path: e.path.clone(), kind: e.kind })}"
+    }
+}

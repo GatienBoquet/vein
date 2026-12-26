@@ -1,0 +1,547 @@
+/// A saved session as a page to read or share: one HTML file that loads nothing, or Markdown.
+/// Everything in a session may be hostile, so text reaches the HTML only through `put_safe`.
+namespace vein
+
+priv enum Part {
+    User { text: str, pictures: Vec<str>, images: u64 }
+    Answer { text: str }
+    Tool { id: str, name: str, args: str, out: Option<str>, is_error: bool }
+    Summary { text: str }
+}
+
+priv struct Talk {
+    title: str
+    /// Safe in a file name: the time the session began, or its id.
+    label: str
+    /// The time it began, for people.
+    when: str
+    /// The last part of the working directory.
+    place: str
+    parts: Vec<Part>
+}
+
+/// Reads a session file, whose content is `raw`.
+priv fn read_talk(raw: [u8], title: str) -> Talk {
+    let t = Talk { title: title.trim().clone(), label: "", when: "", place: "", parts: [] }
+    t.read_header(raw)
+    let sent = sent_pictures(raw)
+    let next: u64 = 0
+    for (from, to) in whole_lines(raw) { tell_line(raw[from..to], { e => add_part(mut t.parts, e, sent, mut next) }) }
+    if t.title.len() == 0 {
+        for p in t.parts {
+            if p is .User { text, .. } {
+                t.title = short(text)
+                break
+            }
+        }
+    }
+    if t.title.len() == 0 { t.title = "Vein session" }
+    t
+}
+
+/// The first line of `s`, cut to the length of a title.
+priv fn short(s: str) -> str {
+    let line = s.trim().split("\n")[0].clone()
+    if line.len() <= 90 { line } else { "${line[0..line.floor_char_boundary(88)].trim_end()}…" }
+}
+
+priv fn Talk.read_header(mut t: Talk, raw: [u8]) {
+    let end: u64 = 0
+    while end < raw.len && raw[end] != '\n' { end += 1 }
+    let c = std.json.Cursor.new(raw[0..end])
+    try {
+        if c.str_or("type", "")? != "session" { return }
+        let id = name_safe(c.str_or("id", "")?)
+        let time = name_safe(c.str_or("timestamp", "")?)
+        if time.len() >= 15 {
+            t.label = time[0..15].clone()
+            t.when = "${time[0..10]} ${time[11..13]}:${time[13..15]} UTC"
+        } else {
+            t.label = id[0..std.num.min(id.len(), 40)].clone()
+        }
+        let parts = c.str_or("cwd", "")?.split("/")
+        t.place = parts[parts.len() - 1].clone()
+    } catch { std.json.Bad { .. } => {} }
+}
+
+/// The ASCII letters, digits and dashes of `s`.
+priv fn name_safe(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' { b.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn add_part(mut parts: Vec<Part>, e: Event, sent: Vec<Sent>, mut next: u64) {
+    match e {
+        .User { text, images } => {
+            let pictures: Vec<str> = []
+            if images > 0 {
+                for i in next..sent.len() {
+                    if sent[i].images != images || !text.contains(sent[i].text) { continue }
+                    pictures = sent[i].pictures.clone()
+                    next = i + 1
+                    break
+                }
+            }
+            parts.push(.User { text: text.clone(), pictures, images })
+        }
+        .Text(delta) => if delta.trim().len() > 0 { parts.push(.Answer { text: delta.clone() }) }
+        .ToolStart { id, name, args } => parts.push(.Tool { id: id.clone(), name: name.clone(), args: args.clone(), out: .None, is_error: false })
+        .ToolEnd { id, text, is_error } => {
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                if parts[i] is .Tool { id: open, name, args, out: .None, .. } && open == id {
+                    parts[i] = Part.Tool { id: id.clone(), name: name.clone(), args: args.clone(), out: .Some(text.clone()), is_error }
+                    return
+                }
+            }
+        }
+        .Compacted { summary, .. } => parts.push(.Summary { text: summary.clone() })
+        _ => {}
+    }
+}
+
+/// The pictures of one user message, which `replay` only counts, with text to know it by.
+priv struct Sent {
+    text: str
+    images: u64
+    pictures: Vec<str>
+}
+
+priv fn sent_pictures(raw: [u8]) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    for (from, to) in whole_lines(raw) {
+        let c = std.json.Cursor.new(raw[from..to])
+        // Prompts are most often plain text, which is no array and ends up here too.
+        try {
+            if c.str_or("type", "")? != "message" { continue }
+            let m = c.field("message")?
+            if m.str_or("role", "")? != "user" { continue }
+            let s = Sent { text: "", images: 0, pictures: [] }
+            let list = m.field("content")?
+            while list.next_elem()? is .Some(p) {
+                let url = match p.str_or("type", "")? {
+                    "image_url" => p.field("image_url")?.str_or("url", "")?
+                    "input_image" => p.str_or("image_url", "")?
+                    _ => {
+                        if s.text.len() == 0 { s.text = p.str_or("text", "")? }
+                        continue
+                    }
+                }
+                s.images += 1
+                if is_picture(url) { s.pictures.push(url) }
+            }
+            if s.images > 0 { out.push(s) }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    out
+}
+
+/// Whether `url` holds a picture itself: a kind that can't carry a script, in clean base64.
+priv fn is_picture(url: str) -> bool {
+    for kind in ["png", "jpeg", "gif", "webp"] {
+        let head = "data:image/$kind;base64,"
+        if !url.starts_with(head) || url.len() == head.len() { continue }
+        for i in head.len()..url.len() {
+            let c = url.byte(i)
+            if !(std.text.is_ascii_alnum(c) || c == '+' || c == '/' || c == '=') { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// `s` without control characters, but with its tabs.
+priv fn plain(s: str) -> str {
+    if !s.contains("\t") { return terminal.sanitize(s) }
+    let parts: Vec<str> = []
+    for p in s.split("\t") { parts.push(terminal.sanitize(p)) }
+    std.text.join(parts, "\t")
+}
+
+/// Adds text from the session, safe both between tags and inside a quoted attribute.
+priv fn put_safe(mut b: std.bytes.Bytes, s: str) {
+    let text = plain(s)
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < bytes.len {
+        let at = std.bytes.find_stop_nibble(bytes, from, bytes.len, SPECIAL_LOW, SPECIAL_HIGH)
+        b.push_bytes(bytes[from..at])
+        if at == bytes.len { break }
+        b.push_str(match bytes[at] { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", _ => "&#39;" })
+        from = at + 1
+    }
+}
+
+/// The low and the high halves of `"`, `&`, `'` (bit 1), `<` and `>` (bit 2), as
+/// `find_stop_nibble` takes them.
+const SPECIAL_LOW: [u8; 16] = [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 2, 0, 2, 0]
+const SPECIAL_HIGH: [u8; 16] = [0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+priv fn put_bytes(mut b: std.bytes.Bytes, bytes: [u8]) { put_safe(mut b, std.text.from_utf8_lossy(bytes)) }
+
+const STYLE: str = r#"
+:root { color-scheme: light dark; --bg: #fff; --text: #1d2024; --quiet: #626a73; --line: #dfe2e6; --soft: #f4f5f7; --accent: #1f5fae; --added: #e3f4e6; --removed: #fbe7e6; }
+@media (prefers-color-scheme: dark) { :root { --bg: #15171a; --text: #e2e4e7; --quiet: #9aa2ab; --line: #30343a; --soft: #1e2125; --accent: #86b4ee; --added: #1b3323; --removed: #412424; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 1rem/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow-wrap: anywhere; -webkit-text-size-adjust: 100%; }
+body > * { max-width: 46rem; margin: 0 auto; padding: 0 1.25rem; }
+header { padding-top: 3rem; padding-bottom: 2rem; }
+h1 { margin: 0 0 .5rem; font-size: 1.6rem; line-height: 1.3; font-weight: 650; text-wrap: balance; }
+header p, footer { color: var(--quiet); font-size: .875rem; }
+header p { margin: 0; }
+footer { padding-top: 1.5rem; padding-bottom: 3rem; }
+section { margin: 0 0 2rem; }
+h2 { margin: 0 0 .5rem; font-size: .875rem; line-height: 1.4; font-weight: 600; color: var(--quiet); }
+.you { background: var(--soft); border-radius: .5rem; padding: .875rem 1rem; margin-top: 2.5rem; }
+section:first-child { margin-top: 0; } .you h2 { color: var(--accent); }
+.said { white-space: pre-wrap; }
+img { display: block; max-width: 100%; height: auto; margin-top: .75rem; border-radius: .25rem; }
+a { color: var(--accent); text-underline-offset: .15em; }
+.md > * { margin: 0 0 1rem; }
+.md h3, .md h4, .md h5, .md h6 { margin: 1.75rem 0 .5rem; line-height: 1.35; font-weight: 650; }
+.md h3 { font-size: 1.25rem; } .md h4 { font-size: 1.1rem; } .md h5, .md h6 { font-size: 1rem; }
+.md > :first-child { margin-top: 0; }
+ul, ol { padding-left: 1.5rem; } li { margin: .25rem 0; } li > ul, li > ol, li > p { margin: .25rem 0; }
+.task { list-style: none; } .task > input { margin: 0 .5rem 0 -1.35rem; }
+blockquote { margin-left: 0; padding-left: 1rem; border-left: 2px solid var(--line); color: var(--quiet); }
+hr { border: 0; border-top: 1px solid var(--line); }
+pre, code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .85em; tab-size: 4; }
+code { background: var(--soft); border-radius: .25rem; padding: .1em .3em; }
+pre { margin: 0; padding: .75rem 1rem; line-height: 1.5; background: var(--soft); border-radius: .5rem; overflow-x: auto; overflow-wrap: normal; }
+pre code { padding: 0; background: none; font-size: 1em; }
+.wide { overflow-x: auto; }
+table { border-collapse: collapse; font-size: .925em; overflow-wrap: normal; }
+th, td { padding: .4rem .9rem .4rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { font-weight: 600; } .right { text-align: right; } .center { text-align: center; }
+.steps { margin: 0 0 1.25rem; border: 1px solid var(--line); border-radius: .5rem; }
+details + details { border-top: 1px solid var(--line); }
+summary { display: flex; gap: .6rem; align-items: baseline; padding: .5rem .875rem; cursor: pointer; list-style: none; font-size: .9rem; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: "+"; width: .6rem; flex: none; color: var(--quiet); font-family: ui-monospace, Menlo, Consolas, monospace; }
+details[open] > summary::before { content: "\2212"; }
+summary:hover { color: var(--accent); }
+summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: .25rem; }
+summary b { font-weight: 600; max-width: 60%; flex: none; }
+summary code { flex: 1; min-width: 0; padding: 0; background: none; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+details[open] > summary code { white-space: pre-wrap; color: var(--text); }
+.note { flex: none; color: var(--quiet); font-size: .8rem; }
+.body { padding: 0 .875rem .875rem; } .body > * + * { margin-top: .5rem; } .body p { margin: 0; }
+.diff { padding-left: 0; padding-right: 0; } .diff span { display: block; width: max-content; min-width: 100%; padding: 0 1rem; }
+.added { background: var(--added); } .removed { background: var(--removed); }
+.quiet { color: var(--quiet); font-size: .9rem; }
+@media (max-width: 30rem) { header { padding-top: 1.75rem; } h1 { font-size: 1.35rem; } body > * { padding-left: 1rem; padding-right: 1rem; } }
+@media print { .you, pre { border: 1px solid var(--line); } pre { white-space: pre-wrap; } }
+"#
+
+/// The page may run and load nothing, should anything ever slip through the escaping.
+const POLICY: str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+
+priv fn count_of(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+/// When, where and how much, for under the title.
+priv fn Talk.facts(t: Talk) -> str {
+    let prompts: u64 = 0
+    let calls: u64 = 0
+    for p in t.parts {
+        if p is .User { .. } { prompts += 1 }
+        if p is .Tool { .. } { calls += 1 }
+    }
+    let facts: Vec<str> = []
+    if t.when.len() > 0 { facts.push(t.when.clone()) }
+    if t.place.len() > 0 { facts.push(t.place.clone()) }
+    facts.push(count_of(prompts, "prompt"))
+    if calls > 0 { facts.push(count_of(calls, "tool call")) }
+    std.text.join(facts, " · ")
+}
+
+priv fn talk_html(t: Talk) -> str {
+    let b = std.bytes.Bytes.with_capacity(65536)
+    b.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    b.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"$POLICY\">\n")
+    b.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"referrer\" content=\"no-referrer\">\n")
+    // An icon of its own keeps browsers from asking a server for one.
+    b.push_str("<link rel=\"icon\" href=\"data:,\">\n<title>")
+    put_safe(mut b, t.title)
+    b.push_str("</title>\n<style>$STYLE</style>\n</head>\n<body>\n<header>\n<h1>")
+    put_safe(mut b, t.title)
+    b.push_str("</h1>\n<p>")
+    put_safe(mut b, t.facts())
+    b.push_str("</p>\n</header>\n<main>\n")
+    let answering = false
+    let steps = false
+    for p in t.parts {
+        if steps && !(p is .Tool { .. }) {
+            b.push_str("</div>\n")
+            steps = false
+        }
+        if answering && (p is .User { .. } | .Summary(_)) {
+            b.push_str("</section>\n")
+            answering = false
+        }
+        if !answering && (p is .Answer(_) | .Tool { .. }) {
+            b.push_str("<section>\n<h2>Vein</h2>\n")
+            answering = true
+        }
+        match p {
+            .User { text, pictures, images } => put_user(mut b, text, pictures, images)
+            .Answer(text) => put_markdown(mut b, text)
+            .Summary(text) => {
+                b.push_str("<section>\n<div class=\"steps\">\n<details><summary><b>Earlier messages were summarised</b></summary>\n<div class=\"body\">\n")
+                put_markdown(mut b, text)
+                b.push_str("</div></details>\n</div>\n</section>\n")
+            }
+            .Tool { name, args, out, is_error, .. } => {
+                if !steps { b.push_str("<div class=\"steps\">\n") }
+                steps = true
+                put_tool(mut b, name, args, out, is_error)
+            }
+        }
+    }
+    if steps { b.push_str("</div>\n") }
+    if answering { b.push_str("</section>\n") }
+    b.push_str("</main>\n<footer>Exported from Vein</footer>\n</body>\n</html>\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn put_user(mut b: std.bytes.Bytes, text: str, pictures: Vec<str>, images: u64) {
+    b.push_str("<section class=\"you\">\n<h2>You</h2>\n<div class=\"said\">")
+    put_safe(mut b, text.trim())
+    b.push_str("</div>\n")
+    for i in 0..pictures.len() {
+        b.push_str("<img alt=\"Picture ${i + 1} sent with this message\" src=\"")
+        put_safe(mut b, pictures[i])
+        b.push_str("\">\n")
+    }
+    if images > pictures.len() { b.push_str("<p class=\"quiet\">${count_of(images - pictures.len(), "picture")} not included</p>\n") }
+    b.push_str("</section>\n")
+}
+
+priv fn put_pre(mut b: std.bytes.Bytes, text: str) {
+    b.push_str("<pre>")
+    // HTML drops one newline right after the tag.
+    if text.starts_with("\n") { b.push_byte('\n') }
+    put_safe(mut b, text)
+    b.push_str("</pre>\n")
+}
+
+/// The changed lines of an edit, as the screen picks them, without the sign in front.
+priv fn change_lines(e: Edit) -> Vec<(Back, str)> {
+    let p = Page { lines: [], width: 1000000000 }
+    p.change(e.old, e.new)
+    let out: Vec<(Back, str)> = []
+    for l in p.lines {
+        let text = ""
+        for i in 1..l.segs.len() { text.push(l.segs[i].text) }
+        out.push((l.back, text))
+    }
+    out
+}
+
+priv fn put_tool(mut b: std.bytes.Bytes, name: str, args: str, out: Option<str>, is_error: bool) {
+    let c = call_view(name, args)
+    b.push_str("<details><summary><b>")
+    put_safe(mut b, name)
+    b.push_str("</b> <code>")
+    put_safe(mut b, c.title)
+    b.push_str("</code>")
+    if is_error { b.push_str("<span class=\"note\">failed</span>") }
+    b.push_str("</summary>\n<div class=\"body\">\n")
+    if c.body.len() > 0 { put_pre(mut b, c.body) }
+    for e in c.edits {
+        b.push_str("<pre class=\"diff\">")
+        for line in change_lines(e) {
+            let (back, text) = line
+            b.push_str(match back { .Added => "<span class=\"added\">+ ", .Removed => "<span class=\"removed\">- ", _ => "<span>  " })
+            put_safe(mut b, text)
+            b.push_str("</span>")
+        }
+        b.push_str("</pre>\n")
+    }
+    match out {
+        .Some(text) => if text.len() > 0 { put_pre(mut b, text.trim_end()) }
+        .None => b.push_str("<p class=\"quiet\">No result was saved.</p>\n")
+    }
+    b.push_str("</div></details>\n")
+}
+
+/// The only links that stay links. A relative one would lead nowhere from an exported page.
+priv fn is_web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") }
+
+/// Opens a link when it is one to follow and none is open, as links do not nest.
+priv fn open_anchor(mut b: std.bytes.Bytes, mut open: Vec<bool>, url: str) {
+    let good = is_web(url) && !open.contains(true)
+    if good {
+        b.push_str("<a rel=\"noopener noreferrer\" href=\"")
+        put_safe(mut b, url)
+        b.push_str("\">")
+    }
+    open.push(good)
+}
+
+priv fn close_anchor(mut b: std.bytes.Bytes, mut open: Vec<bool>) {
+    if (try open.pop()).ok() is .Some(true) { b.push_str("</a>") }
+}
+
+/// Pictures in Markdown live elsewhere, so they become links: loading them would tell their
+/// server who reads the page.
+priv fn put_inline(mut b: std.bytes.Bytes, mut open: Vec<bool>, ev: md.Inline) {
+    match ev {
+        .Text(text) | .Html(text) => put_bytes(mut b, text)
+        .Code(text) => {
+            b.push_str("<code>")
+            put_bytes(mut b, text)
+            b.push_str("</code>")
+        }
+        .Autolink { kind, text, .. } => {
+            let url = std.text.from_utf8_lossy(text)
+            open_anchor(mut b, mut open, match kind { .Email => "mailto:$url", .Www => "http://$url", _ => url.clone() })
+            put_safe(mut b, url)
+            close_anchor(mut b, mut open)
+        }
+        .Open(tag) => b.push_str(match tag { .Strong => "<strong>", .Em => "<em>", .Del => "<del>" })
+        .Close(tag) => b.push_str(match tag { .Strong => "</strong>", .Em => "</em>", .Del => "</del>" })
+        .Link { dest, .. } => open_anchor(mut b, mut open, std.text.from_utf8_lossy(dest))
+        .Image { dest, .. } => {
+            b.push_str("[image] ")
+            open_anchor(mut b, mut open, std.text.from_utf8_lossy(dest))
+        }
+        .EndLink | .EndImage => close_anchor(mut b, mut open)
+        .Break(kind) => b.push_str(if kind is .Hard { "<br>\n" } else { "\n" })
+    }
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, mut inl: md.Inlines, bytes: [u8]) {
+    let open: Vec<bool> = []
+    inl.parse(bytes) { ev => put_inline(mut b, mut open, ev) }
+}
+
+priv fn put_cell(mut b: std.bytes.Bytes, mut inl: md.Inlines, tag: str, bytes: [u8], align: md.Align) {
+    let class = match align { .Right => " class=\"right\"", .Center => " class=\"center\"", _ => "" }
+    b.push_str("<$tag$class>")
+    let open: Vec<bool> = []
+    inl.parse_cell(bytes) { ev => put_inline(mut b, mut open, ev) }
+    b.push_str("</$tag>")
+}
+
+/// Adds a Markdown document. Its headings go below those of the page.
+priv fn put_markdown(mut b: std.bytes.Bytes, src: str) {
+    b.push_str("<div class=\"md\">\n")
+    md.parse_events(plain(src), md.Flavor.Gfm) { batch, mut inl =>
+        for i in 0..batch.events.len {
+            match batch.events[i] {
+                .Quote(count) => for _ in 0..count { b.push_str("<blockquote>\n") }
+                .EndQuote(count) => for _ in 0..count { b.push_str("</blockquote>\n") }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        b.push_str(match kind { .Bullet => "<ul>\n", .Ordered(start) => if start == 1 { "<ol>\n" } else { "<ol start=\"$start\">\n" } })
+                    }
+                    b.push_str(match task {
+                        .None => "<li>"
+                        .Checked => "<li class=\"task\"><input type=\"checkbox\" disabled checked>"
+                        .Unchecked => "<li class=\"task\"><input type=\"checkbox\" disabled>"
+                    })
+                }
+                .EndItem => b.push_str("</li>\n")
+                .EndList { kind, count } => for _ in 0..count { b.push_str(if kind is .Bullet { "</li>\n</ul>\n" } else { "</li>\n</ol>\n" }) }
+                .Heading { level, text } => {
+                    let tag = "h${std.num.min(level + 2, 6)}"
+                    b.push_str("<$tag>")
+                    put_text(mut b, mut inl, text.slice(batch.text))
+                    b.push_str("</$tag>\n")
+                }
+                .Para { text, .. } => {
+                    let tight = md.is_tight_para(batch.events, i)
+                    if !tight { b.push_str("<p>") }
+                    put_text(mut b, mut inl, text.slice(batch.text))
+                    b.push_str(if tight { "\n" } else { "</p>\n" })
+                }
+                .Rule => b.push_str("<hr>\n")
+                .Code { text, .. } => {
+                    b.push_str("<pre><code>")
+                    put_bytes(mut b, text.slice(batch.text))
+                    b.push_str("</code></pre>\n")
+                }
+                .Raw(text) => {
+                    b.push_str("<p class=\"said\">")
+                    put_safe(mut b, std.text.from_utf8_lossy(text.slice(batch.text)).trim_end())
+                    b.push_str("</p>\n")
+                }
+                .Table { text, layout } => put_table(mut b, mut inl, text.slice(batch.text), layout.body, batch.columns[layout.start..layout.end])
+            }
+        }
+    }
+    b.push_str("</div>\n")
+}
+
+/// `body` is where the rows below the head start in `text`.
+priv fn put_table(mut b: std.bytes.Bytes, mut inl: md.Inlines, text: [u8], body: u64, columns: [md.TableColumn]) {
+    b.push_str("<div class=\"wide\"><table>\n<thead><tr>")
+    for c in columns { put_cell(mut b, mut inl, "th", c.cell.slice(text), c.align) }
+    b.push_str("</tr></thead>\n<tbody>\n")
+    let from = body
+    let spans: Vec<md.Span> = []
+    for i in body..text.len + 1 {
+        if i < text.len && text[i] != '\n' { continue }
+        let row = text[std.num.min(from, i)..i]
+        from = i + 1
+        if row.len == 0 { continue }
+        md.split_table_row(row, mut spans)
+        b.push_str("<tr>")
+        for n in 0..std.num.min(spans.len(), columns.len) { put_cell(mut b, mut inl, "td", spans[n].slice(row), columns[n].align) }
+        b.push_str("</tr>\n")
+    }
+    b.push_str("</tbody>\n</table></div>\n")
+}
+
+priv fn talk_markdown(t: Talk) -> str {
+    let out = "# ${plain(t.title).replace("\n", " ")}\n\n${plain(t.facts())}\n"
+    let answering = false
+    for p in t.parts {
+        if !answering && (p is .Answer(_) | .Tool { .. }) { out.push("\n## Vein\n") }
+        answering = p is .Answer(_) | .Tool { .. }
+        match p {
+            .User { text, pictures, images } => {
+                out.push("\n## You\n\n")
+                for line in plain(text.trim()).split("\n") { out.push(if line.len() == 0 { ">\n" } else { "> $line\n" }) }
+                for url in pictures { out.push("\n![picture]($url)\n") }
+                if images > pictures.len() { out.push("\n${count_of(images - pictures.len(), "picture")} not included\n") }
+            }
+            .Answer(text) => out.push("\n${plain(text).trim()}\n")
+            .Summary(text) => out.push("\n## Earlier messages were summarised\n\n${plain(text).trim()}\n")
+            .Tool { name, args, out: result, is_error, .. } => {
+                let c = call_view(name, args)
+                out.push("\n**${plain(name)}**${if is_error { " (failed)" } else { "" }}\n")
+                out.push(fenced(c.title, ""))
+                if c.body.len() > 0 { out.push(fenced(c.body.trim_end(), "")) }
+                for e in c.edits {
+                    let lines: Vec<str> = []
+                    for line in change_lines(e) { lines.push(match line { (.Added, text) => "+$text", (.Removed, text) => "-$text", (_, text) => " $text" }) }
+                    out.push(fenced(std.text.join(lines, "\n"), "diff"))
+                }
+                match result {
+                    .Some(text) => if text.trim().len() > 0 { out.push(fenced(text.trim_end(), "")) }
+                    .None => out.push("\nNo result was saved.\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A code block whose fence is longer than any run of backticks in `text`.
+priv fn fenced(text: str, info: str) -> str {
+    let run: u64 = 0
+    let most: u64 = 2
+    for i in 0..text.len() {
+        run = if text.byte(i) == '`' { run + 1 } else { 0 }
+        most = std.num.max(most, run)
+    }
+    let fence = ""
+    for _ in 0..most + 1 { fence.push("`") }
+    "\n$fence$info\n${plain(text)}\n$fence\n"
+}

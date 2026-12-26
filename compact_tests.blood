@@ -1,0 +1,48 @@
+namespace vein
+
+test "the usual reserve is kept free, and a quarter of a small window" {
+    assert Sizes.of(200000).room == 200000 - 16384 && Sizes.of(200000).keep == 20000
+    assert Sizes.of(0).room == 128000 - 16384
+    let small = Sizes.of(8000)
+    assert small.room == 6000 && small.keep == 2000 && small.most == 4500
+}
+
+test "squeezing keeps both ends and whole characters" {
+    assert squeeze("short", 10) == "short"
+    let s = squeeze("aé".repeat(100), 20)
+    assert s.starts_with("aéaé") && s.ends_with("aé") && s.contains("bytes left out") && s.len() < 80
+}
+
+test "a record reads the same from both APIs" {
+    let r = Reply.new()
+    r.text.push_str("Looking.")
+    r.calls.push(ToolCall { id: "a", name: "read", args: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"path\":\"x\"}")) })
+    let chat = History.new()
+    chat.add(text_message("user", "fix it").view_of())
+    chat.add(reply_message(r).view_of())
+    chat.add(tool_message("a", "z".repeat(90000)).view_of())
+    let plan = History.new()
+    plan.add(text_message("user", "fix it").view_of())
+    plan.add(b"{\"type\":\"reasoning\",\"encrypted_content\":\"secret\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Looking.\"}]},{\"type\":\"function_call\",\"call_id\":\"a\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}")
+    plan.add(plan_tool_message("a", "z".repeat(90000)).view_of())
+    let a = transcript(chat, 3)
+    assert a == transcript(plan, 3)
+    assert a.starts_with("[User] fix it\n[Agent] Looking.\n[Call] read {\"path\":\"x\"}\n[Result] zzz")
+    assert a.len() < 2300 && !a.contains("secret")
+    assert transcript(chat, 1) == "[User] fix it\n"
+}
+
+test "an earlier summary is worked in, not told twice" {
+    let h = History.new()
+    h.add(text_message("user", "first").view_of())
+    h.add(text_message("assistant", "second").view_of())
+    let s = h.shortened(1, "old notes")
+    assert transcript(s, 2) == "[Agent] second\n"
+    let p = summary_prompt(s.summary, transcript(s, 2), "the parser", 9000)
+    assert p.contains("old notes") && p.contains("[Agent] second") && p.contains("the parser")
+}
+
+test "the request for a summary stays within its budget" {
+    let p = summary_prompt("n".repeat(50000), "r".repeat(500000), "", 30000)
+    assert p.len() < 32000
+}

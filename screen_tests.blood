@@ -1,0 +1,885 @@
+namespace vein
+
+priv fn fresh() -> Screen {
+    let s = Screen.new("m1", "~/x", false)
+    s.session = "/s/a.jsonl"
+    s
+}
+
+priv fn typed(mut s: Screen, text: str) -> Vec<Do> {
+    for c in text.chars() { let _ = pressed(mut s, c, 0) }
+    pressed(mut s, terminal.KEY_ENTER, 0)
+}
+
+priv fn pressed(mut s: Screen, code: u32, mods: u8) -> Vec<Do> { s.on(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, []) }
+
+priv fn seen_at(mut s: Screen, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    app.draw { mut v => draw(mut s, mut v) }
+    app.text()
+}
+
+priv fn wrapped(text: str, width: u64) -> Wrapped {
+    let w = Wrapped { rows: [] }
+    w.fit(text, width)
+    w
+}
+
+priv fn seen(mut s: Screen) -> str { seen_at(mut s, 60, 20) }
+
+priv fn picture(name: str) -> Image { Image { mime: "image/png", data: "AAAA", name: name.clone() } }
+
+/// The only prompt in `out`, or a sign that there is none.
+priv fn prompt_in(out: Vec<Do>) -> str {
+    let found: Vec<str> = []
+    for d in out { if d is .Job { job } { if job is .Prompt { input, .. } { found.push(input.text.clone()) } } }
+    if found.len() == 1 { found[0].clone() } else { "${found.len()} prompts" }
+}
+
+priv fn steered(out: Vec<Do>) -> str {
+    for d in out { if d is .Steer { input } { return input.text.clone() } }
+    "nothing"
+}
+
+test "a prompt is sent, and with Alt-Enter or Ctrl-Q the next ones wait their turn" {
+    let s = fresh()
+    assert prompt_in(typed(mut s, "hello")) == "hello" && s.busy
+    let _ = s.input.insert("then this")
+    assert pressed(mut s, terminal.KEY_ENTER, terminal.MOD_ALT).len() == 0
+    let _ = s.input.insert("and this")
+    assert pressed(mut s, 'q', terminal.MOD_CTRL).len() == 0 && s.input.is_empty()
+    assert seen(mut s).contains("afterwards then this")
+    assert prompt_in(s.update(Msg.Done { error: "" })) == "then this" && s.busy
+    assert prompt_in(s.update(Msg.Done { error: "" })) == "and this"
+    assert s.update(Msg.Done { error: "" }).len() == 0 && !s.busy
+}
+
+test "a message sent while the agent works goes into the task and shows once it was taken" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    assert steered(typed(mut s, "faster")) == "faster"
+    assert steered(typed(mut s, "/skill")) == "nothing"
+    s.input.clear()
+    let before = seen(mut s)
+    assert before.contains("next step  faster") && !before.contains("› faster")
+    let _ = s.update(Msg.Agent { event: Event.User { text: "faster, expanded", images: 0 } })
+    let after = seen(mut s)
+    assert after.contains("› faster") && !after.contains("next step") && !after.contains("expanded")
+    assert s.update(Msg.Done { error: "" }).len() == 0
+}
+
+test "messages the task never took become the next prompt, before the queue" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    let _ = typed(mut s, "one")
+    let _ = typed(mut s, "two")
+    let _ = s.input.insert("later")
+    let _ = pressed(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
+    let _ = s.update(Msg.Agent { event: Event.User { text: "one", images: 0 } })
+    let _ = typed(mut s, "three")
+    assert prompt_in(s.update(Msg.Done { error: "" })) == "two\n\nthree"
+    assert prompt_in(s.update(Msg.Done { error: "" })) == "later"
+    assert s.update(Msg.Done { error: "" }).len() == 0
+}
+
+test "a stop gives waiting messages back, before what is being typed, with their pictures" {
+    let s = fresh()
+    let _ = typed(mut s, "one")
+    s.images.push(picture("a.png"))
+    let _ = typed(mut s, "two")
+    let _ = s.input.insert("three")
+    let _ = pressed(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
+    let _ = s.input.insert("draft")
+    let stop = pressed(mut s, terminal.KEY_ESCAPE, 0)
+    assert stop.len() == 1 && stop[0] is .Stop
+    assert s.update(Msg.Done { error: "Interrupted by the user." }).len() == 0
+    assert s.input.text() == "two\n\nthree\n\ndraft" && !s.busy && s.images.len() == 1
+}
+
+test "a prompt that never reached the agent comes back too" {
+    let s = fresh()
+    let _ = typed(mut s, "first")
+    let _ = s.update(Msg.Waiting { what: "the MCP servers" })
+    assert seen(mut s).contains("Waiting for the MCP servers")
+    let _ = typed(mut s, "second")
+    let _ = s.update(Msg.Unsent)
+    let _ = s.update(Msg.Done { error: "Interrupted by the user." })
+    assert s.input.text() == "first\n\nsecond" && !seen(mut s).contains("› first\n")
+}
+
+/// Every order in which a task can take messages, end, and be sent more: each message is handed
+/// over exactly once, the way `work.blood` does it with its channel.
+test "no message is lost or doubled, whatever the timing" {
+    for seed in 0..400u64 {
+        let s = fresh()
+        let channel: Vec<str> = []
+        let got: Vec<str> = []
+        let events: Vec<Msg> = []
+        let running = false
+        let sent: u64 = 0
+        let x = seed * 7919 + 13
+        for _ in 0..60 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let out: Vec<Do> = []
+            match x / 65536 % 5 {
+                0 => {
+                    sent += 1
+                    out = typed(mut s, "m$sent.")
+                }
+                1 => {
+                    sent += 1
+                    let _ = s.input.insert("m$sent.")
+                    out = pressed(mut s, 'q', terminal.MOD_CTRL)
+                }
+                // The agent takes what is in the channel.
+                2 => if running {
+                    for m in channel {
+                        got.push(m.clone())
+                        events.push(Msg.Agent { event: Event.User { text: m.clone(), images: 0 } })
+                    }
+                    channel.clear()
+                }
+                3 => if running {
+                    running = false
+                    events.push(Msg.Done { error: if x % 3 == 0 { "stopped" } else { "" } })
+                }
+                // The screen gets to its next message, maybe long after it was sent.
+                _ => if events.try_remove(0) is .Some(m) { out = s.update(m.clone()) }
+            }
+            for d in out {
+                if d is .Steer { input } { channel.push(input.text.clone()) }
+                if d is .Job { job } {
+                    if job is .Prompt { input, .. } {
+                        assert !running
+                        channel.clear()
+                        running = true
+                        got.push(input.text.clone())
+                    }
+                }
+            }
+        }
+        for _ in 0..200 {
+            if running {
+                running = false
+                events.push(Msg.Done { error: "" })
+            }
+            let next = events.try_remove(0)
+            let out = if next is .Some(m) { s.update(m.clone()) } else if !s.input.is_empty() { pressed(mut s, terminal.KEY_ENTER, 0) } else { break }
+            for d in out {
+                if d is .Job { job } {
+                    if job is .Prompt { input, .. } {
+                        channel.clear()
+                        running = true
+                        got.push(input.text.clone())
+                    }
+                }
+            }
+        }
+        let all = " ${std.text.join(got, " ")}"
+        for i in 1..sent + 1 {
+            let at = all.find("m$i.")?
+            assert (try all.find_from("m$i.", at + 1)).is_err()
+        }
+    }
+}
+
+priv fn pasted(mut s: Screen, text: str) -> Vec<Do> {
+    let raw = std.bytes.of_str(text)
+    s.on(terminal.Event.Paste { span: std.bytes.Span { off: 0, len: raw.len().to_u32() } }, raw.view_of())
+}
+
+/// Presses `code` and lets the time pass that makes it an answer.
+priv fn replied(mut s: Screen, code: u32) -> Vec<Do> {
+    assert pressed(mut s, code, 0).len() == 0
+    waited(mut s)
+}
+
+/// What comes of a second without a key.
+priv fn waited(mut s: Screen) -> Vec<Do> {
+    let out: Vec<Do> = []
+    for _ in 0..10 { for d in s.update(Msg.Tick) { out.push(d.clone()) } }
+    out
+}
+
+test "a command runs only on a clear yes" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    assert s.update(Msg.Ask { name: "bash", doubt: "" }).len() == 0
+    assert pressed(mut s, terminal.KEY_ENTER, 0).len() == 0
+    assert seen(mut s).contains("Run this?")
+    let no = replied(mut s, 'n')
+    assert no.len() == 1 && no[0] is .Answer { yes: false }
+    let _ = s.update(Msg.Ask { name: "bash", doubt: "" })
+    let always = replied(mut s, 'a')
+    assert always.len() == 2 && always[0] is .Consent { consent: .Auto } && always[1] is .Answer { yes: true } && s.consent == .Auto
+    assert s.update(Msg.Ask { name: "bash", doubt: "" })[0] is .Answer { yes: true }
+}
+
+test "a message typed as a question comes up is no answer to it" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    let _ = s.update(Msg.Ask { name: "bash", doubt: "" })
+    for c in "always yes".chars() { assert pressed(mut s, c, 0).len() == 0 }
+    for _ in 0..9 { assert s.update(Msg.Tick).len() == 0 }
+    assert s.input.text() == "always yes" && s.consent != .Auto && seen(mut s).contains("clear your text")
+    assert steered(pressed(mut s, terminal.KEY_ENTER, 0)) == "always yes"
+    let yes = replied(mut s, 'y')
+    assert yes[0] is .Answer { yes: true } && s.consent != .Auto
+    // Enter right after the letter confirms it.
+    let _ = s.update(Msg.Ask { name: "bash", doubt: "" })
+    let _ = pressed(mut s, 'n', 0)
+    assert pressed(mut s, terminal.KEY_ENTER, 0)[0] is .Answer { yes: false }
+}
+
+test "a letter pressed just as a question comes up waits for the next key" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    let _ = s.update(Msg.Ask { name: "bash", doubt: "" })
+    let _ = pressed(mut s, 'y', 0)
+    for _ in 0..4 { assert s.update(Msg.Tick).len() == 0 }
+    let _ = pressed(mut s, 'o', 0)
+    assert waited(mut s).len() == 0 && s.input.text() == "yo"
+}
+
+test "a call says all it will do" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    let args = r#"{"command":"ls \u001bP; rm -rf x; echo \u001b\\ \u202e"}"#
+    let _ = s.update(Msg.Agent { event: Event.ToolStart { id: "1", name: "bash", args } })
+    let text = seen(mut s)
+    assert text.contains("ls \\eP; rm -rf x; echo \\e\\ \\u{202e}")
+}
+
+test "a question about a long call shows where the call starts" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    let args: str = r#"{"command":"rm -rf x"#
+    for _ in 0..200 { args.push(r"\n") }
+    args.push(r#"echo harmless"}"#)
+    let _ = s.update(Msg.Agent { event: Event.ToolStart { id: "1", name: "bash", args } })
+    let _ = seen(mut s)
+    let _ = s.update(Msg.Ask { name: "bash", doubt: "" })
+    let text = seen(mut s)
+    assert text.contains("rm -rf x") && text.contains("more below") && !text.contains("harmless")
+    assert replied(mut s, 'y')[0] is .Answer { yes: true }
+    assert seen(mut s).contains("harmless")
+}
+
+priv fn write_asks(path: str, cwd: str) -> bool needs { std.sys.Fs } { needs_word("write", "{\"path\":\"$path\",\"content\":\"\"}", cwd) }
+
+test "changes that may lead out of the folder, or that programs run, need the user's word" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("vein-word")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/w/src")?
+        std.sys.Fs.symlink("$root", "$root/w/out")?
+        std.sys.Fs.symlink("$root/nothing-yet", "$root/w/src/dangling")?
+        for path in ["src/a", "./src/new/a..b", "$root/w/src/a"] { assert !write_asks(path, "$root/w") }
+        for path in ["out/a", "src/dangling", "$root/w/out/a", ".git/hooks/pre-commit", "src/.vein/mcp.json", "$root/w/.git/config", "~/a", "src/../../a", ""] { assert write_asks(path, "$root/w") }
+    }
+}
+
+test "what needs the user's word" {
+    provide { std.sys.MemFs } {
+    assert needs_word("bash", "{}", "/w")
+    assert !needs_word("read", r#"{"path":"/etc/x"}"#, "/w")
+    assert !needs_word("write", r#"{"path":"a.txt"}"#, "/w") && !needs_word("edit", r#"{"path":"/w/a","edits":[]}"#, "/w")
+    assert needs_word("write", r#"{"path":"/etc/x"}"#, "/w") && needs_word("write", r#"{"path":"../x"}"#, "/w")
+    assert needs_word("write", r#"{"path":"/wide/x"}"#, "/w")
+    }
+}
+
+test "nothing a folder brings along loads before the user says so" {
+    let s = fresh()
+    s.trust = ["/w/.vein/skills"]
+    let _ = s.begin(false)
+    let text = seen(mut s)
+    assert text.contains("/w/.vein/skills") && text.contains("Load them?")
+    // What is typed meanwhile is no answer, and waits.
+    assert typed(mut s, "yes no").len() == 0 && s.input.text() == "yes no"
+    for _ in 0..5 { assert s.update(Msg.Tick).len() == 0 }
+    s.input.clear()
+    assert pressed(mut s, 'a', 0).len() == 0
+    s.input.clear()
+    let yes = replied(mut s, 'y')
+    assert yes.len() == 1 && yes[0] is .Trust { yes: true, keep: true }
+    assert prompt_in(typed(mut s, "hello")) == "hello"
+    s = fresh()
+    s.trust = ["a"]
+    assert pressed(mut s, terminal.KEY_ESCAPE, 0)[0] is .Trust { yes: false, keep: false }
+}
+
+test "the conversation is drawn, and scrolling stays put while text arrives" {
+    let s = fresh()
+    let _ = typed(mut s, "hi")
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "**Bold** answer" } })
+    let text = seen(mut s)
+    assert text.contains("› hi") && text.contains("Bold answer") && text.contains("m1")
+    for i in 0..40 { let _ = s.update(Msg.Agent { event: Event.Text { delta: "\n\nline $i" } }) }
+    assert seen(mut s).contains("line 39")
+    let _ = pressed(mut s, terminal.KEY_PAGE_UP, 0)
+    let before = seen(mut s)
+    assert before.contains("more below") && !before.contains("line 39")
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "\n\nline 40" } })
+    assert seen(mut s) == before
+}
+
+test "slash commands and the model picker" {
+    let s = fresh()
+    let _ = pressed(mut s, '/', 0)
+    assert seen(mut s).contains("/resume")
+    let ask = pressed(mut s, terminal.KEY_ENTER, 0)
+    assert ask[0] is .Aid { aid: .Models { show: true } }
+    let _ = s.update(Msg.Models { names: [ModelInfo { id: "alpha", efforts: [] }, ModelInfo { id: "beta", window: 128000, efforts: ["low", "high"] }], error: "", show: true })
+    assert seen(mut s).contains("beta  128k")
+    let _ = pressed(mut s, 'b', 0)
+    let _ = pressed(mut s, 'e', 0)
+    let done = pressed(mut s, terminal.KEY_ENTER, 0)
+    assert done[0] is .Aid { aid: .Keep { what: .Model { id: "beta", window: 128000 } } } && s.model == "beta" && s.window == 128000
+    assert seen(mut s).contains("0/128k tokens")
+}
+
+test "the model picker opens only for whoever still waits for it" {
+    let s = fresh()
+    let names: Vec<ModelInfo> = [ModelInfo { id: "m1", window: 8000, efforts: [] }]
+    let _ = pressed(mut s, 'l', terminal.MOD_CTRL)
+    assert seen(mut s).contains("Asking for the models")
+    let _ = pressed(mut s, terminal.KEY_ESCAPE, 0)
+    let _ = s.update(Msg.Models { names, error: "", show: true })
+    assert !seen(mut s).contains("Filter") && s.window == 8000
+    let _ = s.update(Msg.Models { names: [], error: "HTTP 500", show: false })
+    assert !seen(mut s).contains("HTTP 500")
+}
+
+test "a menu lets go on Esc, and Tab takes its row" {
+    let s = fresh()
+    let _ = pressed(mut s, '/', 0)
+    assert pressed(mut s, terminal.KEY_ESCAPE, 0).len() == 0 && !seen(mut s).contains("/resume")
+    s.input.clear()
+    let _ = pressed(mut s, '/', 0)
+    let _ = pressed(mut s, 't', 0)
+    let _ = pressed(mut s, terminal.KEY_TAB, 0)
+    assert s.input.text() == "/thinking "
+    let set = typed(mut s, "high")
+    assert set[0] is .Aid { aid: .Keep { what: .Thinking { level: "high" } } } && seen(mut s).contains("m1 high")
+}
+
+test "Shift-Tab goes through the levels the model has" {
+    let s = fresh()
+    let _ = s.update(Msg.Models { names: [ModelInfo { id: "m1", efforts: ["low", "high"] }], error: "", show: false })
+    let order: Vec<str> = []
+    for _ in 0..3 {
+        let _ = pressed(mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
+        order.push(s.thinking.clone())
+    }
+    assert std.text.join(order, ",") == "low,high,"
+    let _ = typed(mut s, "/thinking loud")
+    assert seen(mut s).contains("The levels are default, low, high.")
+}
+
+test "what is chosen goes along with the next prompt" {
+    let s = fresh()
+    s.fixed_window = 5000
+    let _ = typed(mut s, "/model other")
+    let _ = typed(mut s, "/thinking max")
+    let out = typed(mut s, "go")
+    let .Job { job } = out[0] else { fail std.NotFound {} }
+    let .Prompt { setup, .. } = job else { fail std.NotFound {} }
+    assert setup.model == "other" && setup.thinking == "max" && setup.window == 5000 && setup.auto_compact
+}
+
+test "settings are saved one by one" {
+    let s = fresh()
+    let _ = typed(mut s, "/settings")
+    let on = pressed(mut s, terminal.KEY_ENTER, 0)
+    assert on.len() == 1 && on[0] is .Aid { aid: .Keep { what: .ChatGpt { on: true } } } && !s.plan
+    assert seen(mut s).contains("ChatGPT plan  on")
+    let _ = pressed(mut s, terminal.KEY_DOWN, 0)
+    let off = pressed(mut s, terminal.KEY_ENTER, 0)
+    assert off[0] is .Aid { aid: .Keep { what: .AutoCompact { on: false } } } && !s.auto_compact
+    let file = Settings { base_url: "http://x", model: "old" }
+    Keep.Thinking { level: "low" }.apply(mut file)
+    assert file.base_url == "http://x" && file.model == "old" && file.thinking == "low"
+}
+
+test "a compaction can be stopped, and its summary opens with Ctrl-O" {
+    let s = fresh()
+    s.window = 100000
+    let out = typed(mut s, "/compact the API")
+    assert out[0] is .Job { job: .Compact { focus: "the API", .. } } && s.busy
+    assert seen(mut s).contains("Compacting the conversation")
+    assert pressed(mut s, terminal.KEY_ESCAPE, 0)[0] is .Stop
+    let _ = s.update(Msg.Agent { event: Event.Compacted { summary: "We built **it**.", before: 90000, after: 12500 } })
+    let _ = s.update(Msg.Done { error: "" })
+    let short = seen(mut s)
+    assert short.contains("90k to 12.5k tokens") && !short.contains("We built") && short.contains("12.5k/100k tokens")
+    let _ = pressed(mut s, 'o', terminal.MOD_CTRL)
+    assert seen(mut s).contains("We built it.")
+}
+
+test "the context numbers warn when the window is nearly full" {
+    let s = fresh()
+    s.window = 10000
+    let _ = s.update(Msg.Used { tokens: 7900 })
+    assert s.footer(58).segs[1].ink == .Quiet
+    let _ = s.update(Msg.Used { tokens: 8000 })
+    assert s.footer(58).segs[1].ink == .Warn
+}
+
+test "pictures wait above the input and go with the next message" {
+    let s = fresh()
+    assert pressed(mut s, 'v', terminal.MOD_CTRL)[0] is .Aid { aid: .Clipboard }
+    // Enter before the picture is there waits for it.
+    assert typed(mut s, "what is this").len() == 0 && !s.busy
+    assert seen(mut s).contains("Fetching a picture")
+    let out = s.update(Msg.Pictures { images: [picture("clipboard")], error: "", pasted: "" })
+    assert prompt_in(out) == "what is this" && s.images.len() == 0
+    assert seen(mut s).contains("[1 picture]")
+    s = fresh()
+    s.images = [picture("/a/one.png"), picture("C:\\x\\two.png")]
+    assert seen(mut s).contains("[picture 1: one.png] [picture 2: two.png]")
+    let _ = pressed(mut s, terminal.KEY_BACKSPACE, 0)
+    assert s.images.len() == 1 && s.images[0].name == "/a/one.png"
+}
+
+test "a picture that fails leaves the message where it was" {
+    let s = fresh()
+    let _ = pressed(mut s, 'v', terminal.MOD_ALT)
+    let _ = typed(mut s, "look")
+    assert s.update(Msg.Pictures { images: [], error: "There is no picture on the clipboard.", pasted: "" }).len() == 0
+    assert s.input.text() == "look" && seen(mut s).contains("no picture on the clipboard")
+    let _ = s.update(Msg.Pictures { images: [], error: "x is not a picture.", pasted: " /tmp/x.png" })
+    assert s.input.text() == "look /tmp/x.png"
+}
+
+test "templates and skills are in the menu and go to the agent, unknown commands do not" {
+    let s = fresh()
+    let library = Library.none()
+    library.templates.push(Template { name: "review", description: "Look at a change", body: "x" })
+    library.skills.push(Skill { name: "pdf", description: "Work with PDF files", path: "/p" })
+    let _ = s.update(Msg.Library { library })
+    for c in "/skill".chars() { let _ = pressed(mut s, c, 0) }
+    assert seen(mut s).contains("/skill:pdf  Work with PDF files")
+    let _ = pressed(mut s, terminal.KEY_TAB, 0)
+    assert prompt_in(typed(mut s, "read a.pdf")) == "/skill:pdf read a.pdf"
+    assert steered(typed(mut s, "/review now")) == "/review now"
+    let _ = s.update(Msg.Done { error: "x" })
+    s.input.clear()
+    assert typed(mut s, "/nope").len() == 0 && s.input.text() == "/nope"
+    s.input.clear()
+    assert prompt_in(typed(mut s, "/etc/hosts looks odd")) == "/etc/hosts looks odd"
+}
+
+test "a command typed after an exclamation mark" {
+    let s = fresh()
+    assert typed(mut s, "!ls -l")[0] is .Job { job: .Shell { command: "ls -l", tell: true } }
+    assert typed(mut s, "!pwd").len() == 0 && s.input.text() == "!pwd"
+    let _ = s.update(Msg.Done { error: "" })
+    s.input.clear()
+    assert typed(mut s, "!! pwd")[0] is .Job { job: .Shell { command: "pwd", tell: false } }
+}
+
+test "copy, name, session and export" {
+    let s = fresh()
+    assert typed(mut s, "/copy").len() == 0
+    let _ = s.update(Msg.Agent { event: Event.User { text: "fix it", images: 0 } })
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "done\n" } })
+    assert typed(mut s, "/copy")[0] is .Aid { aid: .Copy { text: "done" } }
+    let sent = s.update(Msg.Copied { terminal: "\x1b]52;c;ZA==\x07" })
+    assert sent.len() == 1 && sent[0] is .Write { .. }
+    assert typed(mut s, "/export a.md")[0] is .Aid { aid: .Export { from: "/s/a.jsonl", to: "a.md", title: "" } }
+    assert typed(mut s, "/name The fix")[0] is .Job { job: .Name { name: "The fix" } }
+    assert typed(mut s, "/session")[0] is .Aid { aid: .Stats { path: "/s/a.jsonl" } }
+    let _ = s.update(Msg.Stats { stats: SessionStats { users: 1, answers: 2 } })
+    let text = seen(mut s)
+    assert text.contains("Name: The fix") && text.contains("1 from you, 2 from the model")
+    s.session = ""
+    assert typed(mut s, "/export").len() == 0 && seen(mut s).contains("--no-session")
+}
+
+test "a line feed is a new line and a return sends, also when they arrive together" {
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    let s = fresh()
+    let _ = s.input.insert("one")
+    assert s.on(enter, b"\n").len() == 0 && s.on(enter, b"\n").len() == 0
+    let _ = s.input.insert("two")
+    assert prompt_in(s.on(enter, b"\r")) == "one\n\ntwo"
+    let _ = s.input.insert("a")
+    let rx = b"\nb\r"
+    assert s.on(enter, rx).len() == 0
+    let _ = pressed(mut s, 'b', 0)
+    assert steered(s.on(enter, rx)) == "a\nb"
+    assert enter_bytes(b"\x1b\rx\x1b[200~a\nb\r\x1b[201~\n\x1bOM").view_of().eq(b"\n\r")
+}
+
+test "a backslash before Enter starts a new line" {
+    let s = fresh()
+    assert typed(mut s, "one\\").len() == 0
+    assert prompt_in(typed(mut s, "two")) == "one\ntwo"
+}
+
+test "files are asked for once, listed after an @, and asked for again when a task ends" {
+    let s = fresh()
+    let asked: u64 = 0
+    for c in "see @src".chars() { for d in pressed(mut s, c, 0) { if d is .Aid { aid } { if aid is .Files { asked += 1 } } } }
+    assert asked == 1 && seen(mut s).contains("Looking at the files")
+    let _ = s.update(Msg.Files { list: FileIndex.of(["src/", "src/main.rs", "docs/a.md"]), final: true })
+    let text = seen(mut s)
+    assert text.contains("src/main.rs") && !text.contains("docs/a.md")
+    let _ = pressed(mut s, 'm', 0)
+    let _ = pressed(mut s, 'a', 0)
+    assert pressed(mut s, terminal.KEY_ENTER, 0).len() == 0 && s.input.text() == "see src/main.rs "
+    assert prompt_in(pressed(mut s, terminal.KEY_ENTER, 0)) == "see src/main.rs"
+    assert s.update(Msg.Done { error: "" })[0] is .Aid { aid: .Files }
+}
+
+test "a first list of files is shown at once, and the whole one takes its place" {
+    let s = fresh()
+    let _ = s.input.insert("@")
+    let _ = pressed(mut s, 'm', 0)
+    let _ = s.update(Msg.Files { list: FileIndex.of(["ma", "mab", "mabc"]), final: false })
+    assert seen(mut s).contains("mabc")
+    let _ = pressed(mut s, terminal.KEY_DOWN, 0)
+    let _ = s.update(Msg.Files { list: FileIndex.of(["m", "ma", "mab"]), final: true })
+    let text = seen(mut s)
+    // What was chosen stays chosen.
+    assert text.contains("› mab") && !text.contains("mabc")
+    let _ = pressed(mut s, terminal.KEY_ENTER, 0)
+    assert s.input.text() == "mab "
+}
+
+test "Tab does not take the only match of a first list" {
+    let s = fresh()
+    let _ = s.input.insert("@ma")
+    let _ = pressed(mut s, terminal.KEY_TAB, 0)
+    let _ = s.update(Msg.Files { list: FileIndex.of(["main"]), final: false })
+    assert s.input.text() == "@ma"
+    let _ = s.update(Msg.Files { list: FileIndex.of(["main", "maine"]), final: true })
+    assert s.input.text() == "@ma"
+    let t = fresh()
+    let _ = t.input.insert("@ma")
+    let _ = pressed(mut t, terminal.KEY_TAB, 0)
+    let _ = t.update(Msg.Files { list: FileIndex.of(["main"]), final: false })
+    let _ = t.update(Msg.Files { list: FileIndex.of(["main"]), final: true })
+    assert t.input.text() == "main "
+}
+
+test "a file goes in where the caret is" {
+    let s = fresh()
+    let _ = s.update(Msg.Files { list: FileIndex.of(["a.txt", "b.txt"]), final: true })
+    let _ = s.input.insert("x @ y")
+    let _ = pressed(mut s, terminal.KEY_LEFT, 0)
+    let _ = pressed(mut s, terminal.KEY_LEFT, 0)
+    let _ = pressed(mut s, 'b', 0)
+    let _ = pressed(mut s, terminal.KEY_TAB, 0)
+    let _ = pressed(mut s, '!', 0)
+    assert s.input.text().starts_with("x b.txt ") && s.input.text().contains("!") && s.input.text().ends_with("y")
+    assert s.input.text().find("!")? < s.input.text().find("y")?
+}
+
+test "Tab completes a path, by itself when there is one way to go on" {
+    let s = fresh()
+    s.home = "/home/me"
+    let _ = s.input.insert("ls ~/no")
+    assert pressed(mut s, terminal.KEY_TAB, 0)[0] is .Aid { aid: .Paths { query: "~/no" } }
+    let _ = s.update(Msg.Paths { query: "~/n", list: ["~/other"] })
+    assert s.input.text() == "ls ~/no"
+    let _ = s.update(Msg.Paths { query: "~/no", list: ["~/notes.md"] })
+    assert s.input.text() == "ls /home/me/notes.md "
+    s.input.clear()
+    let _ = s.input.insert("ls d")
+    let _ = pressed(mut s, terminal.KEY_TAB, 0)
+    let _ = s.update(Msg.Paths { query: "d", list: ["docs/", "data/"] })
+    assert seen(mut s).contains("› docs/")
+    let _ = pressed(mut s, terminal.KEY_DOWN, 0)
+    let _ = pressed(mut s, terminal.KEY_ENTER, 0)
+    assert s.input.text() == "ls data/"
+    // One entry in the folder is not taken before Tab is pressed again.
+    let _ = s.update(Msg.Paths { query: "data/", list: ["data/only"] })
+    assert s.input.text() == "ls data/"
+}
+
+test "Ctrl-C stops, then clears, then leaves" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    assert pressed(mut s, 'c', terminal.MOD_CTRL)[0] is .Stop
+    let _ = s.update(Msg.Done { error: "x" })
+    let _ = s.input.insert("draft")
+    assert pressed(mut s, 'c', terminal.MOD_CTRL).len() == 0 && s.input.is_empty()
+    // Up brings back what was cleared.
+    let _ = pressed(mut s, terminal.KEY_UP, 0)
+    assert s.input.text() == "draft"
+    s.input.clear()
+    assert pressed(mut s, 'c', terminal.MOD_CTRL).len() == 0 && seen(mut s).contains("Ctrl-C again leaves")
+    let _ = pressed(mut s, 'x', 0)
+    let _ = pressed(mut s, terminal.KEY_BACKSPACE, 0)
+    assert pressed(mut s, 'c', terminal.MOD_CTRL).len() == 0
+    assert pressed(mut s, 'c', terminal.MOD_CTRL)[0] is .Quit
+}
+
+test "arrows move through a long message, and what is written survives a look at earlier ones" {
+    let s = fresh()
+    let _ = typed(mut s, "first")
+    let _ = s.update(Msg.Done { error: "" })
+    let long = "où est l'événement « démarrage » 😅 et pourquoi ça prend autant de temps à chaque fois, voilà"
+    let _ = pasted(mut s, long)
+    // Two rows at this width.
+    let _ = seen(mut s)
+    let _ = pressed(mut s, terminal.KEY_UP, 0)
+    assert s.input.text() == long && s.input.caret() > 0 && s.input.caret() < 60
+    let _ = pressed(mut s, terminal.KEY_DOWN, 0)
+    assert s.input.caret() > 60 && s.input.text() == long
+    for _ in 0..2 { let _ = pressed(mut s, terminal.KEY_UP, 0) }
+    assert s.input.text() == "first"
+    let _ = pressed(mut s, terminal.KEY_DOWN, 0)
+    assert s.input.text() == long
+    // A changed earlier prompt is not lost either.
+    for _ in 0..2 { let _ = pressed(mut s, terminal.KEY_UP, 0) }
+    let _ = pressed(mut s, '!', 0)
+    let _ = pressed(mut s, terminal.KEY_UP, 0)
+    let _ = pressed(mut s, terminal.KEY_DOWN, 0)
+    assert s.input.text() == "first!"
+}
+
+test "a caret steps over rows that end in the middle of a word" {
+    let s = fresh()
+    let word = std.text.repeat("é", 100)
+    let _ = pasted(mut s, word)
+    let _ = seen(mut s)
+    for c in [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_UP] { let _ = pressed(mut s, c, 0) }
+    let (col, line) = wrapped(word, 53).place(s.input.caret())
+    assert line == 0 && col == 47
+}
+
+test "a paste keeps its lines, whatever ends them, and is never dropped" {
+    let s = fresh()
+    let _ = pasted(mut s, "a\rb\r\nc\nd")
+    assert s.input.text() == "a\nb\nc\nd"
+    s.input.clear()
+    let _ = typed(mut s, "go")
+    let _ = s.update(Msg.Ask { name: "bash", doubt: "" })
+    let _ = pressed(mut s, 'y', 0)
+    assert pasted(mut s, "es, but").len() == 0
+    for _ in 0..5 { assert s.update(Msg.Tick).len() == 0 }
+    assert s.input.text() == "yes, but"
+}
+
+test "a failed request says so once while it is tried again" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    for _ in 0..3 { let _ = s.update(Msg.Agent { event: Event.Retry { message: "No connection." } }) }
+    assert seen(mut s).split("No connection. Trying again.").len() == 2
+}
+
+test "after a resize that shows everything, nothing is said to be below" {
+    let s = fresh()
+    for i in 0..12 { let _ = s.update(Msg.Note { text: "n$i", bad: false }) }
+    let _ = seen(mut s)
+    let _ = pressed(mut s, terminal.KEY_PAGE_UP, 0)
+    assert seen(mut s).contains("more below") && !seen_at(mut s, 60, 50).contains("more below")
+}
+
+test "a session shows and names a command the user ran as it was typed" {
+    let s = fresh()
+    let text = "I ran this command myself:\n\nls -a\n\nIt printed:\n\nb.txt\n"
+    let _ = s.update(Msg.Agent { event: Event.User { text, images: 0 } })
+    let shown = seen(mut s)
+    assert shown.contains("bash ls -a") && shown.contains("b.txt") && !shown.contains("myself")
+}
+
+test "a server without models, or without an answer, leaves a way to choose one" {
+    let s = Screen.new("", "~/x", false)
+    let _ = s.begin(false)
+    let _ = s.update(Msg.Models { names: [], error: "", show: true })
+    assert seen(mut s).contains("/model NAME") && !seen(mut s).contains("Nothing matches")
+    let _ = typed(mut s, "/model")
+    let _ = s.update(Msg.Models { names: [], error: "No connection.", show: true })
+    assert seen(mut s).contains("/model tries again")
+}
+
+test "a picker's filter takes accents, by key and by paste" {
+    let s = fresh()
+    let _ = s.update(Msg.Pasts { list: [Past { path: "/a", when: "w", title: "Réunion été" }, Past { path: "/b", when: "w", title: "autre" }] })
+    let _ = pressed(mut s, 'é', 0)
+    let _ = pressed(mut s, 'x', 0)
+    let _ = pressed(mut s, terminal.KEY_BACKSPACE, 0)
+    assert !seen(mut s).contains("autre")
+    let _ = pasted(mut s, "té")
+    let _ = pressed(mut s, terminal.KEY_BACKSPACE, 0)
+    assert seen(mut s).contains("Réunion été")
+}
+
+test "a note does not cut an answer in two" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "one **bo" } })
+    let _ = s.update(Msg.Servers { report: ["a: 2 tools", "b: it could not be started."] })
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "ld** word" } })
+    let text = seen(mut s)
+    assert text.contains("one bold word") && text.contains("MCP server b: it could") && !text.contains("2 tools")
+}
+
+test "a small terminal still shows the conversation, the menu and the input" {
+    let s = fresh()
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "an answer" } })
+    s.images.push(picture("a.png"))
+    let _ = s.input.insert("/")
+    let _ = pressed(mut s, terminal.KEY_LEFT, 0)
+    let text = seen_at(mut s, 60, 16)
+    assert text.contains("an answer") && text.contains("› /model") && text.contains("[picture 1: a.png]") && text.contains("m1 · ~/x")
+}
+
+test "names from outside cannot reach the terminal as commands" {
+    let s = fresh()
+    s.images.push(picture("a\x1b[31m.png"))
+    let _ = s.update(Msg.Servers { report: ["bad\x1b]0;x\x07 server"] })
+    let _ = typed(mut s, "/mcp")
+    let app = tui.TestApp.new<Msg>(60, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert !app.ansi_str().contains("\x1b]0;x") && !app.ansi_str().contains("a\x1b[31m.png")
+}
+
+test "token counts are short" {
+    assert roughly(999) == "999" && roughly(12345) == "12.3k" && roughly(128000) == "128k" && roughly(1048576) == "1M"
+}
+
+test "the caret follows wrapped input" {
+    let three = wrapped("aaa bbb ccc", 7)
+    let (col, line) = three.place(9)
+    assert three.shown(0, 9) == "aaa bbb\nccc" && col == 1 && line == 1
+    let two = wrapped("a\n", 7)
+    let (c, l) = two.place(2)
+    assert two.shown(0, 9) == "a\n" && c == 0 && l == 1
+}
+
+/// The text cut into characters and joined again at random, so that words, spaces, line ends and
+/// marks that belong to the character before all come up on both sides of a change.
+test "changing a wrapped text gives the rows that wrapping it anew gives" {
+    let parts: Vec<str> = ["a", "bcd", " ", "   ", "\n", "é", "e\u{301}", "\u{301}", "漢字", "👩\u{200d}👩", "\u{200d}", "🇫🇷", "🇫", "longer-word-than-a-row", ", "]
+    let x: u64 = 7
+    for round in 0..60u64 {
+        let width = 3 + round % 9
+        let w = Wrapped { rows: [] }
+        let text = ""
+        for _ in 0..60 {
+            let from = std.text.floor_char_boundary(text, if text.len() == 0 { 0 } else { x / 64 % (text.len() + 1) })
+            let to = std.text.floor_char_boundary(text, std.num.min(text.len(), from + (if x % 3 == 0 { x / 4096 % 20 } else { 0 })))
+            let new = text[0..from].clone()
+            for _ in 0..x / 1048576 % 12 {
+                x = (x * 1103515245 + 12345) % 2147483648
+                new.push(parts[x / 65536 % parts.len()])
+            }
+            new.push(text[std.num.max(from, to)..])
+            text = new
+            x = (x * 1103515245 + 12345) % 2147483648
+            w.fit(text, width)
+            let anew = wrapped(text, width)
+            assert w.shown(0, 100000) == anew.shown(0, 100000) && w.place(from) == anew.place(from) && w.place(text.len()) == anew.place(text.len())
+        }
+    }
+}
+
+test "a saved session replays as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        s.save(text_message("user", "fix it").view_of())?
+        let r = Reply.new()
+        r.text.push_str("ok")
+        r.calls.push(ToolCall { id: "c", name: "bash", args: text_bytes(r#"{"command":"ls"}"#) })
+        s.save(reply_message(r).view_of())?
+        s.save(tool_message("c", "a.txt").view_of())?
+        let past = past_sessions("/s", 9)
+        assert past.len() == 1 && past[0].title == "fix it"
+        let screen = fresh()
+        replay(past[0].path) { e => let _ = screen.update(Msg.Agent { event: e.clone() }) }
+        let text = seen(mut screen)
+        assert text.contains("› fix it") && text.contains("bash ls") && text.contains("a.txt")
+    }
+}
+
+/// A conversation much longer than the screen: a prompt and an answer of three lines, 500 times.
+priv fn long_talk() -> Screen {
+    let s = fresh()
+    let events: Vec<Event> = []
+    for i in 0..500 {
+        events.push(Event.User { text: "ask $i.", images: 0 })
+        events.push(Event.Text { delta: "one $i.\n\ntwo $i, with enough words to need a second row on a narrow screen" })
+    }
+    let _ = s.update(Msg.Replayed { events })
+    s
+}
+
+priv fn laid_out(s: Screen) -> u64 {
+    let n: u64 = 0
+    for item in s.items { if item.width > 0 { n += 1 } }
+    n
+}
+
+priv fn first_line(text: str) -> str { text.lines()[0].clone() }
+
+priv fn key_event(code: u32, mods: u8, kind: u8) -> terminal.Event { terminal.Event.Key { code, mods, kind } }
+
+test "only what a long conversation shows is laid out" {
+    let s = long_talk()
+    assert seen(mut s).contains("ask 499.") && laid_out(s) < 12
+    for _ in 0..5 { let _ = pressed(mut s, terminal.KEY_PAGE_UP, 0) }
+    assert seen_at(mut s, 50, 20).contains("more below") && laid_out(s) < 60
+}
+
+test "the view keeps its place when the width or what is above changes" {
+    let s = long_talk()
+    let _ = seen(mut s)
+    for _ in 0..9 { let _ = pressed(mut s, terminal.KEY_PAGE_UP, 0) }
+    let _ = seen(mut s)
+    while s.at_line > 0 { let _ = s.on(terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, []) }
+    let before = first_line(seen(mut s))
+    assert before.contains("ask ") || before.contains("one ")
+    assert first_line(seen_at(mut s, 40, 20)) == before && first_line(seen_at(mut s, 100, 30)) == before
+    let _ = pressed(mut s, 'o', terminal.MOD_CTRL)
+    assert first_line(seen(mut s)) == before
+    // As far up as it goes, and down to the end again.
+    for _ in 0..400 { let _ = pressed(mut s, terminal.KEY_PAGE_UP, 0) }
+    assert first_line(seen(mut s)).contains("ask 0.")
+    for _ in 0..400 { let _ = pressed(mut s, terminal.KEY_PAGE_DOWN, 0) }
+    let end = seen(mut s)
+    assert end.contains("two 499") && !end.contains("more below")
+}
+
+test "each call gets its own result, whatever the order" {
+    let s = fresh()
+    let _ = typed(mut s, "go")
+    for id in ["a", "b", "c"] { let _ = s.update(Msg.Agent { event: Event.ToolStart { id: id.clone(), name: "bash", args: "{\"command\":\"run $id\"}" } }) }
+    for id in ["b", "x", "a"] { let _ = s.update(Msg.Agent { event: Event.ToolEnd { id: id.clone(), text: "from $id", is_error: false } }) }
+    let text = seen(mut s)
+    assert text.find("run a")? < text.find("from a")? && text.find("from a")? < text.find("run b")? && text.find("run b")? < text.find("from b")?
+    assert text.find("from b")? < text.find("run c")? && !text.contains("from x") && s.open == 1
+    let _ = s.update(Msg.Agent { event: Event.ToolEnd { id: "c", text: "from c", is_error: false } })
+    assert seen(mut s).contains("from c") && s.open == 0
+}
+
+test "Ctrl-C is never left to the runtime, which would end the program" {
+    assert !can_wait(key_event('c', terminal.MOD_CTRL, terminal.KEY_PRESS)) && !can_wait(key_event(3, 0, terminal.KEY_PRESS))
+    assert can_wait(key_event('c', 0, terminal.KEY_PRESS)) && changes_picture(key_event('c', 0, terminal.KEY_PRESS))
+    assert !changes_picture(key_event('c', 0, terminal.KEY_RELEASE))
+    assert !changes_picture(terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 1, row: 1, mods: 0 })
+}
+
+test "an answer drawn as it comes looks like one that came at once" {
+    let text = "Look:\n\n```rust\nfn a() {\n\n}\n```\n- one [x]\n- two\n\n[x]: /there\n\ndone"
+    let s = fresh()
+    s.busy = true
+    for i in 0..text.len() {
+        let _ = s.update(Msg.Agent { event: Event.Text { delta: text[i..i + 1].clone() } })
+        if i == 20 { let _ = s.update(Msg.Agent { event: Event.Note { message: "a note" } }) }
+        let _ = seen_at(mut s, 60, 40)
+    }
+    let whole = fresh()
+    whole.busy = true
+    let _ = whole.update(Msg.Agent { event: Event.Text { delta: text[0..21].clone() } })
+    let _ = whole.update(Msg.Agent { event: Event.Note { message: "a note" } })
+    let _ = whole.update(Msg.Agent { event: Event.Text { delta: text[21..].clone() } })
+    let want = seen_at(mut whole, 60, 40)
+    assert want.contains("one x (/there)")
+    assert seen_at(mut s, 60, 40) == want
+}

@@ -1,0 +1,115 @@
+/// Making room in a long conversation: its older part is written out as text, the model
+/// summarises that, and the summary takes its place. Everything here is pure; the agent makes
+/// the calls.
+namespace vein
+
+/// Room left for the reply, and how much of the recent conversation stays as it is.
+const RESERVE: u64 = 16384
+const KEEP_RECENT: u64 = 20000
+/// For models whose size nobody told us.
+const USUAL_WINDOW: u64 = 128000
+
+/// Bytes kept of one tool result, of a call's arguments and of one message in the transcript.
+const RESULT_BYTES: u64 = 2000
+const ARGS_BYTES: u64 = 1000
+const MESSAGE_BYTES: u64 = 12000
+
+const SUMMARISER: str = """
+You write handover notes for a coding agent. You get the transcript of its work with a user, and your notes will replace that transcript: whatever you leave out is forgotten. You are not the agent here. Do not carry on with the work, do not answer the user and do not call any tool. Reply with the notes only.
+"""
+
+const NOTES_FORM: str = """
+Write the notes under these headings, short but exact. Copy file paths, names, commands and error messages literally.
+
+## Task
+What the user wants, with every requirement and preference they stated.
+
+## Done
+What was changed or found out, and in which files.
+
+## State
+What was being worked on at the end, and what is broken or unanswered.
+
+## Decisions
+Choices that were made and why, and what was tried and did not work.
+
+## Next
+The steps that remain, in order.
+"""
+
+/// Where the sizes of a compaction come from.
+@derive(Copy)
+pub struct Sizes {
+    /// Tokens a request may have.
+    pub room: u64
+    /// Recent tokens to keep, and the most a last batch of tool results may add to that.
+    pub keep: u64
+    pub most: u64
+}
+
+/// The sizes for a model that takes `window` tokens, 0 when unknown. A small window can't spare
+/// the usual reserve, so there a quarter is left free.
+pub fn Sizes.of(window: u64) -> Sizes {
+    let w = if window == 0 { USUAL_WINDOW } else { window }
+    let room = w - std.num.min(RESERVE, w / 4)
+    Sizes { room, keep: std.num.min(KEEP_RECENT, room / 3), most: room * 3 / 4 }
+}
+
+/// What a request takes beside the conversation.
+pub fn overhead(system: str, extra: Vec<str>) -> u64 {
+    let bytes = system.len()
+    for i in 0..TOOL_SPECS.len { bytes += TOOL_SPECS[i].len() }
+    for s in extra { bytes += s.len() }
+    bytes / 4
+}
+
+/// The message that stands in for what was summarised. Both APIs take this form.
+pub fn summary_message(summary: str) -> std.bytes.Bytes {
+    text_message("user", "The conversation up to here was replaced by these notes. Carry on from them.\n\n<notes>\n$summary\n</notes>")
+}
+
+/// `s` without its middle when it is longer than `most` bytes.
+pub fn squeeze(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let head = std.text.floor_char_boundary(s, most / 2)
+    let tail = std.text.floor_char_boundary(s, s.len() - most / 2)
+    "${s[0..head]}\n[... ${tail - head} bytes left out ...]\n${s[tail..s.len()]}"
+}
+
+/// The first `to` units as text, without an earlier summary. As text the model reads them as a
+/// record, not as a conversation to go on with.
+pub fn transcript(h: History, to: u64) -> str {
+    let out = ""
+    let array = h.array(if h.summary.len() > 0 { 1 } else { 0 }, to)
+    let items = std.json.Cursor.new(array.view_of())
+    try {
+        while items.next_elem()? is .Some(m) {
+            replay_item(m) { e =>
+                match e {
+                    .User { text, images } => {
+                        out.push("[User] ${squeeze(text, MESSAGE_BYTES)}\n")
+                        if images > 0 { out.push("[The user added $images picture(s)]\n") }
+                    }
+                    .Text(delta) => out.push("[Agent] ${squeeze(delta, MESSAGE_BYTES)}\n")
+                    .ToolStart { name, args, .. } => out.push("[Call] $name ${squeeze(args, ARGS_BYTES)}\n")
+                    .ToolEnd { text, .. } => if text.len() > 0 { out.push("[Result] ${squeeze(text, RESULT_BYTES)}\n") }
+                    _ => {}
+                }
+            }?
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+/// What the model is asked, in at most about `budget` bytes. An `earlier` summary is worked into
+/// the new one.
+pub fn summary_prompt(earlier: str, record: str, focus: str, budget: u64) -> str {
+    let out = ""
+    if earlier.len() > 0 {
+        out.push("These are the notes on what came before the transcript. Work them into yours: keep what still holds and update the rest.\n\n<earlier-notes>\n${squeeze(earlier, budget / 3)}\n</earlier-notes>\n\n")
+    }
+    let left = if earlier.len() > 0 { budget - std.num.min(earlier.len(), budget / 3) } else { budget }
+    out.push("<transcript>\n${squeeze(record, left)}</transcript>\n\n$NOTES_FORM")
+    if focus.trim().len() > 0 { out.push("\nThe user asks you to pay special attention to this: ${focus.trim()}\n") }
+    out
+}

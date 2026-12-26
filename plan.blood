@@ -1,0 +1,359 @@
+/// Signing in with ChatGPT, so requests run on the user's own ChatGPT plan. This is OpenAI's
+/// public flow for open-source and personal local tools: OpenAI registers this installation
+/// during the first sign-in, so there is no client secret.
+/// https://developers.openai.com/siwc/token-sharing-open-source
+namespace vein
+
+const AUTHORIZE_URL: str = "https://auth.openai.com/api/accounts/authorize"
+const TOKEN_URL: str = "https://auth.openai.com/api/accounts/oauth/token"
+const DISCOVERY_URL: str = "https://auth.openai.com/.well-known/openid-configuration"
+const ISSUER: str = "https://auth.openai.com"
+const FIRST_CLIENT: str = "dynamic_agent_client"
+const PLAN_SCOPE: str = "chatgpt.tokens.use.direct"
+const CALLBACK_PORT: u16 = 1455
+pub const PLAN_BASE_URL: str = "https://api.openai.com/v1"
+pub const USAGE_URL: str = "https://chatgpt.com/settings/usage"
+
+/// What is kept between runs. `host` names this installation and `client` its registration; both
+/// outlive a sign-out, so signing in again does not register another app.
+pub struct Plan {
+    pub host: str = ""
+    pub client: str = ""
+    pub access: str = ""
+    pub refresh: str = ""
+    /// Unix seconds.
+    pub expires: i64 = 0
+}
+
+pub fn Plan.load(path: str) -> Plan needs { std.sys.Fs } fails { ChatError } {
+    try {
+        if !std.sys.Fs.exists(path)? { return Plan {} }
+        let bytes = std.sys.Fs.read(path)?
+        let c = std.json.Cursor.new(bytes.view_of())
+        Plan {
+            host: c.str_or("host", "")?
+            client: c.str_or("client_id", "")?
+            access: c.str_or("access_token", "")?
+            refresh: c.str_or("refresh_token", "")?
+            expires: c.u64_or("expires_at", 0)?.to_i64()
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail ChatError { message: io_message(std.sys.IoError { path, kind }) }
+        std.json.Bad { .. } => fail ChatError { message: "$path is damaged. Delete it and sign in again." }
+    }
+}
+
+/// Replaces the file in one step; only its owner can read it.
+pub fn Plan.save(p: Plan, path: str) needs { std.sys.Fs } fails { ChatError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"host":"#)
+    std.json.push_str(mut b, p.host)
+    b.push_str(r#","client_id":"#)
+    std.json.push_str(mut b, p.client)
+    b.push_str(r#","access_token":"#)
+    std.json.push_str(mut b, p.access)
+    b.push_str(r#","refresh_token":"#)
+    std.json.push_str(mut b, p.refresh)
+    b.push_str(r#","expires_at":"#)
+    b.push_u64(p.expires.to_u64())
+    b.push_str("}\n")
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let f = std.sys.AtomicFile.create(path, 0o600)?
+        let wrote = try f.write_all(b.view_of())
+        match wrote {
+            .Ok(_) => std.sys.AtomicFile.commit(move f)?
+            .Err(e) => {
+                std.sys.AtomicFile.abort(move f)
+                fail e
+            }
+        }
+    } catch { e => fail ChatError { message: io_message(e) } }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+priv fn secret() -> str needs { std.sys.Random } fails { ChatError } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { _ => fail ChatError { message: "No random numbers from the system." } }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// `key=value` pairs, percent-encoded and joined by `&`.
+pub fn form(pairs: Vec<(str, str)>) -> str {
+    let s = ""
+    for (k, v) in pairs {
+        if s.len() > 0 { s.push("&") }
+        s.push(k)
+        s.push("=")
+        std.enc.push_percent(mut s, v, std.enc.PercentSet.Component)
+    }
+    s
+}
+
+/// The value of `key` in a query string, decoded.
+pub fn query_value(query: str, key: str) -> Option<str> {
+    for part in query.split("&") {
+        if part.starts_with("$key=") {
+            let out = ""
+            std.enc.push_percent_decode_form_lossy(mut out, part[key.len() + 1..part.len()])
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// One plain HTTPS exchange: the status and the whole body. `body` empty means GET.
+priv fn exchange(url: str, body: str) -> (u16, str)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ChatError } {
+    try {
+        let req = if body.len() == 0 { http.ClientRequest.get(url) } else {
+            http.ClientRequest.post(url)
+                .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                .with_bytes_body(std.bytes.of_str(body))
+        }
+        let s = http.HttpStream.open(req.with_header("Accept", "application/json")?, http.StreamConfig {})?
+        defer http.HttpStream.close(move s)
+        (s.status(), s.read_all_text()?)
+    } catch {
+        http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind), retry: true }
+        http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind.", retry: true }
+        _ => fail ChatError { message: "Could not build the sign-in request." }
+    }
+}
+
+/// Puts the tokens of an OAuth answer into `p`. `nonce` is set for a new sign-in only.
+pub fn Plan.accept(mut p: Plan, body: str, now: i64, nonce: str) fails { ChatError } {
+    let bytes = std.bytes.of_str(body)
+    try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        let scope = c.str_or("scope", "")?
+        if (nonce.len() > 0 || scope.len() > 0) && !" $scope ".contains(" $PLAN_SCOPE ") {
+            fail ChatError { message: "Signed in, but without permission to use the ChatGPT plan. Run vein --login again and allow it." }
+        }
+        if nonce.len() > 0 && !id_token_matches(c.field("id_token")?.as_str()?, p.client, nonce) {
+            fail ChatError { message: "The identity in the sign-in answer does not match this sign-in." }
+        }
+        let access = c.field("access_token")?.as_str()?
+        let refresh = c.str_or("refresh_token", "")?
+        if access.len() == 0 || (nonce.len() > 0 && refresh.len() == 0) { fail ChatError { message: "The sign-in answer has no tokens." } }
+        p.access = access
+        if refresh.len() > 0 { p.refresh = refresh }
+        p.expires = now + c.u64_or("expires_in", 0)?.to_i64()
+    } catch {
+        ChatError { message, retry, overflow } => fail ChatError { message, retry, overflow }
+        std.json.Bad { .. } => fail ChatError { message: "The sign-in answer is not in the expected format." }
+    }
+}
+
+/// Checks issuer, audience and nonce. The signature is not checked: the token came straight from
+/// the issuer over TLS, and nothing here relies on who the user is.
+pub fn id_token_matches(token: str, client: str, nonce: str) -> bool {
+    let parts: Vec<str> = []
+    for part in token.split(".") { parts.push(part.clone()) }
+    if parts.len() != 3 { return false }
+    try {
+        let claims = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]).view_of(), std.enc.Base64.UrlNoPad)?
+        let c = std.json.Cursor.new(claims.view_of())
+        let issuer = c.str_or("iss", "")?
+        let audience = std.text.from_utf8_lossy(c.field("aud")?.raw()?)
+        (issuer == ISSUER || issuer == "$ISSUER/") && audience.contains("\"$client\"") && c.str_or("nonce", "")? == nonce
+    } catch { _ => false }
+}
+
+/// A token good for the next few minutes, renewed when needed. The lock keeps two running copies
+/// from spending the same refresh token, which works only once.
+pub fn plan_token(path: str) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    let p = Plan.load(path)?
+    if p.access.len() > 0 && p.expires > unix_now() + 180 { return p.access }
+    if p.refresh.len() == 0 { fail ChatError { message: "Not signed in to ChatGPT. Run vein --login first." } }
+    if std.tasks.scope_cancelled() { fail ChatError { message: STOPPED.clone() } }
+    // Once OpenAI has answered, the old refresh token is worthless. In a `defer` a stop can't come
+    // between that answer and the saving of the new one, which would end the sign-in.
+    let got: Result<str, ChatError> = .Err(ChatError { message: STOPPED.clone() })
+    { defer { got = try renew_locked(path) } }
+    match got {
+        .Ok(token) => token.clone()
+        .Err(e) => fail ChatError { message: e.message.clone(), retry: e.retry, overflow: e.overflow }
+    }
+}
+
+priv fn renew_locked(path: str) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    try { std.sys.Fs.with_lock("$path.lock", std.os.FlockMode.Exclusive, { => renew(path)? })? } catch {
+        ChatError { message, retry, overflow } => fail ChatError { message, retry, overflow }
+        std.sys.IoError { path, kind } => fail ChatError { message: io_message(std.sys.IoError { path, kind }) }
+    }
+}
+
+priv fn renew(path: str) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    let p = Plan.load(path)?
+    if p.access.len() > 0 && p.expires > unix_now() + 180 { return p.access }
+    let (status, body) = exchange(TOKEN_URL, form([
+        ("grant_type", "refresh_token"), ("client_id", p.client.clone()),
+        ("refresh_token", p.refresh.clone()), ("resource", PLAN_BASE_URL.clone())
+    ]))?
+    if status != 200 {
+        for code in ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"] {
+            if body.contains("\"$code\"") {
+                p.access = ""
+                p.refresh = ""
+                p.save(path)?
+                fail ChatError { message: "The ChatGPT sign-in has ended ($code). Run vein --login again." }
+            }
+        }
+        fail ChatError { message: "Renewing the ChatGPT sign-in failed: HTTP $status: ${keep_head(body, 20, 1000).text}", retry: status >= 500 }
+    }
+    p.accept(body, unix_now(), "")?
+    p.save(path)?
+    p.access
+}
+
+/// The page the user signs in on.
+pub fn authorize_url(p: Plan, redirect: str, state: str, nonce: str, verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+    let first = p.client.len() == 0
+    let pairs: Vec<(str, str)> = [
+        ("client_id", if first { FIRST_CLIENT.clone() } else { p.client.clone() }),
+        ("ext_agent_host_id", p.host.clone()),
+        ("response_type", "code"),
+        ("redirect_uri", redirect.clone()),
+        ("resource", PLAN_BASE_URL.clone()),
+        ("scope", "openid profile email offline_access resource.invoke $PLAN_SCOPE"),
+        ("state", state.clone()),
+        ("nonce", nonce.clone()),
+        ("code_challenge_method", "S256"),
+        ("code_challenge", std.enc.base64_str(digest, std.enc.Base64.UrlNoPad))
+    ]
+    if first { pairs.push(("agent_name_hint", "Vein")) }
+    "$AUTHORIZE_URL?${form(pairs)}"
+}
+
+/// Signs in through the browser. With `paste`, for a machine the browser can't reach, the user
+/// pastes the address they end up on instead.
+pub fn login(path: str, paste: bool)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { ChatError, std.sys.IoError } {
+    let p = Plan.load(path)?
+    if p.host.len() == 0 {
+        let id = try { std.Uuid.v4()?.text() } catch { _ => fail ChatError { message: "No random numbers from the system." } }
+        p.host = "urn:uuid:$id"
+        p.save(path)?
+    }
+    let verifier = secret()?
+    let state = secret()?
+    let nonce = secret()?
+    let redirect = "http://127.0.0.1:$CALLBACK_PORT/auth/callback"
+    let url = authorize_url(p, redirect, state, nonce, verifier)
+    let query = if paste {
+        std.sys.Stdio.eprintln("Open this address and sign in:\n\n$url\n\nThe browser then fails to load a 127.0.0.1 page. Paste that page's full address here:")
+        let line = read_line()?
+        let at = (try line.find("?")).ok() ?? fail ChatError { message: "That address has no sign-in answer in it." }
+        let q = line[at + 1..line.len()].clone()
+        if query_value(q, "state") != Option.Some(state.clone()) { fail ChatError { message: "That address is not from this sign-in." } }
+        q
+    } else {
+        let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(CALLBACK_PORT), std.sys.ListenOptions {})? } catch {
+            _ => fail ChatError { message: "Port $CALLBACK_PORT is taken, maybe by another sign-in or the Codex CLI. Close it, or use vein --login --paste." }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("Sign in to ChatGPT in your browser. If it did not open, use this address:\n\n$url\n")
+        open_browser(url)
+        wait_for_callback(listener, state)?
+    }
+    if query_value(query, "error") is .Some(e) { fail ChatError { message: "ChatGPT did not allow the sign-in: $e" } }
+    let .Some(code) = query_value(query, "code") else { fail ChatError { message: "The sign-in came back without a code." } }
+    if query_value(query, "client_id") is .Some(id) {
+        if p.client.len() > 0 && p.client != id { fail ChatError { message: "The sign-in came back for another registration." } }
+        p.client = id
+    }
+    if p.client.len() == 0 { fail ChatError { message: "ChatGPT did not register this app." } }
+    p.save(path)?
+    let (status, body) = exchange(TOKEN_URL, form([
+        ("grant_type", "authorization_code"), ("client_id", p.client.clone()), ("code", code),
+        ("code_verifier", verifier), ("redirect_uri", redirect), ("resource", PLAN_BASE_URL.clone())
+    ]))?
+    if status != 200 { fail ChatError { message: "Sign-in failed: HTTP $status: ${keep_head(body, 20, 1000).text}" } }
+    p.accept(body, unix_now(), nonce)?
+    p.save(path)?
+}
+
+/// Best effort: the address is on screen as well.
+priv fn open_browser(url: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "(wslview \"$1\" || xdg-open \"$1\" || open \"$1\") </dev/null >/dev/null 2>&1 &", "sh", url.clone()]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Serves the callback address until the browser brings an answer to this very sign-in.
+priv fn wait_for_callback(listener: std.os.Fd, state: str) -> str
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError } {
+    loop {
+        let conn = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let line = request_line(conn)
+        let answer = callback_query(line)
+        let ours = match answer { .Some(q) => query_value(q, "state") == Option.Some(state.clone()), .None => false }
+        let (status, text) = if ours { ("200 OK", "Vein got the answer. You can close this page and go back to the terminal.") } else { ("404 Not Found", "Nothing here.") }
+        let page = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(page).view_of())
+        if ours { return answer ?? "" }
+    }
+}
+
+/// The query of `GET /auth/callback?QUERY HTTP/1.1`.
+pub fn callback_query(line: str) -> Option<str> {
+    let start = "GET /auth/callback?"
+    if !line.starts_with(start) { return .None }
+    let rest = line[start.len()..line.len()].clone()
+    let end = (try rest.find(" ")).ok() ?? rest.len()
+    .Some(rest[0..end].clone())
+}
+
+/// The first line a connection sends, or nothing after a second: browsers open spare connections
+/// that stay silent, and those must not hold up the real one.
+priv fn request_line(conn: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let into = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 1000000000
+    while std.sys.Clock.now() < until && into.len() < 32768 {
+        match try std.sys.Net.recv(conn, mut into) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+        let text = std.text.from_utf8_lossy(into.view_of())
+        if text.contains("\r\n\r\n") { return text[0..(try text.find("\r\n")).ok() ?? 0].clone() }
+    }
+    ""
+}
+
+/// Ends the session at OpenAI and forgets the tokens. The answer is whether OpenAI confirmed it.
+pub fn logout(path: str) -> bool
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    let p = Plan.load(path)?
+    if p.refresh.len() == 0 { return true }
+    let confirmed = try {
+        let (_, found) = exchange(DISCOVERY_URL, "")?
+        let bytes = std.bytes.of_str(found)
+        let url = std.json.Cursor.new(bytes.view_of()).field("revocation_endpoint")?.as_str()?
+        if !url.starts_with("$ISSUER/") { fail ChatError { message: "" } }
+        let (status, _) = exchange(url, form([
+            ("token", p.refresh.clone()), ("token_type_hint", "refresh_token"), ("client_id", p.client.clone())
+        ]))?
+        status == 200
+    } catch { _ => false }
+    p.access = ""
+    p.refresh = ""
+    p.expires = 0
+    p.save(path)?
+    confirmed
+}

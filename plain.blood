@@ -1,0 +1,133 @@
+/// The two modes without a screen: printed text, and one JSON event per line.
+namespace vein
+
+/// Text that came from the model, a tool or a server is stripped of what a terminal would act on.
+///
+/// `Text` prints the final answer, `Json` an event per line, and `Live` the reply as it arrives
+/// with a line on standard error for each tool call.
+pub enum Output { Text, Json, Live }
+
+pub fn print_event(mode: Output, e: Event) needs { std.sys.Stdio } {
+    match mode {
+        .Json => {
+            let b = json_event(e)
+            std.sys.Stdio.write_out(b.view_of()) ?? ()
+        }
+        .Text => {
+            if e is .Reply { text, calls: 0, .. } { std.sys.Stdio.write_out("${plain(text)}\n") ?? () }
+            if e is .Note(message) { complain(message) }
+            if e is .Retry(message) { complain("$message Trying again.") }
+        }
+        .Live => match e {
+            .Text(delta) => std.sys.Stdio.write_out(plain(delta)) ?? ()
+            .Reply { calls: 0, .. } => std.sys.Stdio.write_out("\n") ?? ()
+            .ToolStart { name, args, .. } => std.sys.Stdio.eprintln("\n> ${visible(brief(name))} ${visible(brief(args))}")
+            .ToolEnd { text, is_error: true, .. } => std.sys.Stdio.eprintln("  failed: ${plain(brief(text))}")
+            .Note(message) => complain(message)
+            .Retry(message) => complain("$message Trying again.")
+            .Compacting => std.sys.Stdio.eprintln("vein: compacting the conversation")
+            .Compacted { before, after, .. } => std.sys.Stdio.eprintln("vein: compacted from ${roughly(before)} to ${roughly(after)} tokens")
+            _ => {}
+        }
+    }
+}
+
+/// Tells the user something on standard error.
+pub fn complain(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vein: ${plain(message)}") }
+
+/// One line of `s`, short enough for a terminal.
+pub fn brief(s: str) -> str {
+    let line = s.replace("\n", " ")
+    if line.len() <= 160 { return line }
+    let end: u64 = 160
+    while !line.is_char_boundary(end) { end -= 1 }
+    "${line[0..end]}..."
+}
+
+priv fn put(mut b: std.bytes.Bytes, key: str, value: str) {
+    b.push_str(",\"")
+    b.push_str(key)
+    b.push_str("\":")
+    let from = b.len()
+    std.json.push_str(mut b, value)
+    // JSON may hold DEL and the C1 controls as they are, and some terminals act on those.
+    let raw = b.view_of()[from..b.len()]
+    if !terminal.has_term_hazard(value) { return }
+    let safe = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        let c1 = raw[i] >= 0x80 && raw[i] < 0xa0 && i > 0 && raw[i - 1] == 0xc2
+        if raw[i] == 0xc2 && raw[i + 1] < 0xa0 { continue }
+        if !c1 && raw[i] != 0x7f {
+            safe.push_byte(raw[i])
+            continue
+        }
+        safe.push_str("\\u00")
+        safe.push_hex(raw[i].to_u64(), 2, .Lower)
+    }
+    b.truncate(from)
+    b.push_bytes(safe.view_of())
+}
+
+pub fn json_event(e: Event) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"type":"#)
+    match e {
+        .User { text, images } => {
+            b.push_str("\"user\"")
+            put(mut b, "text", text)
+            b.push_str(",\"images\":")
+            b.push_u64(images)
+        }
+        .Turn => b.push_str("\"turn_start\"")
+        .Reviewing(model) => {
+            b.push_str("\"review\"")
+            put(mut b, "model", model)
+        }
+        .Searching => b.push_str("\"search_start\"")
+        .Text(delta) => {
+            b.push_str("\"text_delta\"")
+            put(mut b, "delta", delta)
+        }
+        .Reply { finish, input, cached, output, .. } => {
+            b.push_str("\"message_end\"")
+            put(mut b, "stopReason", finish)
+            b.push_str(",\"input\":")
+            b.push_u64(input)
+            b.push_str(",\"cached\":")
+            b.push_u64(cached)
+            b.push_str(",\"output\":")
+            b.push_u64(output)
+        }
+        .ToolStart { id, name, args } => {
+            b.push_str("\"tool_start\"")
+            put(mut b, "id", id)
+            put(mut b, "name", name)
+            put(mut b, "arguments", args)
+        }
+        .ToolEnd { id, text, is_error } => {
+            b.push_str("\"tool_end\"")
+            put(mut b, "id", id)
+            b.push_str(if is_error { ",\"isError\":true" } else { ",\"isError\":false" })
+            put(mut b, "result", text)
+        }
+        .Note(message) => {
+            b.push_str("\"note\"")
+            put(mut b, "message", message)
+        }
+        .Retry(message) => {
+            b.push_str("\"retry\"")
+            put(mut b, "message", message)
+        }
+        .Compacting => b.push_str("\"compaction_start\"")
+        .Compacted { summary, before, after } => {
+            b.push_str("\"compaction_end\"")
+            put(mut b, "summary", summary)
+            b.push_str(",\"tokensBefore\":")
+            b.push_u64(before)
+            b.push_str(",\"tokensAfter\":")
+            b.push_u64(after)
+        }
+    }
+    b.push_str("}\n")
+    b
+}

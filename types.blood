@@ -1,0 +1,21 @@
+/// Small types that several files share.
+namespace vein
+
+/// A picture for the model. `data` is base64 without line breaks.
+pub struct Image {
+    pub mime: str
+    pub data: str
+    /// Where it came from, for the screen: a path or "clipboard".
+    pub name: str = ""
+}
+
+/// What the user sends in one go.
+pub struct Input {
+    pub text: str
+    pub images: Vec<Image>
+}
+
+pub fn Input.of(text: str) -> Input { Input { text: text.clone(), images: [] } }
+
+/// Thinking levels, weakest first.
+pub const THINKING: [str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]

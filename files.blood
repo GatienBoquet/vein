@@ -1,0 +1,649 @@
+/// Finding files for `@` and Tab in the input.
+namespace vein
+
+/// How long a listing may take, and how much of that git gets before it is asked an easier question.
+const LIST_NS: u64 = 2000000000
+const GIT_NS: u64 = 1300000000
+
+/// Folders nobody means when they look for a file. Used only where git can't tell.
+const SKIPPED_FOLDERS: [str; 9] = [".git", ".hg", ".svn", ".jj", "node_modules", "__pycache__", ".venv", ".cache", ".blood"]
+
+priv fn is_skipped(name: str) -> bool {
+    for s in SKIPPED_FOLDERS { if s == name { return true } }
+    false
+}
+
+/// Paths under `cwd`, relative to it, folders ending in `/`. Honours .gitignore, leaves out `.git`.
+/// It is cut short after `most` paths or about two seconds.
+pub fn list_files(cwd: str, most: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let seen = git_files(cwd, ["-o", "-d", "--exclude-standard"], most, start + GIT_NS)
+    if seen.late {
+        // Looking for new files is the slow part; what is in the index comes at once.
+        let index = git_files(cwd, [], most, start + LIST_NS)
+        if index.files.len() > seen.files.len() { seen = index }
+    }
+    // Nothing also means a folder that the repository around it ignores.
+    if seen.files.len() == 0 { return walk_files(cwd, most, start + LIST_NS) }
+    with_folders(seen, most)
+}
+
+/// The files in git's index, read without starting git: a first answer within milliseconds, while
+/// `list_files` finds out what is new and what is gone. Empty when the index is missing or unusual.
+pub fn indexed_files(cwd: str, most: u64) -> Vec<str> needs { std.sys.Fs } {
+    let top = project_root(cwd)
+    let here = real_path(cwd)
+    let under = if here == top { "" } else if top == "/" { "${here[1..]}/" } else { "${here[top.len() + 1..]}/" }
+    let dir = std.path.join(top, ".git")
+    // In a linked worktree and in a submodule, `.git` is a file that says where the folder is.
+    let link = std.sys.Fs.read_regular_bounded(dir, 4096) ?? std.bytes.Bytes.new()
+    let said = std.text.from_utf8_lossy(link.view_of())
+    if said.starts_with("gitdir: ") { dir = std.path.join(top, said[8..].trim_end()) }
+    let raw = std.sys.Fs.read_regular_bounded(std.path.join(dir, "index"), MOST_INDEX_BYTES) ?? { return [] }
+    let .Some(found) = read_index(raw.view_of(), under, most) else { return [] }
+    with_folders(found, most)
+}
+
+const MOST_INDEX_BYTES: u64 = 134217728
+
+/// The paths below `under` in an index of version 2 to 4. `.None` when anything about it is not as
+/// expected: then it is damaged, holds SHA-256 hashes, or does not name every file itself.
+priv fn read_index(raw: [u8], under: str, most: u64) -> Option<GitList> {
+    if raw.len < 32 || std.bytes.load_u32_be(raw, 0) != INDEX_MARK { return .None }
+    let version = std.bytes.load_u32_be(raw, 4)
+    if version < 2 || version > 4 { return .None }
+    let out = GitList { files: [], gone: Set.new(), late: false }
+    // A checksum of 20 bytes ends the file.
+    let stop = raw.len - 20
+    let path = std.bytes.Bytes.new()
+    let at: u64 = 12
+    for _ in 0..std.bytes.load_u32_be(raw, 8) {
+        // The state of the file, its mode at 24, its hash at 40, and flags at 60 with its length.
+        if at + 64 > stop { return .None }
+        let kind = std.bytes.load_u32_be(raw, at + 24) >> 12
+        let flags = std.bytes.load_u16_be(raw, at + 60)
+        let from = at + if version > 2 && flags & 0x4000 != 0 { 64 } else { 62 }
+        if version == 4 {
+            let (cut, next) = index_number(raw, from, stop)?
+            if cut > path.len() { return .None }
+            path.truncate(path.len() - cut)
+            from = next
+        } else {
+            path.clear()
+        }
+        let end = std.bytes.find_byte(raw, from, stop, 0)
+        if end == stop { return .None }
+        path.push_bytes(raw[from..end])
+        // An ordinary file, a link or a submodule; the length says up to 4095.
+        if !(kind == 8 || kind == 10 || kind == 14) || std.num.min(path.len(), 4095) != (flags & 4095).to_u64() { return .None }
+        at = if version == 4 { end + 1 } else { at + (end - at + 8) / 8 * 8 }
+        let name = path.view_of()
+        if out.files.len() < most && name.len > under.len() && std.bytes.eq(name[0..under.len()], under) {
+            if plain_name(name[under.len()..name.len]) is .Some(p) { out.add(move p, kind == 14) }
+        }
+    }
+    // A part that starts with a small letter has to be understood, as it adds to the files above.
+    while at + 8 <= stop {
+        if raw[at] < 'A' || raw[at] > 'Z' { return .None }
+        at += 8 + std.bytes.load_u32_be(raw, at + 4).to_u64()
+    }
+    .Some(out)
+}
+
+/// `DIRC`
+const INDEX_MARK: u32 = 0x44495243
+
+/// The number written at `at`, seven bits to a byte, and where it ends.
+priv fn index_number(raw: [u8], at: u64, stop: u64) -> Option<(u64, u64)> {
+    let n: u64 = 0
+    for i in at..std.num.min(at + 5, stop) {
+        n = (n << 7) + (raw[i] & 127).to_u64()
+        if raw[i] < 128 { return .Some((n, i + 1)) }
+        n += 1
+    }
+    .None
+}
+
+/// What git listed. `gone` holds files in the index that are no longer on disk.
+priv struct GitList {
+    files: Vec<str>
+    gone: Set<str>
+    late: bool
+}
+
+priv fn git_files(cwd: str, extra: Vec<str>, most: u64, until: u64) -> GitList needs { std.sys.Process, std.sys.Clock } {
+    let out = GitList { files: [], gone: Set.new(), late: false }
+    let cmd = std.sys.command("env")
+    // A repository can name a program to run as its file monitor; a listing must not start it.
+    // It can also leave an object out and name a program or a server to fetch it from. Older versions
+    // of git know only the second variable, which allows no way to fetch.
+    cmd.args = ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none", "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", cwd.clone(), "ls-files", "-z", "-t", "-s", "-c"]
+    for a in extra { cmd.args.push(a.clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { _ => { return out } }
+    let bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while out.files.len() < most {
+        let now = std.sys.Clock.now()
+        if now >= until {
+            out.late = true
+            break
+        }
+        let n = match try child.read_stdout_within(mut bytes, until - now) {
+            .Ok(n) => n
+            .Err(e) => {
+                out.late = e.kind is .TimedOut
+                0
+            }
+        }
+        if n == 0 { break }
+        while out.files.len() < most {
+            let end = std.bytes.find_byte(bytes.view_of(), at, bytes.len(), 0)
+            if end == bytes.len() { break }
+            out.take(bytes.view_of()[at..end])
+            at = end + 1
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    out
+}
+
+/// One record: `? new file`, or `H 100644 HASH 0<tab>path` for the index, with `R` for `H` when the
+/// file is gone and mode 160000 for a submodule, which is a folder.
+priv fn GitList.take(mut l: GitList, record: [u8]) {
+    if record.len() < 3 { return }
+    let at: u64 = 2
+    if record[0] != '?' {
+        at = std.bytes.find_byte(record, 0, record.len(), '\t') + 1
+        if at >= record.len() { return }
+    }
+    let .Some(path) = plain_name(record[at..record.len()]) else { return }
+    if record[0] == 'R' {
+        let _ = l.gone.insert(path)
+        return
+    }
+    l.add(move path, record[0] != '?' && record[2] == '1' && record[3] == '6')
+}
+
+priv fn GitList.add(mut l: GitList, move path: str, submodule: bool) {
+    if submodule { path.push("/") }
+    // A file in a merge conflict is in the index up to three times.
+    if l.files.len() > 0 && l.files[l.files.len() - 1] == path { return }
+    l.files.push(move path)
+}
+
+/// `raw` as text, unless it holds control characters or is not UTF-8.
+priv fn plain_name(raw: [u8]) -> Option<str> {
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c < 32 || c == 127 || (c == 0xc2 && i + 1 < raw.len() && raw[i + 1] < 0xa0) { return .None }
+    }
+    (try std.text.from_utf8_slice(raw)).ok()
+}
+
+/// The files that are there, each folder before what it holds.
+priv fn with_folders(l: GitList, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let known: Set<str> = Set.new()
+    let last = ""
+    for f in l.files {
+        if l.gone.len() > 0 && l.gone.contains(f) { continue }
+        let dir_end = name_start(f)
+        // Neighbours mostly share their folder, so most files need no look-up.
+        if dir_end != last.len() || !f.starts_with(last) {
+            for i in 0..dir_end {
+                if f.byte(i) == '/' && known.insert(f[0..i + 1].clone()) { out.push(f[0..i + 1].clone()) }
+            }
+            last = f[0..dir_end].clone()
+        }
+        if !f.ends_with("/") || known.insert(f.clone()) { out.push(f.clone()) }
+        if out.len() >= most { break }
+    }
+    out.truncate(most)
+    out
+}
+
+/// Where the last part of a path starts; a folder's final `/` belongs to its name.
+priv fn name_start(path: str) -> u64 {
+    let i = path.len()
+    if i > 0 { i -= 1 }
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    i
+}
+
+/// A folder still to be read, and the .gitignore that applies there: an index into the rules.
+priv struct WalkFolder {
+    path: str
+    rules: Option<u64>
+}
+
+/// One .gitignore, and the one above it.
+priv struct IgnoreRules {
+    here: walk.Ignore
+    above: Option<u64>
+}
+
+/// Everything below `cwd`, the nearest first, so that a cut keeps what is likely wanted. Links are
+/// listed but not followed; sockets, pipes and devices are left out.
+priv fn walk_files(cwd: str, most: u64, until: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    let rules: Vec<IgnoreRules> = []
+    let queue: Vec<WalkFolder> = [WalkFolder { path: "", rules: .None }]
+    let next: u64 = 0
+    while next < queue.len() && std.sys.Clock.now() < until {
+        let dir = queue[next].path.clone()
+        let mine = queue[next].rules
+        next += 1
+        let entries = try { std.sys.Fs.list(std.path.join(cwd, dir))? } catch { _ => [] }
+        for e in entries {
+            if e.name == ".gitignore" && e.kind is .File {
+                let text = try { std.sys.Fs.read_regular_bounded(std.path.join(cwd, "$dir.gitignore"), 1048576)? } catch { _ => std.bytes.Bytes.new() }
+                let here = walk.Ignore.empty()
+                here.add_bytes_tiered(if dir.len() > 0 { dir[0..dir.len() - 1].clone() } else { "" }, .UnderRoot, text.view_of(), .Gitignore)
+                rules.push(IgnoreRules { here, above: mine })
+                mine = .Some(rules.len() - 1)
+            }
+        }
+        for e in entries {
+            let folder = e.kind is .Dir
+            if e.kind is .Other || (folder && is_skipped(e.name)) { continue }
+            let path = "$dir${e.name}"
+            if plain_name(path).is_none() || ignored_by(rules, mine, path, folder) { continue }
+            if out.len() >= most { return out }
+            if folder {
+                path.push("/")
+                queue.push(WalkFolder { path: path.clone(), rules: mine })
+            }
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// The nearest .gitignore with something to say about `path` decides.
+priv fn ignored_by(rules: Vec<IgnoreRules>, from: Option<u64>, path: str, folder: bool) -> bool {
+    let next = from
+    while next is .Some(i) {
+        if rules[i].here.verdict(path, if folder { .Dir } else { .File }) is .Some(out) { return out }
+        next = rules[i].above
+    }
+    false
+}
+
+/// The part of the input a completion would replace.
+pub struct Token {
+    pub start: u64
+    pub end: u64
+    /// What was typed, without the `@`.
+    pub query: str
+    /// Typed after `@`; otherwise it is a path Tab was pressed on.
+    pub at_sign: bool
+}
+
+/// The `@word` or path the caret (a byte offset) is on, if any. `tab` also accepts plain words.
+/// Only what is before the caret counts. A path with spaces is typed as `@"my file`.
+pub fn token_at(text: str, caret: u64, tab: bool) -> Option<Token> {
+    if caret > text.len() || !text.is_char_boundary(caret) { return .None }
+    let quote = open_quote(text, caret)
+    if quote is .Some(q) && q > 0 && text.byte(q - 1) == '@' && token_opens(text, q - 1) {
+        return .Some(quoted_token(text, q - 1, q, caret))
+    }
+    let start = caret
+    while start > 0 && !is_space_byte(text.byte(start - 1)) { start -= 1 }
+    for i in start..caret {
+        if text.byte(i) == '@' && token_opens(text, i) {
+            // A quote here is one that has been closed, or the text would be in it.
+            if i + 1 < caret && is_quote_byte(text.byte(i + 1)) { return .None }
+            return .Some(Token { start: i, end: caret, query: text[i + 1..caret].clone(), at_sign: true })
+        }
+    }
+    if !tab { return .None }
+    if quote is .Some(q) && text.byte(q) == '"' && token_opens(text, q) { return .Some(quoted_token(text, q, q, caret)) }
+    while start < caret && is_opening_byte(text.byte(start)) { start += 1 }
+    if start == caret { return .None }
+    .Some(Token { start, end: caret, query: text[start..caret].clone(), at_sign: false })
+}
+
+/// The token from `start` whose text begins after the quote at `q`, with its closing quote if the
+/// caret is right before it.
+priv fn quoted_token(text: str, start: u64, q: u64, caret: u64) -> Token {
+    let closed = caret < text.len() && text.byte(caret) == text.byte(q)
+    Token { start, end: if closed { caret + 1 } else { caret }, query: text[q + 1..caret].clone(), at_sign: start < q }
+}
+
+/// The quote that is still open at `caret` on its line: a `"`, or a `'` right after `@`, as an
+/// apostrophe is no quote.
+priv fn open_quote(text: str, caret: u64) -> Option<u64> {
+    let open: Option<u64> = .None
+    let before: [u8] = text[0..caret]
+    let line: u64 = match std.bytes.rfind_byte(before, '\n') { .Some(i) => i + 1, .None => 0 }
+    for i in line..caret {
+        let c = before[i]
+        if open is .Some(q) {
+            if c == before[q] { open = .None }
+        } else if c == '"' || (c == '\'' && i > 0 && before[i - 1] == '@') {
+            open = .Some(i)
+        }
+    }
+    open
+}
+
+priv fn is_space_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_quote_byte(c: u8) -> bool { c == '"' || c == '\'' }
+
+priv fn is_opening_byte(c: u8) -> bool { is_quote_byte(c) || c == '`' || c == '(' || c == '[' || c == '{' || c == '<' }
+
+priv fn is_closing_byte(c: u8) -> bool {
+    match c {
+        ')' | ']' | '}' | '>' | '"' | '\'' | '`' | ',' | '.' | ';' | ':' => true
+        _ => false
+    }
+}
+
+/// Whether a token can start at `at`: first, or after a space or an opening mark.
+priv fn token_opens(text: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let c = text.byte(at - 1)
+    if is_space_byte(c) || is_opening_byte(c) { return true }
+    let before: view str = text[0..at]
+    c >= 128 && (before.ends_with("\u{a0}") || before.ends_with("\u{202f}") || before.ends_with("«") || before.ends_with("“") || before.ends_with("‘"))
+}
+
+/// The best matches for `query`, best first. Letters may be apart, and case counts once the query
+/// has a capital. A match in the file's own name beats one in its folders, then the shorter path
+/// wins. What comes before the last `/` picks the folder. An empty query puts shallow paths first.
+pub fn match_files(files: Vec<str>, query: str, most: u64) -> Vec<str> { FileIndex.of(files).find(query, most) }
+
+/// The paths to choose from, prepared once so that a key press looks closely at few of them. They are
+/// one text, which costs nothing to move or drop however many there are.
+pub struct FileIndex {
+    priv text: str
+    priv paths: Vec<IndexedPath>
+}
+
+@derive(Copy)
+priv struct IndexedPath {
+    /// The letters somewhere in the path, and those in its last part; see `letter_bit`.
+    letters: u64
+    own_letters: u64
+    start: u32
+    len: u32
+    /// Where the last part starts, counted from `start`.
+    leaf: u32
+    depth: u32
+}
+
+pub fn FileIndex.of(files: Vec<str>) -> FileIndex {
+    let size: u64 = 0
+    for f in files { size += f.len() }
+    let x = FileIndex { text: std.text.with_capacity(size), paths: Vec.with_capacity(files.len()) }
+    for f in files {
+        let p = IndexedPath { letters: 0, own_letters: 0, start: x.text.len().to_u32(), len: f.len().to_u32(), leaf: 0, depth: 0 }
+        let bytes: [u8] = f
+        for i in 0..bytes.len {
+            p.own_letters |= LETTER_BITS[bytes[i].to_u64()]
+            if bytes[i] == '/' && i + 1 < bytes.len {
+                p.letters |= p.own_letters
+                p.own_letters = 0
+                p.leaf = (i + 1).to_u32()
+                p.depth += 1
+            }
+        }
+        p.letters |= p.own_letters
+        x.paths.push(p)
+        x.text.push(f)
+    }
+    x
+}
+
+pub fn FileIndex.len(x: FileIndex) -> u64 { x.paths.len() }
+
+/// The bits for a byte of a path: one for the letter whatever its case, one more for a capital.
+/// Outside of ASCII all have the same bits, and those of `s` and `k`, as some count as these when
+/// case does not.
+priv fn letter_bit(c: u8) -> u64 {
+    if c >= 128 { return LETTERS_S_K | LETTER_FOREIGN }
+    if c >= 'a' && c <= 'z' { return 1u64 << (c - 'a').to_u64() }
+    if c >= 'A' && c <= 'Z' { return 1u64 << (c - 'A').to_u64() | LETTER_CAPITAL }
+    if c >= '0' && c <= '9' { return 1u64 << (c - '0' + 26).to_u64() }
+    1u64 << (36 + c % 26).to_u64()
+}
+
+const LETTER_CAPITAL: u64 = 0x8000000000000000
+const LETTER_FOREIGN: u64 = 0x4000000000000000
+const LETTERS_S_K: u64 = 0x40400
+
+const LETTER_BITS: [u64; 256] = letter_table()
+
+priv fn letter_table() -> [u64; 256] {
+    let all = [0u64; 256]
+    for c in 0..256 { all[c] = letter_bit(c.to_u8()) }
+    all
+}
+
+/// As `match_files`.
+pub fn FileIndex.find(x: FileIndex, query: str, most: u64) -> Vec<str> {
+    let best: Vec<FileHit> = []
+    if most == 0 { return [] }
+    let look = FileLook.of(query)
+    for i in 0..x.paths.len() {
+        let p = x.paths[i]
+        if p.letters & look.letters != look.letters { continue }
+        let size = if look.name.len() == 0 { p.depth } else { p.len }
+        // With enough hits, only what can still beat the last of them is looked at.
+        let floor: i64 = std.i64.MIN
+        if best.len() == most {
+            let last = best[most - 1]
+            let top = look.top(p, x.text)
+            if top < last.score || (top == last.score && size > last.size) { continue }
+            floor = last.score
+        }
+        let .Some(score) = look.rate(x.path(p), p, floor) else { continue }
+        let hit = FileHit { index: i, score, size }
+        if best.len() == most && !x.beats(hit, best[most - 1]) { continue }
+        let at = best.len()
+        best.push(hit)
+        while at > 0 && x.beats(hit, best[at - 1]) {
+            best[at] = best[at - 1]
+            at -= 1
+        }
+        best[at] = hit
+        best.truncate(most)
+    }
+    [x.path(x.paths[h.index]).to_owned() for h in best]
+}
+
+priv fn FileIndex.path(x: FileIndex, p: IndexedPath) -> view str { x.text[p.start.to_u64()..p.start.to_u64() + p.len.to_u64()] }
+
+@derive(Copy)
+priv struct FileHit {
+    index: u64
+    score: i64
+    size: u32
+}
+
+priv fn FileIndex.beats(x: FileIndex, a: FileHit, b: FileHit) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.size != b.size { return a.size < b.size }
+    std.text.cmp(x.path(x.paths[a.index]), x.path(x.paths[b.index])) is .Less
+}
+
+/// A query taken apart: `folder` ends in `/` or is empty.
+priv struct FileLook {
+    folder: str
+    name: str
+    exact: bool
+    m: fuzzy.Matcher
+    /// What a path needs to have for any match.
+    letters: u64
+    /// The same for a match of `name` in the path's last part.
+    own_letters: u64
+}
+
+/// More than any score of the matcher, so that a folder given by its real path comes first.
+const FOLDER_FROM_TOP: i64 = 2000000
+const FOLDER_BY_NAME: i64 = 1000000
+/// Worth about two letters: a scattered match in the name does not beat a whole word in the path.
+const MATCH_IN_NAME: i64 = 32
+const MATCH_WHOLE_NAME: i64 = 16
+/// The most the matcher gives for the first letter where the text starts, for a first letter
+/// elsewhere, and for each letter after it.
+const FIRST_AT_START: i64 = 32
+const FIRST_INSIDE: i64 = 26
+const NEXT_LETTER: i64 = 28
+
+priv fn FileLook.of(query: str) -> FileLook {
+    let from: u64 = if query.starts_with("./") { 2 } else { 0 }
+    let cut: u64 = match std.bytes.rfind_byte(query, '/') { .Some(i) => i + 1, .None => 0 }
+    let folder = query[from..cut].clone()
+    let name = query[cut..query.len()].clone()
+    let exact = std.text.lower(query) != query
+    let own = letters_needed(name, exact)
+    FileLook { letters: letters_needed(folder, exact) | own, own_letters: own, folder, name, exact, m: fuzzy.Matcher.new(if exact { .Sensitive } else { .Insensitive }) }
+}
+
+/// The letters without which no path matches `part`. A `/` is not asked for, as an empty folder name
+/// matches anywhere.
+priv fn letters_needed(part: str, exact: bool) -> u64 {
+    let all: u64 = if fuzzy.requires_non_ascii(part, if exact { .Sensitive } else { .Fold }) { LETTER_FOREIGN } else { 0 }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c < 128 && c != '/' { all |= letter_bit(c) }
+    }
+    all
+}
+
+/// No less than the score `rate` can give `p`, a path in `text`.
+priv fn FileLook.top(l: FileLook, p: IndexedPath, text: str) -> i64 {
+    if l.folder.len() > 0 { return l.top_of_name() + if may_start(text, p.start, l.folder) { FOLDER_FROM_TOP } else { FOLDER_BY_NAME } }
+    if l.name.len() == 0 { return 0 }
+    let rest = NEXT_LETTER * (l.name.len() - 1).to_i64()
+    if p.own_letters & l.own_letters != l.own_letters { return FIRST_AT_START + rest }
+    if may_start(text, p.start + p.leaf, l.name) { l.top_of_name() } else { FIRST_INSIDE + rest + MATCH_IN_NAME }
+}
+
+/// Whether the first letter of `part` can be the one at `at`, going by ASCII.
+priv fn may_start(text: str, at: u32, part: str) -> bool {
+    let (a, b) = (text.byte(at.to_u64()), part.byte(0))
+    (a | b) >= 128 || std.text.ascii_lower(a) == std.text.ascii_lower(b)
+}
+
+priv fn FileLook.top_of_name(l: FileLook) -> i64 {
+    if l.name.len() == 0 { 0 } else { FIRST_AT_START + NEXT_LETTER * (l.name.len() - 1).to_i64() + MATCH_IN_NAME + MATCH_WHOLE_NAME }
+}
+
+/// The score of `path`, which is `p` in the index; it may be left out when it is below `floor`.
+priv fn FileLook.rate(mut l: FileLook, path: str, p: IndexedPath, floor: i64) -> Option<i64> {
+    let leaf = p.leaf.to_u64()
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    let from: u64 = 0
+    let score: i64 = 0
+    if l.folder.len() > 0 {
+        if l.starts(path, 0, l.folder) {
+            score = FOLDER_FROM_TOP
+            from = l.folder.len()
+        } else if floor > FOLDER_BY_NAME + l.top_of_name() {
+            return .None
+        } else if l.folder_inside(path, leaf) is .Some(at) {
+            score = FOLDER_BY_NAME
+            from = at
+        } else if floor >= FOLDER_BY_NAME || p.own_letters & l.own_letters != l.own_letters {
+            // Here only the last part can match the name.
+            return .None
+        } else {
+            score = l.m.score_only(l.folder[0..l.folder.len() - 1], path[0..leaf])?
+            from = leaf
+        }
+        if from >= end { return .None }
+    }
+    if l.name.len() == 0 { return .Some(score) }
+    let own = if from > leaf { from } else { leaf }
+    if l.m.score_only(l.name, path[own..end]) is .Some(s) {
+        let stop = own + l.name.len()
+        let whole = l.starts(path, own, l.name) && (stop == end || path.byte(stop) == '.')
+        return .Some(score + s + MATCH_IN_NAME + if whole { MATCH_WHOLE_NAME } else { 0 })
+    }
+    .Some(score + l.m.score_only(l.name, path[from..end])?)
+}
+
+/// Where the text after the query's folder starts, when that folder is somewhere inside `path`.
+priv fn FileLook.folder_inside(l: FileLook, path: [u8], leaf: u64) -> Option<u64> {
+    let at = std.bytes.find_byte(path, 0, leaf, '/')
+    while at < leaf {
+        if l.starts(path, at + 1, l.folder) { return .Some(at + 1 + l.folder.len()) }
+        at = std.bytes.find_byte(path, at + 1, leaf, '/')
+    }
+    .None
+}
+
+/// Whether `part` stands at `at` in `path`.
+priv fn FileLook.starts(l: FileLook, path: [u8], at: u64, part: [u8]) -> bool {
+    if at + part.len > path.len { return false }
+    for i in 0..part.len {
+        let c = path[at + i]
+        if (if l.exact { c } else { std.text.ascii_lower(c) }) != part[i] { return false }
+    }
+    true
+}
+
+/// Whether `query` points out of the working directory, where `list_files` does not look:
+/// `list_dir_matches` does.
+pub fn leads_outside(query: str) -> bool {
+    query == "~" || query == ".." || query.starts_with("/") || query.starts_with("~/") || query.starts_with("../") || query.contains("/../")
+}
+
+/// Completions of `query` as a path, from the one folder it is in, written the way it was typed:
+/// `~/` and `../` stay. Names that start with it if there are any, else similar ones; hidden ones
+/// only when it starts with a dot.
+pub fn list_dir_matches(cwd: str, home: str, query: str, most: u64) -> Vec<str> needs { std.sys.Fs } {
+    if query == "~" || query == ".." { return ["$query/"] }
+    let cut: u64 = match std.bytes.rfind_byte(query, '/') { .Some(i) => i + 1, .None => 0 }
+    let typed = query[0..cut].clone()
+    let name = query[cut..query.len()].clone()
+    let dir = if typed.starts_with("~/") { std.path.join(home, typed[2..typed.len()].clone()) } else { std.path.join(cwd, typed) }
+    let names: Vec<str> = []
+    let first: Vec<str> = []
+    let links: Set<str> = Set.new()
+    let fold = std.text.lower(name) == name
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+    for e in entries {
+        if e.kind is .Other || (e.name.starts_with(".") && !name.starts_with(".")) || plain_name(e.name).is_none() { continue }
+        if e.kind is .Symlink { let _ = links.insert(e.name.clone()) }
+        let shown = if e.kind is .Dir { "${e.name}/" } else { e.name.clone() }
+        if (if fold { std.text.lower(e.name) } else { e.name.clone() }).starts_with(name) { first.push(shown.clone()) }
+        names.push(shown)
+    }
+    let out: Vec<str> = []
+    for n in match_files(if first.len() > 0 { first } else { names }, name, most) {
+        let into = links.contains(n) && leads_to_folder(std.path.join(dir, n))
+        out.push(if into { "$typed$n/" } else { "$typed$n" })
+    }
+    out
+}
+
+priv fn leads_to_folder(link: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(link))?.kind is .Dir } catch { _ => false }
+}
+
+/// The input after choosing `path` for `t`, and where the caret goes. A file loses its `@` and gets
+/// a space after it. A folder keeps the `@`, and the caret stays behind its `/` to search on in it.
+pub fn complete(text: str, t: Token, path: str) -> (str, u64) {
+    let folder = path.ends_with("/")
+    let first = if t.at_sign { t.start + 1 } else { t.start }
+    let quoted = path.contains(" ") || (first < t.end && is_quote_byte(text.byte(first)))
+    let mark = if !quoted { "" } else if path.contains("\"") { "'" } else { "\"" }
+    let done = text[0..t.start].clone()
+    if folder && t.at_sign { done.push("@") }
+    done.push("$mark$path")
+    let caret = done.len()
+    done.push(mark)
+    let rest: view str = text[t.end..text.len()]
+    if !folder {
+        if rest.len() == 0 || !(is_space_byte(rest.byte(0)) || is_closing_byte(rest.byte(0))) { done.push(" ") }
+        caret = done.len()
+        if rest.starts_with(" ") { caret += 1 }
+    }
+    done.push(rest)
+    (done, caret)
+}

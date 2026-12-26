@@ -1,0 +1,459 @@
+/// Sessions on disk: one JSONL file each, a header line and then one line per message, linked by
+/// `parentId`. A message is stored exactly as it goes over the wire. Nothing is ever taken out:
+/// a compaction is one more line, which says where the shortened conversation starts.
+namespace vein
+
+pub struct Session {
+    pub path: str
+    pub id: str
+    /// What the user calls it, empty until they do.
+    pub name: str = ""
+    priv parent: str = ""
+    priv count: u64 = 0
+    /// Whether the last write failed and may have left half a line behind.
+    priv torn: bool = false
+}
+
+/// Where the sessions of working directory `cwd` live under `root`.
+pub fn session_dir(root: str, cwd: str) -> str {
+    std.path.join(std.path.join(root, "sessions"), "-${cwd.replace("/", "-")}--")
+}
+
+priv fn stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+/// A session that is not saved has an empty `path`.
+pub fn Session.none() -> Session { Session { path: "", id: "none" } }
+
+pub fn Session.create(dir: str, cwd: str) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let id = try { std.Uuid.v7()?.text() } catch { _ => "${std.sys.Clock.wall().ns}" }
+    std.sys.Fs.make_dir_all(dir)?
+    let s = Session { path: std.path.join(dir, "${stamp().replace(":", "-")}_$id.jsonl"), id }
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"type":"session","version":1,"id":"#)
+    std.json.push_str(mut b, s.id)
+    b.push_str(r#","timestamp":"#)
+    std.json.push_str(mut b, stamp())
+    b.push_str(r#","cwd":"#)
+    std.json.push_str(mut b, cwd)
+    b.push_str("}\n")
+    append(s.path, b.view_of())?
+    s
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A session holds whatever the tools read, so only its owner may read it.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail std.sys.IoError { path: path.clone(), kind: e.kind } }
+}
+
+/// The id the next entry gets.
+pub fn Session.next_id(s: Session) -> str { if s.path.len() == 0 { "" } else { "m${s.count + 1}" } }
+
+/// Starts the next entry; the caller adds its own fields and `finish` writes it.
+priv fn start(s: Session, kind: str, size: u64) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let b = std.bytes.Bytes.with_capacity(size + 128)
+    b.push_str(r#"{"type":"#)
+    std.json.push_str(mut b, kind)
+    b.push_str(r#","id":"#)
+    std.json.push_str(mut b, s.next_id())
+    b.push_str(r#","parentId":"#)
+    if s.parent.len() == 0 { b.push_str("null") } else { std.json.push_str(mut b, s.parent) }
+    b.push_str(r#","timestamp":"#)
+    std.json.push_str(mut b, stamp())
+    b
+}
+
+priv fn finish(mut s: Session, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = s.next_id()
+    b.push_str("}\n")
+    // Behind half a line, this one would be unreadable too.
+    if s.torn { append(s.path, b"\n")? }
+    s.torn = true
+    append(s.path, b.view_of())?
+    s.torn = false
+    s.count += 1
+    s.parent = id
+}
+
+pub fn Session.save(mut s: Session, message: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if s.path.len() == 0 { return }
+    let b = start(s, "message", message.len())
+    b.push_str(r#","message":"#)
+    b.push_bytes(message)
+    finish(mut s, mut b)?
+}
+
+/// Notes that everything before entry `kept` is now `summary`; without `kept`, everything so far.
+/// The numbers are the estimated tokens of the conversation before and after.
+pub fn Session.save_compaction(mut s: Session, summary: str, kept: str, before: u64, after: u64)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    if s.path.len() == 0 { return }
+    let b = start(s, "compaction", summary.len())
+    b.push_str(r#","firstKeptId":"#)
+    std.json.push_str(mut b, kept)
+    b.push_str(r#","tokensBefore":"#)
+    b.push_u64(before)
+    b.push_str(r#","tokensAfter":"#)
+    b.push_u64(after)
+    b.push_str(r#","summary":"#)
+    std.json.push_str(mut b, summary)
+    finish(mut s, mut b)?
+}
+
+/// Gives the session a name; an empty one brings back its first prompt as the title.
+pub fn Session.rename(mut s: Session, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let short = name.trim().clone()
+    if s.path.len() > 0 {
+        let b = start(s, "name", short.len())
+        b.push_str(r#","name":"#)
+        std.json.push_str(mut b, short)
+        finish(mut s, mut b)?
+    }
+    s.name = short
+}
+
+/// The newest session in `dir`, with its messages put back into `h`.
+pub fn Session.latest(dir: str, mut h: History) -> Option<Session> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = session_files(dir)
+    if files.len() == 0 { return .None }
+    .Some(Session.open(std.path.join(dir, files[0]), mut h)?)
+}
+
+/// Session file names, newest first: they start with the time they were made.
+priv fn session_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.ends_with(".jsonl") { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => b.cmp(a) }
+    names
+}
+
+pub struct Past { pub path: str, pub when: str, pub title: str }
+
+/// The last sessions in `dir` that have a name or a prompt, newest first, titled by either.
+pub fn past_sessions(dir: str, most: u64) -> Vec<Past> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Past> = []
+    for name in session_files(dir) {
+        if out.len() >= most { break }
+        let path = std.path.join(dir, name)
+        let title = title_of(path)
+        if title.len() > 0 {
+            out.push(Past { path, when: started(name), title: title.trim().replace("\n", " ") })
+        }
+    }
+    out
+}
+
+/// When a session file was made, by its name, on the user's clock.
+priv fn started(name: str) -> str needs { std.sys.Clock } {
+    if name.len() < 19 { return name.clone() }
+    try {
+        let t = std.time.local(std.time.parse_rfc3339("${name[0..10]}T${name[11..13]}:${name[14..16]}:${name[17..19]}Z")?)?
+        std.time.format_civil(t, "%Y-%m-%d %H:%M")
+    } catch { _ => "${name[0..10]} ${name[11..13]}:${name[14..16]} UTC" }
+}
+
+/// The last name given, or else the first prompt.
+priv fn title_of(path: str) -> str needs { std.sys.Fs } {
+    let name = ""
+    let prompt = ""
+    let _ = each_line(path) { line =>
+        // A name can come at any time, so every line counts, but most show at a glance that they are none.
+        if prompt.len() == 0 || !no_name(line) { read_title(line, mut name, mut prompt) }
+    } ?? false
+    if name.len() > 0 { name } else { prompt }
+}
+
+priv fn read_title(line: [u8], mut name: str, mut prompt: str) {
+    let c = std.json.Cursor.new(line)
+    try {
+        let kind = c.str_or("type", "")?
+        if kind == "name" { name = c.str_or("name", "")? }
+        if kind == "message" && prompt.len() == 0 {
+            tell_item(Told.of(line, c.field("message")?)) { e =>
+                if e is .User { text, images } && prompt.len() == 0 {
+                    prompt = if text.trim().len() == 0 && images > 0 { "[Picture]" } else if read_shell_note(text) is .Some(ran) { "!${ran.0}" } else { as_typed(text) }
+                }
+            }?
+        }
+    } catch { std.json.Bad { .. } => {} }
+}
+
+const TYPE_FIRST: [u8; 9] = b"{\"type\":\""
+
+/// Whether the first bytes of a line rule out that it holds a name. A type that begins with an
+/// escape could still be one.
+priv fn no_name(line: [u8]) -> bool {
+    let at = TYPE_FIRST.len()
+    starts(line, 0, TYPE_FIRST) && line.len() > at && line[at] != 'n' && line[at] != '\\'
+}
+
+/// How much of a file is read at once: little enough to stay in the processor's cache.
+const SESSION_CHUNK: u64 = 65536
+
+/// Hands over each finished line of a session file in turn, without holding all of the file in
+/// memory. The answer is whether more follows the last one: a line that was cut short.
+priv fn each_line(path: str, take: [u8] -> ()) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    // Up to here no line ends.
+    let seen: u64 = 0
+    loop {
+        buf.reserve(SESSION_CHUNK)
+        let got = std.sys.Fs.read_some(fd, mut buf) catch { e => fail std.sys.IoError { path: path.clone(), kind: e.kind } }
+        if got == 0 { break }
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(buf.view_of(), seen, buf.len(), '\n')
+            if end == buf.len() { break }
+            take(buf.view_of()[from..end])
+            from = end + 1
+            seen = from
+        }
+        buf.consume(from)
+        seen = buf.len()
+    }
+    buf.len() > 0
+}
+
+/// Where each finished line starts and ends. What follows the last one was cut short.
+priv fn whole_lines(raw: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < raw.len() {
+        let end = std.bytes.find_byte(raw, from, raw.len(), '\n')
+        if end == raw.len() { break }
+        out.push((from, end))
+        from = end + 1
+    }
+    out
+}
+
+/// A member of an object: where its value is in the bytes the object was read from.
+priv struct Member { key: str, from: u64, to: u64 }
+
+/// The members of the object at `m`, all checked in one pass, and where it ends. Asking a cursor
+/// for them one by one checks the whole message each time, however large it is.
+priv fn members_of(m: std.json.Cursor) -> (Vec<Member>, u64) fails { std.json.Bad } {
+    let list: Vec<Member> = []
+    let walk = m
+    loop {
+        let (key, size) = match walk.next_field()? {
+            .Some(f) => (f.key_str()?, f.value.raw()?.len)
+            .None => break
+        }
+        list.push(Member { key, from: walk.offset() - size, to: walk.offset() })
+    }
+    (list, walk.offset())
+}
+
+/// Where the value of the first member `key` starts and ends.
+priv fn place_of(list: Vec<Member>, key: str) -> Option<(u64, u64)> {
+    for f in list { if f.key == key { return .Some((f.from, f.to)) } }
+    .None
+}
+
+/// Like `Cursor.opt_field`: the first member `key`, unless it is null.
+priv fn member(src: [u8], list: Vec<Member>, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some((from, to)) = place_of(list, key) else { return .None }
+    let c = std.json.Cursor.new(src[from..to])
+    if c.kind()? is .Null { .None } else { .Some(c) }
+}
+
+/// A message to tell, at `m` in `src`. Of a damaged one, what comes before the damage is still
+/// told, so that one has no `list` and is read member by member.
+priv struct Told {
+    src: [u8]
+    m: std.json.Cursor
+    list: Option<Vec<Member>>
+}
+
+priv fn Told.of(src: [u8], m: std.json.Cursor) -> Told {
+    let list: Option<Vec<Member>> = try { .Some(members_of(m)?.0) } catch { std.json.Bad { .. } => .None }
+    Told { src, m, list }
+}
+
+priv fn Told.get(t: Told, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match t.list { .Some(list) => member(t.src, list, key)?, .None => t.m.opt_field(key)? }
+}
+
+priv fn Told.text(t: Told, key: str) -> str fails { std.json.Bad } {
+    match t.get(key)? { .Some(v) => v.as_str()?, .None => "" }
+}
+
+/// Tells a saved session again as events, the parts that were summarised included.
+pub fn replay(path: str, say: Event -> ()) needs { std.sys.Fs } {
+    let _ = each_line(path) { line => tell_line(line, say) } ?? false
+}
+
+priv fn tell_line(line: [u8], say: Event -> ()) {
+    let c = std.json.Cursor.new(line)
+    try {
+        let kind = c.str_or("type", "")?
+        if kind == "compaction" {
+            say(Event.Compacted { summary: c.str_or("summary", "")?, before: c.u64_or("tokensBefore", 0)?, after: c.u64_or("tokensAfter", 0)? })
+        }
+        if kind == "message" {
+            let m = c.field("message")?
+            // Told by its first bytes, or finding out would mean reading all of any other message.
+            if starts(line, m.offset(), b"{\"type\":\"turn\"") {
+                tell_turn(m, say)?
+            } else {
+                let t = Told.of(line, m)
+                if t.text("type")? == "turn" { tell_turn(m, say)? } else { tell_item(t, say)? }
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+}
+
+priv fn tell_turn(m: std.json.Cursor, say: Event -> ()) fails { std.json.Bad } {
+    let items = m.field("items")?
+    while items.next_elem()? is .Some(item) { replay_item(item, say)? }
+}
+
+/// The text of a message's content and its number of pictures. Content is one string, or a list
+/// of parts whose type each API names differently.
+priv fn content_of(t: Told) -> (str, u64) fails { std.json.Bad } {
+    let .Some(c) = t.get("content")? else { return ("", 0) }
+    if c.kind()? is .Str { return (c.as_str()?, 0) }
+    let text = ""
+    let images: u64 = 0
+    let parts = c
+    while parts.next_elem()? is .Some(p) {
+        match p.str_or("type", "")? {
+            "image_url" | "input_image" => { images += 1 }
+            _ => text.push(p.str_or("text", "")?)
+        }
+    }
+    (text, images)
+}
+
+/// One message of either API.
+pub fn replay_item(m: std.json.Cursor, say: Event -> ()) fails { std.json.Bad } {
+    let bytes = m.raw()?
+    tell_item(Told.of(bytes, std.json.Cursor.new(bytes)), say)?
+}
+
+priv fn tell_item(t: Told, say: Event -> ()) fails { std.json.Bad } {
+    match t.text("type")? {
+        "function_call" => say(Event.ToolStart { id: t.text("call_id")?, name: t.text("name")?, args: t.text("arguments")? })
+        "function_call_output" => say(Event.ToolEnd { id: t.text("call_id")?, text: t.text("output")?, is_error: false })
+        "reasoning" => {}
+        "web_search_call" => {
+            let id = t.text("id")?
+            let args = match t.get("action")? { .Some(a) => std.text.from_utf8_lossy(a.raw()?), .None => "{}" }
+            say(Event.ToolStart { id: id.clone(), name: WEB_SEARCH, args })
+            say(Event.ToolEnd { id, text: "", is_error: false })
+        }
+        _ => match t.text("role")? {
+            "user" => {
+                let (text, images) = content_of(t)?
+                // Pictures from tools travel in a user message, but the user did not send them.
+                if text != TOOL_PICTURES { say(Event.User { text, images }) }
+            }
+            "tool" => say(Event.ToolEnd { id: t.text("tool_call_id")?, text: t.text("content")?, is_error: false })
+            "assistant" => {
+                let (text, _) = content_of(t)?
+                if text.len() > 0 { say(Event.Text { delta: text }) }
+                if t.get("tool_calls")? is .Some(found) {
+                    let list = found
+                    while list.next_elem()? is .Some(tc) {
+                        let f = tc.field("function")?
+                        say(Event.ToolStart { id: tc.str_or("id", "")?, name: f.str_or("name", "")?, args: f.str_or("arguments", "")? })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A reply with calls whose results are not all there yet.
+priv struct Pending {
+    id: str = ""
+    /// How many results are missing.
+    open: u64 = 0
+    /// The reply and the results so far, joined as they go into the history.
+    wire: std.bytes.Bytes
+}
+
+priv fn Pending.hold(mut p: Pending, message: [u8]) {
+    if p.wire.len() > 0 && message.len() > 0 { p.wire.push_byte(',') }
+    p.wire.push_bytes(message)
+}
+
+/// Opens a session file and puts its messages back into `h`, or after a compaction its summary
+/// and what came since. A last line cut short by a crash is ignored, and so are tool calls that
+/// never got their results: servers refuse those.
+pub fn Session.open(path: str, mut h: History) -> Session needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Session { path: path.clone(), id: "" }
+    // Room for all of it at once: growing step by step copies a long conversation several times over.
+    h.wire.reserve(try { std.sys.Fs.stat(path)?.len } catch { _ => 0 })
+    let held = Pending { wire: std.bytes.Bytes.new() }
+    let cut_short = each_line(path) { line =>
+        try { s.take_line(line, mut held, mut h)? } catch { std.json.Bad { .. } => {} }
+    }?
+    if cut_short { append(s.path, b"\n")? }
+    s
+}
+
+priv fn Session.take_line(mut s: Session, line: [u8], mut held: Pending, mut h: History) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind == "session" { s.id = c.str_or("id", "")? }
+    if kind == "name" { s.name = c.str_or("name", "")? }
+    if kind == "compaction" {
+        let summary = c.field("summary")?.as_str()?
+        let kept = c.str_or("firstKeptId", "")?
+        // An entry that can't be found means a damaged file: too much is better than too little.
+        h = h.shortened(if kept.len() == 0 { h.len() } else { h.find(kept) ?? 0 }, summary)
+        held.open = 0
+    }
+    if kind == "message" { take_message(line, c, mut held, mut h)? }
+    if kind != "session" && c.opt_str("id")? is .Some(id) {
+        s.parent = id
+        s.count += 1
+    }
+}
+
+/// Puts the message on `line` into `h`, or with the calls it belongs to.
+priv fn take_message(line: [u8], c: std.json.Cursor, mut held: Pending, mut h: History) fails { std.json.Bad } {
+    let id = c.str_or("id", "")?
+    let m = c.field("message")?
+    let (list, end) = members_of(m)?
+    let bytes = line[m.offset()..end]
+    let calls: u64 = 0
+    if member(line, list, "tool_calls")? is .Some(found) {
+        let each = found
+        while each.next_elem()? is .Some(_) { calls += 1 }
+    }
+    let whole = match member(line, list, "type")? { .Some(v) => v.as_str()?, .None => "" }
+    if whole == "turn" {
+        calls = m.u64_or("calls", 0)?
+        let (from, to) = place_of(list, "items") ?? (0, 0)
+        // Only in a damaged file are there none, or something shorter than a list.
+        if to < from + 2 { fail std.json.Bad { at: from, field: .None, expected: "an array", found: .Other } }
+        bytes = line[from + 1..to - 1]
+    }
+    if calls > 0 {
+        held.wire.clear()
+        held.hold(bytes)
+        held.id = id
+        held.open = calls
+    } else if whole == "function_call_output" || m.str_or("role", "")? == "tool" {
+        if held.open > 0 {
+            held.hold(bytes)
+            held.open -= 1
+            if held.open == 0 { h.add_as(held.id, held.wire.view_of()) }
+        }
+    } else {
+        held.open = 0
+        h.add_as(id, bytes)
+    }
+}

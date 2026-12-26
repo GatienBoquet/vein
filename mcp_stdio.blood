@@ -1,0 +1,121 @@
+/// MCP over the standard streams of a process: one JSON message a line.
+namespace vein
+
+/// Starts the server in a session of its own: it can't read the user's keys, and everything it
+/// starts can be stopped with it. If Vein dies, the end of its stdin tells it to leave.
+pub fn McpLink.start(mut l: McpLink) needs { std.sys.Process } fails { McpError } {
+    let cmd = std.sys.command(l.server.command)
+    cmd.args = l.server.args.clone()
+    cmd.cwd = l.server.cwd.clone()
+    cmd.env = .Some(l.server.env.clone())
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail McpError { message: "it could not be started. ${io_message(e)}" } }
+    l.child.push_linear(move child)
+}
+
+pub fn McpLink.stdio_request(mut l: McpLink, id: u64, body: str, deadline: u64) -> str
+    needs { std.sys.Clock, std.sys.Process }
+    fails { McpError } {
+    l.write_line(body, deadline)?
+    loop {
+        while l.next_line() is .Some(line) {
+            for m in read_messages(line.view_of()) {
+                match m {
+                    .Answer { id: of, result } => { if of == id { return result.clone() } }
+                    .Refusal { id: of, message } => { if of == id || of == 0 { fail McpError { message: message.clone() } } }
+                    .Ask { id: of, method } => l.write_line(answer_ask(of, method), deadline)?
+                    .Note(_) => {}
+                }
+            }
+        }
+        l.read_more(std.num.min(time_left(deadline)?, 100))?
+    }
+}
+
+/// The next whole line the server wrote. Anything on it may be junk.
+priv fn McpLink.next_line(mut l: McpLink) -> Option<std.bytes.Bytes> {
+    let all = l.inbox.view_of()
+    let end = l.seen
+    while end < all.len() && all[end] != '\n' { end += 1 }
+    if end == all.len() {
+        l.seen = end
+        return .None
+    }
+    let line = std.bytes.Bytes.with_capacity(end)
+    line.push_bytes(all[0..end])
+    l.inbox.consume(end + 1)
+    l.seen = 0
+    .Some(line)
+}
+
+/// Waits up to `ms` for the server to write something.
+priv fn McpLink.read_more(mut l: McpLink, ms: u64) needs { std.sys.Clock, std.sys.Process } fails { McpError } {
+    if l.child.len() == 0 { fail McpError { message: "it is not running.", lost: true } }
+    let got = try l.child[0].read_stdout_within(mut l.inbox, ms * 1000000)
+    l.read_errors()
+    let ended = match got {
+        .Ok(n) => n == 0
+        .Err(e) => !(e.kind is .TimedOut) && !std.tasks.scope_cancelled()
+    }
+    if ended { fail McpError { message: l.obituary() } }
+    if l.inbox.len() > MESSAGE_MAX {
+        l.drop_connection()
+        fail McpError { message: "it sent more than ${MESSAGE_MAX / 1048576} MB in one message, so it was stopped." }
+    }
+}
+
+/// Keeps the end of what the server wrote to stderr so far.
+priv fn McpLink.read_errors(mut l: McpLink) {
+    while (try l.child[0].read_stderr_within(mut l.errors, 0)).ok() is .Some(n) {
+        if l.errors.len() > 2 * ERRORS_MAX { l.errors.consume(l.errors.len() - ERRORS_MAX) }
+        if n == 0 { return }
+    }
+}
+
+/// Writes one message. The server may be busy writing itself, so its output is read meanwhile.
+pub fn McpLink.write_line(mut l: McpLink, body: str, deadline: u64) needs { std.sys.Clock, std.sys.Process } fails { McpError } {
+    if l.child.len() == 0 { fail McpError { message: "it is not running.", lost: true } }
+    let text = std.bytes.of_str("$body\n")
+    let sent: u64 = 0
+    while sent < text.len() {
+        match try l.child[0].write_some(text.view_of()[sent..text.len()]) {
+            .Ok(n) => { sent += n }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail McpError { message: l.obituary(), lost: true } }
+                if (try l.wait_to_write(deadline)) is .Err(e) {
+                    // Half a message would spoil the next one.
+                    if sent > 0 { l.drop_connection() }
+                    fail McpError { message: e.message.clone(), lost: e.lost }
+                }
+            }
+        }
+    }
+}
+
+priv fn McpLink.wait_to_write(mut l: McpLink, deadline: u64) needs { std.sys.Clock, std.sys.Process } fails { McpError } {
+    let _ = time_left(deadline)?
+    l.read_more(10)?
+}
+
+/// Says how the server ended, with its last words, and cleans up after it.
+priv fn McpLink.obituary(mut l: McpLink) -> str needs { std.sys.Process } {
+    let how = match l.child[0].wait_within(500000000) ?? .None {
+        .Some(.Code(code)) => "it stopped with exit code $code"
+        .Some(.Signal(n)) => "it was killed by signal $n"
+        .Some(.Unknown) => "it stopped"
+        .None => "it closed its output"
+    }
+    l.read_errors()
+    let last = keep_tail(std.text.from_utf8_lossy(l.errors.view_of()).trim(), 10, 2000).text
+    l.drop_connection()
+    if last.len() > 0 { "$how. It said:\n$last" } else { "$how." }
+}
+
+/// The end of its stdin asks the server to leave, then a signal does.
+pub fn McpLink.stdio_goodbye(mut l: McpLink) needs { std.sys.Process } {
+    if l.child.len() == 0 { return }
+    l.child[0].close_stdin()
+    if (l.child[0].wait_within(1000000000) ?? .None).is_some() { return }
+    let _ = try std.sys.Process.kill(l.child[0].pid().to_u64(), 15)
+    let _ = l.child[0].wait_within(500000000) ?? .None
+}

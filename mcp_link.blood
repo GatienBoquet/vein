@@ -1,0 +1,164 @@
+/// One connection to an MCP server, over the standard streams of a process or over HTTP. A request
+/// is sent and its answer awaited in one go, so a link needs no task of its own.
+namespace vein
+
+pub linear struct McpLink {
+    server: McpServer
+    /// The process of a started server: one while it runs, else none.
+    child: Vec<std.sys.IoChild>
+    /// What the process wrote and nobody read yet, and how much of it holds no line end.
+    inbox: std.bytes.Bytes
+    seen: u64
+    /// The end of what it wrote to stderr.
+    errors: std.bytes.Bytes
+    /// The session an HTTP server gave us.
+    session: str
+    /// The version agreed on; empty until the server said hello.
+    version: str
+    tools: bool
+    last: u64
+    /// Keeps the connection to an HTTP server open between requests; 0 until there is one.
+    line: u64
+}
+
+/// The most one message may hold: a server that writes on without end is cut off here.
+priv const MESSAGE_MAX: u64 = 67108864
+/// How much of a server's stderr is kept to explain a failure.
+priv const ERRORS_MAX: u64 = 4096
+
+pub fn McpLink.new(server: McpServer) -> McpLink {
+    McpLink {
+        server: server.clone(), child: Vec.new_linear<std.sys.IoChild>()
+        inbox: std.bytes.Bytes.new(), seen: 0, errors: std.bytes.Bytes.new()
+        session: "", version: "", tools: false, last: 0, line: 0
+    }
+}
+
+pub fn seconds_from_now(n: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + n * 1000000000 }
+
+/// The time left until `deadline` in milliseconds. Fails when there is none, or the user stopped.
+priv fn time_left(deadline: u64) -> u64 needs { std.sys.Clock } fails { McpError } {
+    if std.tasks.scope_cancelled() { fail McpError { message: STOPPED.clone() } }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail McpError { message: "it did not answer in time." } }
+    (deadline - now) / 1000000 + 1
+}
+
+/// Starts the server if it is ours to start, and agrees on a version with it.
+pub fn McpLink.connect(mut l: McpLink, deadline: u64)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { McpError } {
+    l.drop_connection()
+    if l.server.url.len() == 0 { l.start()? }
+    // What goes wrong here is not worth another try, so `lost` is not passed on.
+    let result = l.request("initialize", hello_params(), deadline) catch { e => fail McpError { message: e.message.clone() } }
+    let hello = read_hello(result)?
+    l.version = hello.version.clone()
+    l.tools = hello.tools
+    l.send(rpc_text(0, "notifications/initialized", "{}"), deadline)?
+}
+
+/// Every tool of the server.
+pub fn McpLink.list(mut l: McpLink, deadline: u64) -> Vec<McpTool>
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { McpError } {
+    let tools: Vec<McpTool> = []
+    if !l.tools { return tools }
+    let cursor = ""
+    loop {
+        let params: str = "{}"
+        if cursor.len() > 0 {
+            let b = std.bytes.Bytes.new()
+            b.push_str(r#"{"cursor":"#)
+            std.json.push_str(mut b, cursor)
+            b.push_byte('}')
+            params = std.text.from_utf8_lossy(b.view_of())
+        }
+        let page = l.request("tools/list", params, deadline)?
+        let next = read_tools(page, mut tools) catch { std.json.Bad { .. } => fail McpError { message: "its list of tools is not valid." } }
+        // A cursor that stays the same would go round for ever.
+        if next.len() == 0 || next == cursor { return tools }
+        cursor = next
+    }
+}
+
+/// Runs a tool and answers the result as JSON. A server that went away since the last call is
+/// started or greeted again, once.
+pub fn McpLink.call(mut l: McpLink, tool: str, args: str) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { McpError } {
+    let params = call_params(tool, args)?
+    let deadline = seconds_from_now(l.server.timeout)
+    if l.version.len() > 0 {
+        match try l.request("tools/call", params, deadline) {
+            .Ok(result) => { return result.clone() }
+            .Err(e) => { if !e.lost { fail McpError { message: e.message.clone() } } }
+        }
+    }
+    l.connect(deadline)?
+    l.request("tools/call", params, deadline)?
+}
+
+/// Sends a request and waits for its answer. When we stop waiting the server is told, so the
+/// connection stays usable: an answer that still comes is skipped.
+priv fn McpLink.request(mut l: McpLink, method: str, params: str, deadline: u64) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { McpError } {
+    l.last += 1
+    let id = l.last
+    let body = rpc_text(id, method, params)
+    let got = try { if l.server.url.len() > 0 { l.http_request(id, body, deadline)? } else { l.stdio_request(id, body, deadline)? } }
+    match got {
+        .Ok(result) => result.clone()
+        .Err(e) => {
+            let late = std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline
+            if late && method != "initialize" { l.give_up(id) }
+            fail McpError { message: e.message.clone(), lost: e.lost }
+        }
+    }
+}
+
+/// Tells the server that nobody waits for request `id` any more. It runs in a `defer`, where a
+/// cancelled scope does not stop the sending.
+priv fn McpLink.give_up(mut l: McpLink, id: u64)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    defer {
+        let params = "{\"requestId\":$id,\"reason\":\"No longer needed\"}"
+        let _ = try l.send(rpc_text(0, "notifications/cancelled", params), seconds_from_now(1))
+    }
+}
+
+/// Sends a message that gets no answer.
+priv fn McpLink.send(mut l: McpLink, body: str, deadline: u64)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { McpError } {
+    if l.server.url.len() > 0 { l.http_send(body, deadline)? } else { l.write_line(body, deadline)? }
+}
+
+/// Ends the connection at once, with every process the server started.
+pub fn McpLink.drop_connection(mut l: McpLink) needs { std.sys.Process } {
+    let old = std.mem.replace(mut l.child, Vec.new_linear<std.sys.IoChild>())
+    std.Vec.drain_with(move old) { move c => std.sys.IoChild.abort(move c) }
+    l.inbox.clear()
+    l.seen = 0
+    l.errors.clear()
+    l.session = ""
+    l.version = ""
+}
+
+/// Ends the connection in good order: the server gets a moment to finish, even when the user has
+/// just stopped everything.
+pub fn McpLink.close(move l: McpLink)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let left = move l
+    {
+        defer {
+            left.http_goodbye()
+            left.stdio_goodbye()
+            left.drop_connection()
+            close_line(left.line)
+        }
+    }
+    let McpLink { child, .. } = move left
+    std.Vec.drain_with(move child) { move c => std.sys.IoChild.abort(move c) }
+}

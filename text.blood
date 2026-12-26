@@ -1,0 +1,280 @@
+/// Output limits and the text surgery behind the `edit` tool. Everything here is pure.
+namespace vein
+
+pub const MAX_LINES: u64 = 2000
+pub const MAX_BYTES: u64 = 51200
+
+/// A kept part of some text, and how much there was before the cut.
+pub struct Cut {
+    pub text: str
+    pub kept_lines: u64
+    pub total_lines: u64
+    pub truncated: bool
+}
+
+/// Lines in `s`, where a final newline does not open another line.
+pub fn count_lines(s: str) -> u64 {
+    if s.len() == 0 { return 0 }
+    let n: u64 = 1
+    for i in 0..s.len() - 1 {
+        if s.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+/// The first whole lines of `s` that fit both limits.
+pub fn keep_head(s: str, max_lines: u64, max_bytes: u64) -> Cut {
+    let total = count_lines(s)
+    if total <= max_lines && s.len() <= max_bytes {
+        return Cut { text: s.clone(), kept_lines: total, total_lines: total, truncated: false }
+    }
+    let lines: u64 = 0
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && i <= max_bytes && lines < max_lines {
+        if s.byte(i) == '\n' {
+            lines += 1
+            end = i
+        }
+        i += 1
+    }
+    Cut { text: s[0..end].clone(), kept_lines: lines, total_lines: total, truncated: true }
+}
+
+/// The last whole lines of `s` that fit both limits. One oversized last line keeps its tail.
+pub fn keep_tail(s: str, max_lines: u64, max_bytes: u64) -> Cut {
+    let total = count_lines(s)
+    if total <= max_lines && s.len() <= max_bytes {
+        return Cut { text: s.clone(), kept_lines: total, total_lines: total, truncated: false }
+    }
+    let floor: u64 = if s.len() > max_bytes { s.len() - max_bytes } else { 0 }
+    let start = s.len()
+    let lines: u64 = 0
+    let i = s.len()
+    if s.byte(i - 1) == '\n' { i -= 1 }
+    while i > floor && lines < max_lines {
+        i -= 1
+        if s.byte(i) == '\n' {
+            lines += 1
+            start = i + 1
+        }
+    }
+    if lines == 0 {
+        start = floor
+        while start < s.len() && !s.is_char_boundary(start) { start += 1 }
+        lines = 1
+    }
+    Cut { text: s[start..s.len()].clone(), kept_lines: lines, total_lines: total, truncated: true }
+}
+
+pub struct Edit {
+    pub old: str
+    pub new: str
+}
+
+@derive(Eq, Show)
+pub enum EditError {
+    NoEdits
+    EmptyOld { index: u64 }
+    Missing { index: u64 }
+    Ambiguous { index: u64, count: u64 }
+    Overlap { index: u64 }
+    NoChange
+}
+
+pub fn EditError.message(e: EditError, path: str) -> str {
+    match e {
+        .NoEdits => "No edits were given for $path."
+        .EmptyOld(index) => "edits[$index].oldText is empty; nothing was changed in $path."
+        .Missing(index) => "edits[$index].oldText was not found in $path, even with line-end spaces and typographic quotes and dashes ignored. Read the file again and copy the text as it is there."
+        .Ambiguous { index, count } => "edits[$index].oldText matches $count places in $path. Add surrounding text so it matches one."
+        .Overlap(index) => "edits[$index] overlaps another edit in $path. Merge the two."
+        .NoChange => "The edits leave $path unchanged."
+    }
+}
+
+priv struct Span {
+    at: u64
+    len: u64
+    edit: u64
+}
+
+/// Text as a search sees it, and where its bytes came from: those from `marks[k].to` up to the next
+/// mark stand in the original one for one from `marks[k].from`. Most files need a single mark.
+priv struct Folded {
+    text: str
+    marks: Vec<FoldMark>
+}
+
+@derive(Copy)
+priv struct FoldMark {
+    to: u64
+    from: u64
+}
+
+/// Notes that the next byte, number `to`, comes from `from`. Marks at or after `to` stood for text
+/// that has been dropped again.
+priv fn put_mark(mut marks: Vec<FoldMark>, to: u64, from: u64) {
+    while marks.len() > 0 && marks[marks.len() - 1].to >= to { marks.truncate(marks.len() - 1) }
+    if marks.len() > 0 {
+        let last = marks[marks.len() - 1]
+        if last.from + (to - last.to) == from { return }
+    }
+    marks.push(FoldMark { to, from })
+}
+
+/// Where byte `k` of the folded text came from.
+priv fn folded_origin(f: Folded, k: u64) -> u64 {
+    let low: u64 = 0
+    let high = f.marks.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if f.marks[mid].to <= k { low = mid } else { high = mid }
+    }
+    f.marks[low].from + (k - f.marks[low].to)
+}
+
+/// Turns CRLF into LF. `loose` also drops spaces at line ends and makes typographic quotes, dashes
+/// and spaces plain, which models often do when they copy text.
+priv fn fold(src: str, loose: bool) -> Folded {
+    let bytes: [u8] = src
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let marks: Vec<FoldMark> = []
+    // How much of `out` stays if the line ends here.
+    let solid: u64 = 0
+    let i: u64 = 0
+    let line = fold_line(bytes, 0, loose)
+    while i < src.len() {
+        if i > line { line = fold_line(bytes, i, loose) }
+        // What needs no change goes over in one piece.
+        let stop = if loose { std.bytes.find_non_ascii(bytes, i, line) } else { line }
+        if stop > i {
+            put_mark(mut marks, out.len(), i)
+            out.push_bytes(bytes[i..stop])
+            let ink = stop
+            while ink > i && (src.byte(ink - 1) == ' ' || src.byte(ink - 1) == '\t') { ink -= 1 }
+            if ink > i { solid = out.len() - (stop - ink) }
+            i = stop
+            continue
+        }
+        let next = char_end(src, i)
+        let plain = if src.byte(next - 1) == '\n' { '\n' } else if loose { plain_char(src, i) } else { 0 }
+        if loose && plain == '\n' { out.truncate(solid) }
+        put_mark(mut marks, out.len(), i)
+        if plain != 0 { out.push_byte(plain) } else { out.push_bytes(bytes[i..next]) }
+        if plain != ' ' && plain != '\t' { solid = out.len() }
+        i = next
+    }
+    if loose { out.truncate(solid) }
+    Folded { text: std.bytes.Bytes.into_str_lossy(move out), marks }
+}
+
+/// The first byte from `i` on that can end a line `fold` has to look at: only CRLF unless `loose`.
+priv fn fold_line(d: [u8], i: u64, loose: bool) -> u64 {
+    if loose { std.bytes.find_byte2(d, i, d.len, '\n', '\r') } else { std.bytes.find_byte(d, i, d.len, '\r') }
+}
+
+/// Where the character at `i` ends. CRLF counts as one.
+priv fn char_end(s: str, i: u64) -> u64 {
+    if s.byte(i) == '\r' && i + 1 < s.len() && s.byte(i + 1) == '\n' { return i + 2 }
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+    end
+}
+
+/// The ASCII character people would type for the one at `i`, or 0 when there is none.
+priv fn plain_char(s: str, i: u64) -> u8 {
+    let b = s.byte(i)
+    if b < 128 { return b }
+    let c: u32 = std.text.decode_char(s, i).c
+    if c >= 0x2018 && c <= 0x201b { return '\'' }
+    if c >= 0x201c && c <= 0x201f { return '"' }
+    if (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { return '-' }
+    if c == 0xa0 || (c >= 0x2002 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 { return ' ' }
+    0
+}
+
+/// Applies every edit to `src` at once: each `old` must match one place in the original text, and
+/// no two may overlap. When the exact text is nowhere, a loose match (see `fold`) will do if it is
+/// the only one. All that no edit matched stays byte for byte, line ends included.
+pub fn apply_edits(src: str, edits: Vec<Edit>) -> str fails { EditError } {
+    if edits.len() == 0 { fail EditError.NoEdits }
+    let exact = fold(src, false)
+    let loose: Option<Folded> = .None
+    let spans: Vec<Span> = []
+    for i in 0..edits.len() {
+        if edits[i].old.len() == 0 { fail EditError.EmptyOld(i) }
+        let span = find_span(src, exact, fold(edits[i].old, false).text, i, false)?
+        if span.is_none() {
+            if loose.is_none() { loose = .Some(fold(src, true)) }
+            if loose is .Some(l) { span = find_loose(src, l, edits[i].old, i)? }
+        }
+        let .Some(s) = span else { fail EditError.Missing(i) }
+        spans.push(s)
+    }
+    spans.sort_by { a, b => a.at.cmp(b.at) }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 256)
+    let at: u64 = 0
+    for s in spans {
+        if s.at < at { fail EditError.Overlap(s.edit) }
+        let gap: view str = src[at..s.at]
+        out.push_str(gap)
+        let new = edits[s.edit].new.replace("\r\n", "\n")
+        out.push_str(if ends_crlf(src, s.at) { new.replace("\n", "\r\n") } else { new })
+        at = s.at + s.len
+    }
+    let rest: view str = src[at..src.len()]
+    out.push_str(rest)
+    let done = std.bytes.Bytes.into_str_lossy(move out)
+    if done == src { fail EditError.NoChange }
+    done
+}
+
+/// Whether the line at `at` ends in CRLF; a last line without an end goes by the one before.
+priv fn ends_crlf(s: str, at: u64) -> bool {
+    let bytes: [u8] = s
+    let i = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+    if i == s.len() {
+        let .Some(before) = std.bytes.rfind_byte(bytes[0..at], '\n') else { return false }
+        i = before
+    }
+    i > 0 && s.byte(i - 1) == '\r'
+}
+
+/// The one place in `src` that matches `old`, or `.None`. `at_line_end` takes only matches that
+/// reach the end of their line.
+priv fn find_span(src: str, f: Folded, old: str, edit: u64, at_line_end: bool) -> Option<Span> fails { EditError } {
+    let hits: u64 = 0
+    let first: u64 = 0
+    let next: u64 = 0
+    while (try f.text.find_from(old, next)).ok() is .Some(at) {
+        if !at_line_end || line_ends(f.text, at + old.len()) {
+            if hits == 0 { first = at }
+            hits += 1
+        }
+        next = char_end(f.text, at)
+    }
+    if hits == 0 { return .None }
+    if hits > 1 { fail EditError.Ambiguous { index: edit, count: hits } }
+    let start = folded_origin(f, first)
+    .Some(Span { at: start, len: char_end(src, folded_origin(f, first + old.len() - 1)) - start, edit })
+}
+
+priv fn line_ends(s: str, at: u64) -> bool { at == s.len() || s.byte(at) == '\n' }
+
+/// The loose match for `old`. One that ends with its line takes the spaces after it along.
+priv fn find_loose(src: str, f: Folded, old: str, edit: u64) -> Option<Span> fails { EditError } {
+    let want = fold(old, true).text
+    if want.trim().len() == 0 { return .None }
+    // Spaces dropped from the end of `old` were a claim that something ends there.
+    let last = std.text.floor_char_boundary(old, old.len() - 1)
+    let cut = plain_char(old, last)
+    let span = find_span(src, f, want, edit, cut == ' ' || cut == '\t')?
+    let .Some(s) = span else { return .None }
+    let end = s.at + s.len
+    if src.byte(end - 1) == '\n' { return .Some(s) }
+    let stop = end
+    while stop < src.len() && (plain_char(src, stop) == ' ' || plain_char(src, stop) == '\t') { stop = char_end(src, stop) }
+    let at_end = stop == src.len() || src.byte(char_end(src, stop) - 1) == '\n'
+    .Some(Span { at: s.at, len: (if at_end { stop } else { end }) - s.at, edit })
+}

@@ -1,0 +1,181 @@
+namespace vein
+
+/// The conversation as it goes over the wire: messages already encoded and joined by commas, so
+/// a turn only appends and a request only copies. Beside it is where each message starts, so an
+/// old part can be cut off.
+pub struct History {
+    pub wire: std.bytes.Bytes
+    priv units: Vec<Unit> = []
+    /// What stands in for the messages cut off so far; the first unit is its message.
+    pub summary: str = ""
+    /// Context size the server last reported, and how many units it covered.
+    priv reported: u64 = 0
+    priv covered: u64 = 0
+    /// The largest size seen to fit, reported or estimated.
+    priv fitted: u64 = 0
+    /// The `cache_key` of the conversation this one was shortened from, 0 when it is whole.
+    priv first_key: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Role { Prompt, Reply, Result }
+
+/// What was added in one go: a message, or all items of a Responses turn.
+priv struct Unit {
+    at: u64
+    role: Role
+    /// Estimated tokens.
+    cost: u64
+    /// Its entry in the session file, empty when it has none.
+    id: str
+}
+
+/// Servers count a picture by its size on screen, not by its bytes.
+const PICTURE_TOKENS: u64 = 1500
+const PICTURE_START: [u8; 11] = b"url\":\"data:"
+
+pub fn History.new() -> History { History { wire: std.bytes.Bytes.new() } }
+
+pub fn History.add(mut h: History, message: [u8]) { h.add_as("", message) }
+
+/// Adds a message that the session file keeps under `id`.
+pub fn History.add_as(mut h: History, id: str, message: [u8]) {
+    if message.len() == 0 { return }
+    if h.wire.len() > 0 { h.wire.push_byte(',') }
+    h.units.push(Unit { at: h.wire.len(), role: role_of(message), cost: estimate(message), id: id.clone() })
+    h.wire.push_bytes(message)
+}
+
+/// Every message is encoded by this program, or is a server's item added behind another, so its
+/// first bytes tell what it is.
+priv fn role_of(message: [u8]) -> Role {
+    if starts(message, 0, b"{\"role\":\"user\"") { return .Prompt }
+    if starts(message, 0, b"{\"role\":\"tool\"") || starts(message, 0, b"{\"type\":\"function_call_output\"") { return .Result }
+    .Reply
+}
+
+priv fn starts(m: [u8], at: u64, want: [u8]) -> bool {
+    if m.len() < at + want.len() { return false }
+    for i in 0..want.len() {
+        if m[at + i] != want[i] { return false }
+    }
+    true
+}
+
+/// About how many tokens an encoded message takes: four bytes each, and a flat price for pictures.
+pub fn estimate(message: [u8]) -> u64 {
+    let bytes = message.len()
+    let pictures: u64 = 0
+    // Quotes inside a text are escaped, so this only finds real pictures.
+    let at = std.bytes.find(message, 0, message.len(), PICTURE_START)
+    while at < message.len() {
+        let end = std.bytes.find_byte(message, at + PICTURE_START.len(), message.len(), '"')
+        pictures += 1
+        bytes -= end - at
+        at = std.bytes.find(message, end, message.len(), PICTURE_START)
+    }
+    (bytes + 3) / 4 + pictures * PICTURE_TOKENS
+}
+
+/// Notes that the server answered to everything up to now, and the size it reported, 0 when it
+/// did not say. `overhead` is as for `tokens`.
+pub fn History.measured(mut h: History, tokens: u64, overhead: u64) {
+    if tokens > 0 {
+        h.reported = tokens
+        h.covered = h.units.len()
+    }
+    h.fitted = std.num.max(h.fitted, h.tokens(overhead))
+}
+
+/// The size of the next request. `overhead` is what comes on top of the messages; a reported
+/// size already holds it.
+pub fn History.tokens(h: History, overhead: u64) -> u64 {
+    let sum = if h.reported > 0 { h.reported } else { overhead }
+    for i in h.covered..h.units.len() { sum += h.units[i].cost }
+    sum
+}
+
+/// The largest size the server is known to take, 0 before its first reply.
+pub fn History.known(h: History) -> u64 { h.fitted }
+
+/// Estimated tokens in the first `to` units.
+pub fn History.tokens_before(h: History, to: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..to { sum += h.units[i].cost }
+    sum
+}
+
+/// How many units to summarise so that about `keep` tokens of recent ones stay, 0 when there is
+/// nothing older. Results stay with their calls: when the last batch is larger than `keep` it
+/// stays whole up to `most`, and beyond that it is summarised too. A last prompt always stays.
+pub fn History.older(h: History, keep: u64, most: u64) -> u64 {
+    let first: u64 = if h.summary.len() > 0 { 1 } else { 0 }
+    let n = h.units.len()
+    if n <= first { return 0 }
+    let cut = if h.units[n - 1].role == Role.Prompt { n - 1 } else { n }
+    let tail: u64 = 0
+    let found = false
+    let i = n
+    while i > first {
+        i -= 1
+        tail += h.units[i].cost
+        if tail > most || (found && tail > keep) { break }
+        if h.units[i].role != Role.Result {
+            cut = i
+            // What the user sent behind results the model has not read yet must not cost it those.
+            let behind = h.units[i].role == Role.Prompt && i > 0 && h.units[i - 1].role == Role.Result
+            found = found || !behind
+        }
+    }
+    if cut > first { cut } else { 0 }
+}
+
+/// Units `from..to` as a JSON array.
+pub fn History.array(h: History, from: u64, to: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    if from < to {
+        let end = if to < h.units.len() { h.units[to].at - 1 } else { h.wire.len() }
+        b.push_bytes(h.wire.view_of()[h.units[from].at..end])
+    }
+    b.push_byte(']')
+    b
+}
+
+pub fn History.len(h: History) -> u64 { h.units.len() }
+
+/// The session entry of unit `i`, empty past the end.
+pub fn History.id_at(h: History, i: u64) -> str { if i < h.units.len() { h.units[i].id.clone() } else { "" } }
+
+/// The unit that session entry `id` became.
+pub fn History.find(h: History, id: str) -> Option<u64> {
+    for i in 0..h.units.len() {
+        if h.units[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// How much of the first message `cache_key` reads: a picture need not be read again every time.
+const KEY_BYTES: u64 = 4096
+
+/// A number that stays with a conversation for good, also when it is shortened or opened again. It
+/// comes from the first message alone, so it tells a server nothing that it was not sent.
+pub fn History.cache_key(h: History) -> u64 {
+    if h.first_key > 0 || h.units.len() == 0 { return h.first_key }
+    let end = if h.units.len() > 1 { h.units[1].at - 1 } else { h.wire.len() }
+    std.num.max(std.hash.wyhash(h.wire.view_of()[0..std.num.min(end, KEY_BYTES)], 0), 1)
+}
+
+/// The conversation with its first `cut` units replaced by `summary`.
+pub fn History.shortened(h: History, cut: u64, summary: str) -> History {
+    let out = History.new()
+    out.add(summary_message(summary).view_of())
+    out.summary = summary.clone()
+    out.fitted = h.fitted
+    out.first_key = h.cache_key()
+    for i in cut..h.units.len() {
+        let end = if i + 1 < h.units.len() { h.units[i + 1].at - 1 } else { h.wire.len() }
+        out.add_as(h.units[i].id, h.wire.view_of()[h.units[i].at..end])
+    }
+    out
+}

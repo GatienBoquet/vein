@@ -1,0 +1,74 @@
+namespace vein
+
+priv fn id_token(claims: str) -> str { "h.${std.enc.base64_str(std.bytes.of_str(claims).view_of(), std.enc.Base64.UrlNoPad)}.s" }
+
+test "PKCE matches the example in RFC 7636" {
+    let p = Plan { host: "urn:uuid:1" }
+    let url = authorize_url(p, "http://127.0.0.1:1455/auth/callback", "s", "n", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert url.contains("client_id=dynamic_agent_client") && url.contains("agent_name_hint=Vein")
+    assert url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback")
+    p.client = "oaiapp_1"
+    let again = authorize_url(p, "r", "s", "n", "v")
+    assert again.contains("client_id=oaiapp_1") && !again.contains("agent_name_hint")
+}
+
+test "the callback is read and decoded" {
+    let q = callback_query("GET /auth/callback?code=a%2Bb&scope=x+y&state=s HTTP/1.1") ?? ""
+    assert query_value(q, "code") == Option.Some("a+b")
+    assert query_value(q, "scope") == Option.Some("x y")
+    assert query_value(q, "stat") == Option.None
+    assert callback_query("GET /favicon.ico HTTP/1.1") == Option.None
+}
+
+test "an identity for someone else is refused" {
+    let good = id_token(r#"{"iss":"https://auth.openai.com","aud":["app"],"nonce":"n"}"#)
+    assert id_token_matches(good, "app", "n")
+    assert !id_token_matches(good, "app", "other") && !id_token_matches(good, "ap", "n")
+    assert !id_token_matches(id_token(r#"{"iss":"https://evil.test","aud":"app","nonce":"n"}"#), "app", "n")
+    assert !id_token_matches("junk", "app", "n")
+}
+
+test "tokens are kept only with the plan permission" {
+    let p = Plan { client: "app", refresh: "old" }
+    assert (try p.accept(r#"{"access_token":"a","refresh_token":"r","expires_in":60,"scope":"openid"}"#, 100, "")).is_err()
+    p.accept(r#"{"access_token":"a","expires_in":60}"#, 100, "")?
+    assert p.access == "a" && p.refresh == "old" && p.expires == 160
+}
+
+test "a saved sign-in comes back" {
+    provide { std.sys.MemFs } {
+        Plan { host: "h", client: "c", access: "a\"", refresh: "r", expires: 42 }.save("/cfg/chatgpt.json")?
+        let p = Plan.load("/cfg/chatgpt.json")?
+        assert p.host == "h" && p.client == "c" && p.access == "a\"" && p.refresh == "r" && p.expires == 42
+        assert Plan.load("/cfg/none.json")?.client == ""
+    }
+}
+
+test "a Responses turn is collected and saved whole" {
+    let r = Reply.new()
+    let _ = r.take_plan(r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"r1","encrypted_content":"zz"}}"#)?
+    let _ = r.take_plan(r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"r2"}}"#)?
+    let _ = r.take_plan(r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"bash","arguments":"{}"}}"#)?
+    let _ = r.take_plan(r#"{"type":"response.completed","response":{"error":null,"usage":{"input_tokens":5,"output_tokens":2}}}"#)?
+    assert r.finish == "stop" && r.input == 5 && r.calls.len() == 1 && r.calls[0].id == "c1"
+    let items = r.items.wire.to_str()?
+    assert items.contains("zz") && !items.contains("r2")
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        s.save(turn_entry(r).view_of())?
+        let h = History.new()
+        let _ = Session.latest("/s", mut h)?
+        assert h.wire.len() == 0
+        s.save(plan_tool_message("c1", "ok").view_of())?
+        let full = History.new()
+        let _ = Session.latest("/s", mut full)?
+        assert full.wire.to_str()? == "$items,${plan_tool_message("c1", "ok").to_str()?}"
+    }
+}
+
+test "plan errors say what to do" {
+    let limit = plan_error(429, r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#)
+    assert !limit.retry && limit.message.contains(USAGE_URL)
+    assert plan_error(503, "{}").retry && !plan_error(403, "{}").retry
+}

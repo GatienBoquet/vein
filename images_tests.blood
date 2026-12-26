@@ -1,0 +1,225 @@
+namespace vein
+
+const PNG: [u8; 12] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 0xff, 0]
+/// `PNG` in base64.
+const PNG64: str = "iVBORw0KGgoBAv8A"
+
+priv fn png() -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(PNG64).view_of(), .Standard) ?? [] }
+
+priv fn kind(s: str) -> str { image_kind(std.bytes.of_str(s).view_of()) ?? "none" }
+
+test "pictures are told by their first bytes" {
+    assert image_kind(PNG) == .Some("image/png")
+    assert image_kind([0xff, 0xd8, 0xff, 0xe0]) == .Some("image/jpeg")
+    assert kind("GIF89a...") == "image/gif" && kind("GIF87a") == "image/gif"
+    assert kind("RIFF1234WEBPVP8 ") == "image/webp"
+    assert kind("RIFF1234WAVE") == "none" && kind("RIFF") == "none" && kind("") == "none" && kind("PNG") == "none"
+    assert image_kind([0x89, 0x50, 0x4e]) == .None
+}
+
+priv fn load_error(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = load_image(path)?
+        ""
+    } catch { e => e.message.clone() }
+}
+
+test "a picture loads as base64, other files are refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.txt", png())?
+        let i = load_image("a.txt")?
+        assert i.mime == "image/png" && i.data == PNG64 && i.name == "a.txt"
+        std.sys.write_text("b.png", "hello")?
+        assert load_error("b.png").contains("not a picture")
+        assert load_error("none.png").contains("no such file")
+        std.sys.Fs.make_dir_all("dir.png")?
+        assert load_error("dir.png").contains("folder")
+    }
+}
+
+test "a picture over the limit is refused" {
+    let raw = png()
+    while raw.len() < MAX_PICTURE { raw.push(0) }
+    while raw.len() > MAX_PICTURE { let _ = try raw.pop() }
+    assert picture_of(raw.view_of(), "a")?.is_some()
+    raw.push(0)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("big.png", raw)?
+        assert load_error("big.png").contains("Shrink it")
+    }
+    assert POWERSHELL.split("-gt $MAX_PICTURE)").len() == 3
+}
+
+priv fn one(text: str) -> str {
+    let all = dropped_paths(text)
+    if all.len() == 1 { all[0].clone() } else { "${all.len()} paths" }
+}
+
+test "Linux paths: plain, quoted, escaped, URLs" {
+    assert one("/home/me/a.png") == "/home/me/a.png"
+    assert one("  '/home/me/a b.PNG' \n") == "/home/me/a b.PNG"
+    assert one("\"/home/me/a b.jpeg\"") == "/home/me/a b.jpeg"
+    assert one(r"/home/me/a\ b\ \(1\).webp") == "/home/me/a b (1).webp"
+    assert one(r"'/tmp/it'\''s.gif'") == "/tmp/it's.gif"
+    assert one("/home/me/a b.png") == "/home/me/a b.png"
+    assert one("/home/O'Brien/é.png") == "/home/O'Brien/é.png"
+    assert one("file:///home/me/a%20b%C3%A9.png") == "/home/me/a bé.png"
+    assert one("file://localhost/a.jpg") == "/a.jpg"
+}
+
+test "Windows paths become paths under /mnt" {
+    assert one(r"C:\Users\me\a.png") == "/mnt/c/Users/me/a.png"
+    assert one(r"C:\Users\me\a b.png") == "/mnt/c/Users/me/a b.png"
+    assert one("\"C:\\Users\\me\\a b.png\"") == "/mnt/c/Users/me/a b.png"
+    assert one(r"'d:\new\table.JPG'") == "/mnt/d/new/table.JPG"
+    assert one(r"C:\Users\O'Brien\a.png") == "/mnt/c/Users/O'Brien/a.png"
+    assert one("\"C:\\Users\\O'Brien\\a b.png\"") == "/mnt/c/Users/O'Brien/a b.png"
+    assert one("C:/Users/me/a.png") == "/mnt/c/Users/me/a.png"
+    assert one("file:///C:/Users/me/a%20b.png") == "/mnt/c/Users/me/a b.png"
+    assert one(r"\\wsl.localhost\Ubuntu\home\me\a.png") == "/home/me/a.png"
+    assert one(r"\\wsl$\Ubuntu\home\me\a b.png") == "/home/me/a b.png"
+    assert one("file://wsl.localhost/Ubuntu/home/me/a.png") == "/home/me/a.png"
+    assert one(r"\\server\share\a.png") == "0 paths"
+}
+
+test "several paths, on one line or many" {
+    assert dropped_paths("/a.png '/b c.png' /d.gif") == ["/a.png", "/b c.png", "/d.gif"]
+    assert dropped_paths("C:\\a.png \"C:\\b c.png\"") == ["/mnt/c/a.png", "/mnt/c/b c.png"]
+    assert dropped_paths("\"C:\\a.png\"\r\n\"C:\\b.png\"\r\n") == ["/mnt/c/a.png", "/mnt/c/b.png"]
+}
+
+test "any other text is left alone" {
+    for text in ["", "  \n", "hello", "look at /a.png", "a.png", "/a.txt", "/a.png\nand this", "/a.png /b.txt", "C:\\a.png and C:\\b.png", "file:///a%2", "file:///a%00.png", "/dir/.png", "'/a.png", "https://x.org/a.png", "'", "\\", "C:", "\\\\"] {
+        assert dropped_paths(text).len() == 0
+    }
+}
+
+/// A host whose only programs are the shell scripts given as name and body.
+priv fn with_programs(dir: str, programs: Vec<(str, str)>) -> ClipHost needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    for p in programs {
+        let (name, body) = p
+        std.sys.write_text("$dir/$name", "#!/bin/sh\n$body\n")?
+        let made = run_tool("bash", "{\"command\":\"chmod +x $dir/$name\"}")
+        assert !made.is_error
+    }
+    ClipHost { path: ["relative", dir.clone()] }
+}
+
+priv fn fake_clip(host: ClipHost) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        match clipboard_image(host)? {
+            .Some(i) => "${i.name} ${i.mime} ${i.data}"
+            .None => "none"
+        }
+    } catch { e => "error: ${e.message}" }
+}
+
+priv fn windows_says(body: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("clip")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let host = with_programs(dir.path(), [("powershell.exe", body.clone())])?
+    host.wsl = true
+    fake_clip(host)
+}
+
+test "the Windows clipboard, through a stand-in for PowerShell" {
+    provide { std.sys.Host } {
+        let seen = "clipboard image/png $PNG64"
+        assert windows_says("printf '[vein:clip::$PNG64]'")? == seen
+        assert windows_says("echo noise; echo '#< CLIXML' >&2; printf '[vein:clip::iVBORw0K\\r\\nGgoBAv8A]\\r\\n'")? == seen
+        assert windows_says("[ \"$#\" = 5 ] && [ \"$4\" = -Command ] && [ ! -t 0 ] && printf '[vein:clip::$PNG64]'")? == seen
+        // C:\é.png
+        assert windows_says("printf '[vein:file:Qzpcw6kucG5n:$PNG64]'")? == "C:\\é.png image/png $PNG64"
+        assert windows_says("printf '[vein:none]'")? == "none"
+        assert windows_says("printf '[vein:big]'")?.contains("Shrink it")
+        assert windows_says("printf '[vein:error:YnVzeQ==]'")?.contains("clipboard: busy")
+        assert windows_says("printf '[vein:clip::iVBO'")?.contains("no answer")
+        assert windows_says("printf '[vein:clip::iVBOR]'")?.contains("damaged")
+        assert windows_says("exit 1")?.contains("no answer")
+        // A picture of several MB comes through whole.
+        assert windows_says("printf '[vein:clip::'; { printf '\\211PNG\\r\\n\\032\\n'; head -c 6000000 /dev/zero; } | base64; printf ']'")?.len() > 8000000
+    }
+}
+
+test "the script for PowerShell survives a Windows command line" {
+    assert !POWERSHELL.contains("\"") && !POWERSHELL.contains("\n") && !POWERSHELL.ends_with("\\")
+    assert std.text.is_ascii(POWERSHELL)
+}
+
+test "wl-paste and xclip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picture = "echo warning >&2; echo $PNG64 | base64 -d"
+        let host = with_programs(dir.path(), [
+            ("wl-paste", "[ \"$1\" = --list-types ] && { echo text/html; echo image/png; exit; }; [ \"$3\" = image/png ] && { $picture; }")
+            ("xclip", "[ \"$5\" = TARGETS ] && { echo TARGETS; echo image/png; exit; }; [ \"$5\" = image/png ] && { $picture; }")
+        ])?
+        host.wayland = true
+        assert fake_clip(host) == "clipboard image/png $PNG64"
+        host.wayland = false
+        host.x11 = true
+        assert fake_clip(host) == "clipboard image/png $PNG64"
+        let _ = with_programs(dir.path(), [("xclip", "echo 'Error: target TARGETS not available' >&2; exit 1")])?
+        assert fake_clip(host) == "none"
+        let _ = with_programs(dir.path(), [("xclip", "echo \"Error: Can't open display: :9\" >&2; exit 1")])?
+        assert fake_clip(host).contains("open display")
+        let _ = with_programs(dir.path(), [("xclip", "echo UTF8_STRING")])?
+        assert fake_clip(host) == "none"
+        std.sys.Fs.write("${dir.path()}/a b.png", png())?
+        let _ = with_programs(dir.path(), [("xclip", "[ \"$5\" = TARGETS ] && echo text/uri-list || printf 'file://${dir.path()}/a%%20b.png\\r\\n'")])?
+        assert fake_clip(host) == "${dir.path()}/a b.png image/png $PNG64"
+    }
+}
+
+test "osascript" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let host = with_programs(dir.path(), [("osascript", "case \"$2\" in *furl*) exit 1;; *) echo '«data PNGf89504E470D0A1A0A0102FF00»';; esac")])?
+        host.mac = true
+        assert fake_clip(host) == "clipboard image/png $PNG64"
+        let _ = with_programs(dir.path(), [("osascript", "exit 1")])?
+        assert fake_clip(host) == "none"
+        std.sys.Fs.write("${dir.path()}/a.png", png())?
+        let _ = with_programs(dir.path(), [("osascript", "case \"$2\" in *furl*) echo ${dir.path()}/a.png;; *) exit 1;; esac")])?
+        assert fake_clip(host) == "${dir.path()}/a.png image/png $PNG64"
+    }
+}
+
+test "without a tool, the user is told what to install" {
+    provide { std.sys.Host } {
+        assert fake_clip(ClipHost { wayland: true, x11: true }).contains("wl-clipboard")
+        assert fake_clip(ClipHost { x11: true }).contains("xclip")
+        // Not through clipboard_image: these tests may run under WSL, where the real one would answer.
+        assert no_tool(ClipHost { wsl: true }).contains("powershell.exe")
+        assert fake_clip(ClipHost {}).contains("no clipboard")
+        assert ClipHost.read().path.len() > 0
+    }
+}
+
+test "cancelling stops a clipboard program that hangs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("clip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let host = with_programs(dir.path(), [("xclip", "exec sleep 9.41")])?
+        host.x11 = true
+        let start = std.sys.Clock.now()
+        let first = race {
+            fake_clip(host),
+            {
+                let _ = try std.tasks.sleep(std.time.millis(300))
+                "stopped"
+            },
+        }
+        assert first == "stopped" && std.sys.Clock.now() - start < 3000000000
+        assert run_tool("bash", r#"{"command":"pgrep -f '^sleep 9.41' | wc -l"}"#).text.trim() == "0"
+    }
+}
+
+test "a clipboard program that hangs is given up" {
+    provide { std.sys.Host } {
+        assert windows_says("exec sleep 14.7")?.contains("did not answer within 10 seconds")
+        assert run_tool("bash", r#"{"command":"pgrep -f '^sleep 14.7' | wc -l"}"#).text.trim() == "0"
+    }
+}

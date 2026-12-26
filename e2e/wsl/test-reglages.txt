@@ -1,0 +1,2 @@
+modele=gpt-6-luna
+reflexion=low

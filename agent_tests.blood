@@ -1,0 +1,369 @@
+/// The agent against a small server on this machine that answers from a script.
+namespace vein
+
+/// Everything real but the files.
+priv bundle Loopback = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, http.tls.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live }
+
+/// One scripted reply for the chat API: text, and calls to `read` with these paths.
+priv fn says(text: str, reads: Vec<str>, tokens: u64) -> str {
+    let r = Reply.new()
+    r.text.push_str(text)
+    for path in reads { r.calls.push(call_of("c${r.calls.len()}", "read", "{\"path\":\"$path\"}")) }
+    reply_line(r, tokens)
+}
+
+priv fn call_of(id: str, name: str, args: str) -> ToolCall { ToolCall { id: id.clone(), name: name.clone(), args: std.bytes.Bytes.from_vec(std.bytes.of_str(args)) } }
+
+priv fn reply_line(r: Reply, tokens: u64) -> str {
+    let delta = std.text.from_utf8_lossy(reply_message(r).view_of())
+    let end = if r.calls.len() > 0 { "tool_calls" } else { "stop" }
+    "200 data: {\"choices\":[{\"delta\":$delta,\"finish_reason\":\"$end\"}],\"usage\":{\"prompt_tokens\":$tokens,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n"
+}
+
+/// The same for the Responses API.
+priv fn plan_says(text: str, reads: Vec<str>, tokens: u64) -> str {
+    let out = "200 data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"sealed\"}}\n\n"
+    if text.len() > 0 {
+        let b = std.bytes.Bytes.new()
+        std.json.push_str(mut b, text)
+        let quoted = std.text.from_utf8_lossy(b.view_of())
+        out.push("data: {\"type\":\"response.output_text.delta\",\"delta\":$quoted}\n\n")
+        out.push("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":$quoted}]}}\n\n")
+    }
+    for i in 0..reads.len() {
+        out.push("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c$i\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"${reads[i]}\\\"}\"}}\n\n")
+    }
+    out.push("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":$tokens,\"output_tokens\":0}}}\n\n")
+    out
+}
+
+/// Answers one connection after the other with the lines of `script` (a status, a space and the
+/// body) and notes what was asked. An empty line leaves the client waiting.
+priv fn serve(listener: std.os.Fd, script: Vec<str>, asked: std.sync.Mutex<Vec<str>>, done: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock } {
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let n: u64 = 0
+    while !done.load(.SeqCst) {
+        let got = try std.sys.Net.accept(listener)
+        match move got {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(2))
+            .Ok(fd) => {
+                let line = if n < script.len() { script[n].clone() } else { "500 off script" }
+                n += 1
+                try {
+                    std.sys.Net.set_nonblocking(fd, false)?
+                    let body = read_request(fd)?
+                    asked.with { mut a => a.push(body.clone()) }
+                    if line.len() == 0 {
+                        while !done.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(2)) }
+                    } else {
+                        let reply: view str = line[4..]
+                        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${line[0..3]} X\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: ${reply.len()}\r\n\r\n$reply"))?
+                    }
+                } catch { _ => {} }
+                std.sys.Net.close(move fd) ?? ()
+            }
+        }
+    }
+}
+
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(fd, mut b, 65536)? == 0 { return "" }
+        let text = std.text.from_utf8_lossy(b.view_of())
+        let .Some(end) = (try text.find("\r\n\r\n")).ok() else { continue }
+        let size: u64 = 0
+        for line in text[0..end].lines() {
+            if line.starts_with("Content-Length: ") || line.starts_with("content-length: ") { size = std.num.parse_u64(line[16..].trim()) ?? 0 }
+        }
+        if b.len() >= end + 4 + size { return text[end + 4..].clone() }
+    }
+}
+
+/// What a run left behind.
+priv struct Outcome { asked: Vec<str>, events: str, error: str, agent: Agent }
+
+priv struct Case {
+    script: Vec<str>
+    /// What the user sends while the agent works: one list for each time it is asked.
+    sent: Vec<Vec<str>> = []
+    window: u64 = 0
+    auto_compact: bool = true
+    max_turns: u64 = 0
+    /// Presses stop when this event comes.
+    stop_at: str = ""
+    /// Takes the folder of the sessions away when this event comes.
+    lose_at: str = ""
+    /// Runs `/compact` instead of a prompt.
+    manual: bool = false
+    /// The sign-in file, to go through the Responses API.
+    plan: str = ""
+    hub: Hub = Hub { specs: [], report: [] }
+}
+
+priv fn name_of(e: Event) -> str {
+    match e {
+        .User { text, images } => "user:$text:$images"
+        .Turn => "turn"
+        .Searching => "searching"
+        .Reviewing { .. } => "reviewing"
+        .Reply { .. } => "reply"
+        .ToolStart { .. } => "call"
+        .ToolEnd { .. } => "result"
+        .Retry(_) => "retry"
+        .Compacting => "compacting"
+        .Compacted { .. } => "compacted"
+        .Note(message) => "note:$message"
+        .Text(_) => ""
+    }
+}
+
+/// Runs prompt "go" on a conversation `before` it.
+priv fn run_case(c: Case, before: History, session: Session) -> Outcome
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0), std.sys.ListenOptions { backlog: 4 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let asked = std.sync.Mutex.new<Vec<str>>([])
+    let done = std.sync.Atomic.new(false)
+    let events = ""
+    let error = ""
+    let rounds: u64 = 0
+    let model = Model { base_url: "http://127.0.0.1:$port", key: "k", id: "m", window: c.window, plan: c.plan.clone() }
+    let a = Agent { model, system: "sys", history: before.clone(), session: session.clone(), hub: c.hub.clone(), max_turns: c.max_turns, auto_compact: c.auto_compact }
+    scope {
+        let server = fork { serve(listener, c.script, asked, done) }
+        scope {
+            let token = std.tasks.scope_token()
+            try {
+                if c.manual {
+                    a.compact("", { e => hear(e, c.stop_at, token, mut events) })?
+                } else {
+                    a.prompt(Input.of("go"), { e =>
+                        if c.lose_at.len() > 0 && name_of(e) == c.lose_at { std.sys.Fs.remove_tree("/s") ?? () }
+                        hear(e, c.stop_at, token, mut events)
+                    }, { _, _, _ => Word.Yes }, { =>
+                        rounds += 1
+                        if rounds <= c.sent.len() { [Input.of(t) for t in c.sent[rounds - 1]] } else { [] }
+                    })?
+                }
+            } catch {
+                ChatError { message, .. } => { error = message }
+                std.sys.IoError { path, kind } => { error = io_message(std.sys.IoError { path, kind }) }
+            }
+        }
+        done.store(true, .SeqCst)
+        std.tasks.Task.join_ok(move server)
+    }
+    Outcome { asked: std.sync.Mutex.into_inner(move asked), events, error, agent: a }
+}
+
+priv fn hear(e: Event, stop_at: str, token: std.tasks.CancelToken, mut events: str) needs { std.tasks.Tasks } {
+    let name = name_of(e)
+    if name.len() == 0 { return }
+    events.push("$name ")
+    if name == stop_at { token.cancel() }
+}
+
+priv fn count(s: str, part: str) -> u64 { s.split(part).len() - 1 }
+
+/// A conversation of `n` rounds, each about 1000 tokens.
+priv fn talk(n: u64, mut s: Session) -> History needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let h = History.new()
+    for i in 0..n {
+        for m in [text_message("user", "ask$i ${"word".repeat(500)}"), text_message("assistant", "tell$i ${"word".repeat(500)}")] {
+            h.add_as(s.next_id(), m.view_of())
+            s.save(m.view_of())?
+        }
+    }
+    h
+}
+
+test "messages sent meanwhile join after the results and after an answer" {
+    provide { Loopback } {
+        let c = Case { script: [says("", ["/a", "/b"], 10), says("fine", [], 20), says("done", [], 30)], sent: [["also this", "and that"], ["one more"]] }
+        let r = run_case(c, History.new(), Session.create("/s", "/")?)?
+        assert r.error == "" && r.asked.len() == 3
+        assert r.events == "turn reply call result call result user:also this:0 user:and that:0 turn reply user:one more:0 turn reply "
+        let last = r.asked[2].clone()
+        for text in ["also this", "and that", "one more"] { assert count(last, text) == 1 }
+        assert !r.asked[0].contains("also this") && count(r.asked[1], "and that") == 1
+        assert (last.find("\"tool_call_id\":\"c1\"")?) < (last.find("also this")?)
+        let back = History.new()
+        let _ = Session.open(r.agent.session.path, mut back)?
+        assert back.wire.to_str()? == r.agent.history.wire.to_str()?
+    }
+}
+
+test "messages stay with the sender when the model will not see them" {
+    provide { Loopback } {
+        let stopped = run_case(Case { script: [says("", ["/a"], 10)], sent: [["late"]], stop_at: "call" }, History.new(), Session.none())?
+        assert stopped.error == STOPPED && !stopped.events.contains("late")
+        // The call still has its result, so the conversation can go on.
+        assert stopped.agent.history.len() == 3
+        let turns = run_case(Case { script: [says("", ["/a"], 10)], sent: [["late"]], max_turns: 1 }, History.new(), Session.none())?
+        assert turns.error.contains("1 turns") && !turns.events.contains("late")
+        let broken = run_case(Case { script: ["400 no"], sent: [["late"]] }, History.new(), Session.none())?
+        assert broken.error.contains("400") && !broken.events.contains("late")
+    }
+}
+
+test "a long conversation is summarised before the call that would not fit" {
+    provide { Loopback } {
+        let s = Session.create("/s", "/")?
+        let h = talk(8, mut s)?
+        let r = run_case(Case { script: [says("## Task\nthe notes", [], 10), says("done", [], 30), says("## Task\nnewer", [], 10)], window: 8000 }, h, s)?
+        assert r.error == "" && r.events == "compacting compacted turn reply "
+        assert r.asked[0].contains("[User] ask0") && r.asked[0].contains("handover")
+        assert r.asked[1].contains("the notes") && !r.asked[1].contains("ask0") && r.asked[1].contains("tell7") && count(r.asked[1], "\"go\"") == 1
+        let back = History.new()
+        let _ = Session.open(r.agent.session.path, mut back)?
+        assert back.wire.to_str()? == r.agent.history.wire.to_str()?
+
+        // The next summary starts from the first one.
+        for i in 0..6 { back.add(text_message("user", "later$i ${"word".repeat(700)}").view_of()) }
+        let again = run_case(Case { script: [says("## Task\nnewer", [], 10)], window: 8000, manual: true }, back, r.agent.session)?
+        assert again.error == "" && again.asked[0].contains("<earlier-notes>") && again.agent.history.summary == "## Task\nnewer"
+        assert count(again.agent.history.wire.to_str()?, "<notes>") == 1
+    }
+}
+
+test "the Responses API is steered and summarised the same way" {
+    provide { Loopback } {
+        let signed_in = Plan { host: "h", client: "c", access: "token", refresh: "r", expires: 99999999999 }
+        signed_in.save("/plan.json")?
+        let s = Session.create("/s", "/")?
+        let h = talk(8, mut s)?
+        std.sys.write_text("/a", "A line.\n".repeat(1800))?
+        let c = Case {
+            // The reported size passes the limit after the first call, so the summary comes in the middle.
+            script: [plan_says("Reading.", ["/a", "/b"], 7000), plan_says("## Task\nthe notes", [], 10), plan_says("done", [], 30)]
+            sent: [["also this"]], window: 14000, plan: "/plan.json"
+        }
+        let r = run_case(c, h, s)?
+        assert r.error == "" && r.events == "turn reply call result call result user:also this:0 compacting compacted turn reply "
+        assert !r.asked[1].contains("sealed") && !r.asked[2].contains("ask0") && r.asked[2].contains("the notes")
+        assert r.asked[2].contains("sealed") && r.asked[2].contains("function_call_output") && count(r.asked[2], "also this") == 1
+        let back = History.new()
+        let _ = Session.open(r.agent.session.path, mut back)?
+        // Reopening keeps a turn and its results together, so the text is the same and the pieces may be larger.
+        assert back.wire.to_str()? == r.agent.history.wire.to_str()?
+    }
+}
+
+test "a summary that fails or is stopped changes nothing" {
+    provide { Loopback } {
+        let s = Session.create("/s", "/")?
+        let h = talk(8, mut s)?
+        let size = std.sys.Fs.read(s.path)?.len()
+        let before = h.wire.to_str()?
+        // An error, a model that only calls tools, and a stop while the server is silent.
+        for c in [
+            Case { script: ["400 no"], window: 8000, manual: true },
+            Case { script: [says("Let me look.", ["/a"], 1), says("", ["/a"], 1)], window: 8000, manual: true },
+            Case { script: [says("## Task\nx", [], 1)], window: 8000, manual: true, stop_at: "compacting" },
+        ] {
+            let r = run_case(c, h, s)?
+            assert r.error.len() > 0 && r.events == "compacting "
+            assert r.agent.history.wire.to_str()? == before
+            assert std.sys.Fs.read(s.path)?.len() == size
+        }
+        // On its own account the agent goes on without the summary, and does not ask at every turn.
+        let r = run_case(Case { script: ["400 no", says("", ["/a"], 0), says("done", [], 0)], window: 8000 }, h, s)?
+        assert r.error == "" && r.events == "compacting note:The conversation could not be summarised and goes on in full: HTTP 400: no turn reply call result turn reply "
+        let short = run_case(Case { script: [], manual: true }, History.new(), Session.none())?
+        assert short.error.contains("nothing to summarise") && short.events == ""
+        let off = run_case(Case { script: [says("done", [], 0)], window: 8000, auto_compact: false }, h, Session.none())?
+        assert off.error == "" && off.events == "turn reply "
+    }
+}
+
+test "a session that can't be saved any more leaves no call without a result" {
+    provide { Loopback } {
+        for at in ["call", "turn"] {
+            let broken = run_case(Case { script: [says("", ["/a", "/b"], 10)], lose_at: at.clone() }, History.new(), Session.create("/s", "/")?)?
+            assert broken.error.contains("/s/")
+            // With room again, the next prompt goes out with a result for each call, and is saved on a line of its own.
+            std.sys.Fs.make_dir_all("/s")?
+            std.sys.write_text(broken.agent.session.path, "{\"type\":\"mess")?
+            let r = run_case(Case { script: [says("done", [], 10)] }, broken.agent.history, broken.agent.session)?
+            assert r.error == "" && count(r.asked[0], "\"id\":\"c") == count(r.asked[0], "\"tool_call_id\":\"c")
+            let back = History.new()
+            let _ = Session.open(broken.agent.session.path, mut back)?
+            assert back.wire.to_str()?.contains("\"go\"")
+        }
+    }
+}
+
+test "a command the user ran is remembered with the end of its output" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let a = Agent { model: Model { base_url: "", key: "", id: "m" }, system: "", history: History.new(), session: Session.create("/s", "/")?, hub: Hub.none() }
+        a.note_command("make", "${"line\n".repeat(5000)}the end\n")?
+        let text = a.history.wire.to_str()?
+        assert text.contains("make") && text.contains("the end") && text.contains("of 5001 lines") && text.len() < MAX_BYTES
+        let back = History.new()
+        let _ = Session.open(a.session.path, mut back)?
+        assert back.wire.to_str()? == text
+    }
+}
+
+const TOO_LONG: str = r#"400 {"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#
+
+test "a conversation the server finds too long is summarised once and sent again" {
+    provide { Loopback } {
+        let s = Session.create("/s", "/")?
+        let h = talk(8, mut s)?
+        // The size is unknown, so nothing is summarised ahead; the first request for a summary is too long as well.
+        let r = run_case(Case { script: [TOO_LONG.clone(), TOO_LONG.clone(), says("## Task\nnotes", [], 10), says("done", [], 30)] }, h, s)?
+        assert r.error == "" && r.events == "turn compacting compacted reply "
+        assert r.asked[2].len() < r.asked[1].len() && !r.asked[3].contains("ask0") && r.asked[3].contains("\"go\"")
+
+        let twice = run_case(Case { script: [TOO_LONG.clone(), says("## Task\nnotes", [], 10), TOO_LONG.clone(), "500 not asked"] }, h, Session.none())?
+        assert twice.asked.len() == 3 && twice.error.contains("not enough")
+        let never = run_case(Case { script: Vec.filled(20, TOO_LONG.clone()) }, h, Session.none())?
+        assert never.asked.len() == 5 && never.error.contains("does not fit")
+        assert never.agent.history.len() == h.len() + 1
+        let off = run_case(Case { script: [TOO_LONG.clone()], auto_compact: false }, h, Session.none())?
+        assert off.asked.len() == 1 && off.error.contains("/compact") && off.error.contains("/new")
+        let alone = run_case(Case { script: [TOO_LONG.clone()] }, History.new(), Session.none())?
+        assert alone.asked.len() == 1 && alone.error.contains("/new")
+    }
+}
+
+/// The lanes of a batch, walked to its end: `0+2 1|3` runs 1 beside 0 and then 2, and 3 after them.
+priv fn plan_of(names: Vec<str>) -> str {
+    let hub = Hub { specs: [], report: [], tools: [
+        HubTool { name: "a1", link: 7, server: "a", tool: "1" }, HubTool { name: "a2", link: 7, server: "a", tool: "2" }
+        HubTool { name: "b1", link: 9, server: "b", tool: "1" }
+    ] }
+    let calls: Vec<ToolCall> = []
+    for name in names { calls.push(call_of(if name == "twin" { "c0" } else { "c${calls.len()}" }, if name == "twin" { "b1" } else { name }, "{}")) }
+    let out = ""
+    let from: u64 = 0
+    while from < calls.len() {
+        if from > 0 { out.push("|") }
+        let lanes = lanes_of(calls, from, hub)
+        if lanes.len() < 2 {
+            out.push("$from")
+            from += 1
+            continue
+        }
+        for i in 0..lanes.len() {
+            if i > 0 { out.push(" ") }
+            out.push(std.text.join([std.text.show(n) for n in lanes[i]], "+"))
+            from += lanes[i].len()
+        }
+    }
+    out
+}
+
+test "only calls to different servers run side by side" {
+    assert plan_of(["a1", "b1", "a2", "b1"]) == "0+2 1+3" && plan_of(["a1", "a2"]) == "0|1"
+    // A read, a change or a command waits for what comes before it, and holds up what comes after it.
+    assert plan_of(["a1", "b1", "read", "b1", "a1"]) == "0 1|2|3 4" && plan_of(["a1", "write", "b1"]) == "0|1|2"
+    // `git add` and `git commit`.
+    assert plan_of(["bash", "bash"]) == "0|1" && plan_of(["read", "edit", "read"]) == "0|1|2"
+    assert plan_of(["nope", "nope"]) == "0|1" && plan_of(["a1", "twin", "b1", "a2"]) == "0|1+2 3"
+}

@@ -1,0 +1,60 @@
+namespace vein
+
+test "options and prompt words are told apart" {
+    let a = parse_args(["-p", "--model", "m", "fix", "it", "--mode", "json", "--", "-x"])?
+    assert a.model == "m" && a.json && a.save
+    assert std.text.join(a.prompt, " ") == "fix it -x"
+    assert (try parse_args(["--thinking", "loud"])).is_err()
+    let b = parse_args(["@a.png", "what", "--thinking", "default", "--window", "8000", "--name", "x", "--api", "--", "@b"])?
+    assert b.files[0] == "a.png" && b.prompt[1] == "@b" && b.window == 8000 && b.name == "x" && b.api
+    assert b.thinking is .Some("") && a.thinking.is_none()
+    assert (try parse_args(["--model"])).is_err()
+    assert (try parse_args(["--bogus"])).is_err()
+    assert (try parse_args(["--max-turns", "x"])).is_err()
+}
+
+test "the nearest instructions come last" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/b")?
+        std.sys.write_text("/a/AGENTS.md", "outer")?
+        std.sys.write_text("/a/b/CLAUDE.md", "inner")?
+        let text = context_files("/cfg", "/a/b")
+        assert text.find("outer")? < text.find("inner")?
+    }
+}
+
+test "file arguments become text for the prompt" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/n.txt", "one\ntwo\n")?
+        let g = read_files(["/n.txt"])?
+        assert g.text == "<file path=\"/n.txt\">\none\ntwo\n</file>\n\n" && g.others[0] == "/n.txt" && g.images.len() == 0
+        assert (try read_files(["/missing"])).is_err()
+    }
+}
+
+test "what a folder brings along needs a decision, which is asked for once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/.git")?
+        std.sys.Fs.make_dir_all("/w/sub")?
+        assert project_of("/c", "/h", "/w/sub", true, true).ask.len() == 0
+        std.sys.Fs.make_dir_all("/w/.vein/skills")?
+        std.sys.write_text("/w/.vein/mcp.json", "{}")?
+        let p = project_of("/c", "/h", "/w/sub", true, true)
+        assert !p.trusted && p.ask.len() == 2 && p.ask[1] == "/w/.vein/mcp.json"
+        assert project_of("/c", "/h", "/w/sub", false, false).ask.len() == 0
+        set_trusted("/c", project_root("/w/sub"), true)?
+        assert project_of("/c", "/h", "/w/sub", true, true).trusted
+    }
+}
+
+test "Vein's own folder is never guessed" {
+    assert config_dir("", "/home/me")? == "/home/me/.vein" && config_dir("/v", "")? == "/v"
+    assert (try config_dir("", "")).is_err()
+}
+
+test "JSON output holds nothing a terminal acts on" {
+    let line = std.text.from_utf8_lossy(json_event(Event.Text { delta: "é\u{9b}2J\u{7f}\x1b[2J" }).view_of())
+    assert !terminal.has_term_hazard(line.trim_end())
+    let bytes = std.bytes.of_str(line)
+    assert std.json.Cursor.new(bytes.view_of()).field("delta")?.as_str()? == "é\u{9b}2J\u{7f}\x1b[2J"
+}

@@ -1,0 +1,144 @@
+namespace vein
+
+priv fn shown(p: Page) -> str {
+    let out = ""
+    for l in p.lines {
+        for s in l.segs { out.push(s.text) }
+        out.push("\n")
+    }
+    out
+}
+
+test "a paragraph wraps under its marker and keeps its inks" {
+    let p = Page { lines: [], width: 12 }
+    p.para([seg("one ", .Text), seg("two three", .Strong)], "• ", "  ", .Faint, .None)
+    assert shown(p) == "• one two\n  three\n"
+    assert p.lines[1].segs[1].ink == .Strong
+}
+
+test "Markdown blocks" {
+    let p = Page { lines: [], width: 60 }
+    p.markdown("# Title\n\nSome **bold** and `code`.\n\n- a\n- b\n  1. c\n\n```py\nx = 1\n```\n")
+    assert shown(p) == "Title\n\nSome bold and code.\n\n• a\n• b\n  1. c\n\n  x = 1\n"
+}
+
+test "an unfinished code block already shows" {
+    let p = Page { lines: [], width: 60 }
+    p.markdown("Look:\n\n```rust\nfn main() {")
+    assert shown(p).contains("fn main() {")
+}
+
+test "a table lines up" {
+    let p = Page { lines: [], width: 60 }
+    p.markdown("| a | long |\n|---|---|\n| `xyz` | 1 |\n")
+    assert shown(p) == "a   │ long\nxyz │ 1\n"
+}
+
+test "an edit shows only what changed" {
+    let p = Page { lines: [], width: 60 }
+    p.change("a\nb\nc\nd\ne", "a\nb\nX\nd\ne")
+    assert shown(p) == "    a\n    b\n  - c\n  + X\n    d\n    e\n"
+}
+
+test "escape sequences from a tool never reach the terminal" {
+    let p = Page { lines: [], width: 60 }
+    p.tool("bash", r#"{"command":"x"}"#, .Some("\x1b[31mred\x1b[0m\ttab"), false, false)
+    assert shown(p) == "● bash x\n  red    tab\n"
+}
+
+priv fn dump(lines: Vec<Line>) -> str {
+    let out = ""
+    for l in lines {
+        out.push("${l.back}|")
+        for s in l.segs { out.push("${s.ink}<${s.text}>") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Lays `text` out as it comes, `step` characters at a time, and as a whole at each step. Returns
+/// the first text for which the two differ, or "".
+priv fn first_difference(text: str, width: u64, step: u64) -> str {
+    let p = Page { lines: [], width }
+    let g = Grown {}
+    let n: u64 = 0
+    for at in 1..=text.len() {
+        if !text.is_char_boundary(at) { continue }
+        n += 1
+        if n % step != 0 && at < text.len() { continue }
+        let part = text[0..at].clone()
+        p.grow(part, mut g)
+        let whole = Page { lines: [], width }
+        whole.markdown(part)
+        if dump(p.lines) != dump(whole.lines) { return "width $width, step $step, after: $part" }
+        // The screen adds one below the answer.
+        p.blank()
+    }
+    ""
+}
+
+/// Pieces of Markdown that change what is around them, or what they are, by where they come.
+const PIECES: [str; 78] = [
+    "word", "two words ", "a rather long run of words that wraps ", "\n", "\n", "\n", "\n\n", "\n\n", "\n\n", " ", "  ", "    ", "\t",
+    "- ", "- item\n", "* ", "+ x\n", "-\n", "  - nested\n", "1. ", "1. one\n", "2. two\n", "7) seven\n", "- [ ] todo\n", "- [x] done\n",
+    "> ", "> quote\n", "> > deep\n", ">\n", "lazy\n", "# ", "## Head\n", "#\n", "===\n", "---\n", "--", "=", "***\n", "- - -\n",
+    "```\n", "```\n", "```rust\n", "```js x\n", "````\n", "~~~\n", "   ```\n", "``", "let x = \"a\"; // c\n", "/* open\n", "close */\n", "`tick\n",
+    "| a | b |\n", "|---|---|\n", "| 1 | 2 |\n", "a | b\n", "-|-\n", "|", "2. a | b\n",
+    "[foo]", "[foo]: /url\n", "[foo]:", "[bar]: <x y> \"title\"\n", "[foo][bar]", "[l](http://x.y)", "![i](p.png)", "[^1]: note\n", "a[0]: int\n", "[a\nb]: /two\n",
+    "<div>\n", "</div>\n", "<!-- ", "-->\n", "<pre>\n", "**bold", "**", "`code`", "漢字かな", "\r\n",
+]
+
+priv fn made_up(mut t: u64, pieces: u64) -> str {
+    let out = ""
+    for _ in 0..pieces {
+        t = (t * 1103515245 + 12345) % 2147483648
+        out.push(PIECES[t / 65536 % PIECES.len])
+    }
+    out
+}
+
+test "an answer laid out as it comes has the lines of the whole" {
+    let texts = [
+        "# T\n\nSome **bold** text\nand more.\n\n- a\n- b\n  - c\n\n  still b\n\n1. x\n1. y\n\npara\n\n```rust\nfn a() {\n\t/* open\n\n*/ }\n```\nafter\n",
+        "one\ntwo\n===\nthree\n---\nfour\n- five\n\n-\n\npara after an empty item\n\n-\n\n```\ncode after one\n```\n",
+        "para\n2. a | b\n|---|---|\n| 1 | 2 |\n\n| h | i |\n|---|---|\n| wide cell | `x` |\n\nend\n",
+        "See [foo] and [bar].\n\ntext\n\n- [foo]\n\n[foo]: /one\n[bar]: /two\n\nmore [foo]\n\n[foo]: /late\n\n[baz]\n\n> - [baz]: /in-a-quote\n\n[baz] x\n\nend\n",
+        "a\n\n[x]: /u\n    not code\n\n    code\n\n[x]: /u\n2. not a list\n\n[x]\n",
+        "````md\n```js\nlet s = `a\n```\n   ````\n~~~\nopen\n",
+        "a\n\n```sh\necho \x1b]0;title\nmore\x07 tail\n```\n\nafter\n\n```\r\nx\r\n```\r\nend\r\n",
+        "<div>\n[x]: /u\n\n[x]\n</div>\n\n<!-- a\n\nb\n\nc --> d\n\ne\n\n\u{feff}# f\n\n\u{feff}[g]: h\n\n[g]\n",
+        "1. one\n\n   ```py\n   x = [1]: 2\n   ```\n2. two\n\n> quote\nlazy\n> > deep\n\n> again\n\n***\n\nend",
+    ]
+    for t in texts {
+        for width in [5u64, 24, 80] { assert first_difference(t, width, 1) == "" }
+        assert first_difference(t, 40, 7) == ""
+    }
+}
+
+test "made-up Markdown laid out as it comes has the lines of the whole" (seed: u64) {
+    let t = seed * 7919 + 1
+    for i in 0..25u64 {
+        let text = made_up(mut t, 4 + i)
+        assert first_difference(text, if i % 2 == 0 { 24 } else { 80 }, 1 + i % 3) == ""
+    }
+}
+
+test "an answer is laid out anew for another width, or in an empty page" {
+    let g = Grown {}
+    let p = Page { lines: [], width: 30 }
+    p.grow("one\n\n```\ntwo and more words\n", mut g)
+    p.width = 12
+    p.grow("one\n\n```\ntwo and more words\nthree", mut g)
+    let whole = Page { lines: [], width: 12 }
+    whole.markdown("one\n\n```\ntwo and more words\nthree")
+    assert dump(p.lines) == dump(whole.lines)
+    p.lines = []
+    p.grow("one\n\n```\ntwo and more words\nthree", mut g)
+    assert dump(p.lines) == dump(whole.lines)
+}
+
+test "a long written file shows its first lines and how many there are" {
+    let p = Page { lines: [], width: 60 }
+    p.tool("write", r#"{"path":"a.txt","content":"1\n2\n3\n\n5\n6\n7\n8\n9\n\n11\n12\n"}"#, .Some("ok"), false, false)
+    assert shown(p) == "● write a.txt\n  1\n  2\n  3\n  \n  5\n  6\n  7\n  8\n  9\n  \n  2 more lines\n"
+}

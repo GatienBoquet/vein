@@ -1,0 +1,152 @@
+/// The user's defaults, kept in `settings.json` in the config folder.
+namespace vein
+
+pub struct Settings {
+    pub model: str = ""
+    pub base_url: str = ""
+    /// Use the ChatGPT plan without `--chatgpt`.
+    pub chatgpt: bool = false
+    /// One of `THINKING`, or empty.
+    pub thinking: str = ""
+    /// Context size to assume, 0 to go by what the server says.
+    pub window: u64 = 0
+    /// Summarise long conversations without being asked.
+    pub auto_compact: bool = true
+    /// Let the model search the web, which only a ChatGPT plan's server can do.
+    pub web_search: bool = true
+    /// One of `CONSENTS`.
+    pub permission: str = "ask"
+    /// The model that reviews calls, empty for Vein's choice.
+    pub reviewer: str = ""
+}
+
+/// The saved settings, or the defaults when there is no file. A damaged file is an error.
+pub fn Settings.load(config: str) -> Settings needs { std.sys.Fs } fails { ChatError } {
+    let path = std.path.join(config, "settings.json")
+    let s = Settings {}
+    for (key, value) in setting_fields(path)? { s.set(path, key, value)? }
+    s
+}
+
+/// Takes one value from the file. Keys of other versions are none of our business.
+priv fn Settings.set(mut s: Settings, path: str, key: str, value: str) fails { ChatError } {
+    let bytes = std.bytes.of_str(value)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match key {
+        "model" => { s.model = c.as_str() ?? fail setting_wrong(path, key, "text in quotes") }
+        "base_url" => { s.base_url = c.as_str() ?? fail setting_wrong(path, key, "text in quotes") }
+        "chatgpt" => { s.chatgpt = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
+        "thinking" => {
+            s.thinking = c.as_str() ?? fail setting_wrong(path, key, thinking_choices())
+            if !thinking_ok(s.thinking) { fail setting_wrong(path, key, thinking_choices()) }
+        }
+        "window" => { s.window = c.as_u64() ?? fail setting_wrong(path, key, "a whole number of tokens, or 0") }
+        "auto_compact" => { s.auto_compact = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
+        "web_search" => { s.web_search = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
+        "permission" => {
+            s.permission = c.as_str() ?? ""
+            if consent_of(s.permission).is_none() { fail setting_wrong(path, key, "one of \"ask\", \"review\", \"auto\"") }
+        }
+        "reviewer" => { s.reviewer = c.as_str() ?? fail setting_wrong(path, key, "text in quotes") }
+        _ => {}
+    }
+}
+
+priv fn setting_wrong(path: str, key: str, want: str) -> ChatError {
+    ChatError { message: "$path: \"$key\" must be $want. Correct it, or remove it to use the default." }
+}
+
+priv fn thinking_ok(level: str) -> bool {
+    for known in THINKING { if known == level { return true } }
+    level.len() == 0
+}
+
+priv fn thinking_choices() -> str {
+    let names: Vec<str> = []
+    for level in THINKING { names.push("\"$level\"") }
+    "one of ${std.text.join(names, ", ")}"
+}
+
+/// The keys in the file with their values as JSON text, in order; none when there is no file.
+priv fn setting_fields(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { ChatError } {
+    let bytes = try {
+        if !std.sys.Fs.exists(path)? { return [] }
+        std.sys.Fs.read(path)?
+    } catch { e => fail ChatError { message: io_message(e) } }
+    let out: Vec<(str, str)> = []
+    try {
+        let c = std.json.Cursor.new(bytes.view_of())
+        while c.next_field()? is .Some(f) { out.push((f.key_str()?, std.bytes.to_str(f.value.raw()?)?)) }
+        if !c.at_end() { fail std.Malformed { at: c.offset() } }
+    } catch {
+        std.json.Bad { at, .. } => fail settings_damaged(path, bytes, at)
+        std.Malformed { at, .. } => fail settings_damaged(path, bytes, at)
+    }
+    out
+}
+
+priv fn settings_damaged(path: str, bytes: Vec<u8>, at: u64) -> ChatError {
+    let line: u64 = 1
+    for i in 0..std.num.min(at, bytes.len()) {
+        if bytes[i] == '\n' { line += 1 }
+    }
+    ChatError { message: "$path is not a valid JSON object (line $line). Correct it, or delete it to go back to the defaults." }
+}
+
+/// Replaces the file in one step, keeping keys this version does not know. A setting that has its
+/// default value is written only where the file has it already.
+pub fn Settings.save(s: Settings, config: str) needs { std.sys.Fs } fails { ChatError } {
+    let path = std.path.join(config, "settings.json")
+    if !thinking_ok(s.thinking) { fail setting_wrong(path, "thinking", thinking_choices()) }
+    let plain = Settings {}
+    let fields = setting_fields(path)?
+    put_setting(mut fields, "model", setting_text(s.model), setting_text(plain.model))
+    put_setting(mut fields, "base_url", setting_text(s.base_url), setting_text(plain.base_url))
+    put_setting(mut fields, "chatgpt", "${s.chatgpt}", "${plain.chatgpt}")
+    put_setting(mut fields, "thinking", setting_text(s.thinking), setting_text(plain.thinking))
+    put_setting(mut fields, "window", "${s.window}", "${plain.window}")
+    put_setting(mut fields, "auto_compact", "${s.auto_compact}", "${plain.auto_compact}")
+    put_setting(mut fields, "web_search", "${s.web_search}", "${plain.web_search}")
+    put_setting(mut fields, "permission", setting_text(s.permission), setting_text(plain.permission))
+    put_setting(mut fields, "reviewer", setting_text(s.reviewer), setting_text(plain.reviewer))
+    let b = std.bytes.Bytes.new()
+    for (key, value) in fields {
+        b.push_str(if b.len() == 0 { "{" } else { "," })
+        std.json.push_str(mut b, key)
+        b.push_str(":$value")
+    }
+    b.push_str(if b.len() == 0 { "{}" } else { "}" })
+    let text = try { std.json.format_pretty(b.to_str()?)? } catch { _ => fail ChatError { message: "$path could not be written." } }
+    try {
+        std.sys.Fs.make_dir_all(config)?
+        // Someone who keeps the file elsewhere and links to it keeps the link.
+        let target = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() }
+        let f = std.sys.AtomicFile.create(target, 0o600)?
+        let wrote = try f.write_all(std.bytes.of_str("$text\n").view_of())
+        match wrote {
+            .Ok(_) => std.sys.AtomicFile.commit(move f)?
+            .Err(e) => {
+                std.sys.AtomicFile.abort(move f)
+                fail e
+            }
+        }
+    } catch { e => fail ChatError { message: io_message(e) } }
+}
+
+priv fn setting_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Sets `key` everywhere it stands, or adds it unless it has its default value.
+priv fn put_setting(mut fields: Vec<(str, str)>, key: str, value: str, plain: str) {
+    let found = false
+    for i in 0..fields.len() {
+        if fields[i].0 == key {
+            fields[i].1 = value.clone()
+            found = true
+        }
+    }
+    if !found && value != plain { fields.push((key.clone(), value.clone())) }
+}

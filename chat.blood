@@ -1,0 +1,680 @@
+/// The model side: building an OpenAI-compatible request and reading the streamed reply.
+namespace vein
+
+/// Which tools a request offers: Vein's own, those and the search of a ChatGPT plan's server, or none.
+@derive(Copy, Eq)
+pub enum Tools { Own, Web, None }
+
+/// What a stream brings while it lasts.
+pub enum Piece {
+    Text { delta: str }
+    /// The server has begun to search the web.
+    Searching
+    /// It has done one step of that: a search, or a page it opened. `args` says which, as JSON.
+    Searched { id: str, args: str }
+}
+
+pub struct Model {
+    pub base_url: str
+    pub key: str
+    pub id: str
+    /// Sent only when set, under the name `limit_field`: servers disagree on both.
+    pub max_tokens: u64 = 0
+    pub limit_field: str = "max_completion_tokens"
+    pub usage: bool = true
+    /// The sign-in file when requests run on a ChatGPT plan, empty when they use `key`.
+    pub plan: str = ""
+    /// Use OpenAI's Responses API with `key`: its newest models call tools nowhere else.
+    pub responses: bool = false
+    /// How hard the model thinks: one of `THINKING`, empty for the server's own default.
+    pub thinking: str = ""
+    /// Tokens the model can take in, 0 when unknown.
+    pub window: u64 = 0
+    /// Ask for short answers, which only OpenAI's Responses API understands.
+    pub terse: bool = false
+    /// The conversation's own name, the same for all of its calls. OpenAI keeps what it has read on
+    /// the machine that read it, and sends calls with one name to one machine.
+    pub thread: str = ""
+    /// What the model may use.
+    pub tools: Tools = .Own
+    /// Keeps the connection open between calls: see `new_line`.
+    pub line: u64 = 0
+}
+
+/// Whether the conversation is kept as items of the Responses API rather than as chat messages.
+pub fn Model.in_items(m: Model) -> bool { m.plan.len() > 0 || m.responses }
+
+/// Whether an OpenAI model reasons: only those take the settings for it.
+pub fn reasons(id: str) -> bool { talks_to_measure(id) || (id.len() > 1 && id.starts_with("o") && id.byte(1) >= '0' && id.byte(1) <= '9') }
+
+/// Whether the length of its answers can be set, which began with GPT-5.
+pub fn talks_to_measure(id: str) -> bool { !id.starts_with("gpt-3") && !id.starts_with("gpt-4") && !id.starts_with("chatgpt") && !(id.len() > 1 && id.starts_with("o") && id.byte(1) >= '0' && id.byte(1) <= '9') }
+
+/// What the server says about one of its models. Numbers are 0 and lists empty when it does not say.
+pub struct ModelInfo {
+    pub id: str
+    pub window: u64 = 0
+    pub efforts: Vec<str>
+}
+
+pub struct ToolCall {
+    pub id: str = ""
+    pub name: str = ""
+    pub args: std.bytes.Bytes
+}
+
+/// One reply, put together from its stream.
+pub struct Reply {
+    pub text: std.bytes.Bytes
+    pub calls: Vec<ToolCall>
+    pub finish: str = ""
+    /// The output items of a Responses reply, as they came.
+    pub items: History
+    pub input: u64 = 0
+    /// The part of `input` the server had kept from an earlier request, which costs a tenth or less.
+    pub cached: u64 = 0
+    pub output: u64 = 0
+}
+
+pub fn Reply.new() -> Reply { Reply { text: std.bytes.Bytes.new(), calls: [], items: History.new() } }
+
+pub fn text_message(role: str, text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 40)
+    b.push_str(r#"{"role":""#)
+    b.push_str(role)
+    b.push_str(r#"","content":"#)
+    std.json.push_str(mut b, text)
+    b.push_byte('}')
+    b
+}
+
+/// A prompt with its images, in the form the API in use takes. Without images the content stays
+/// plain text, which every server understands.
+pub fn user_message(plan: bool, i: Input) -> std.bytes.Bytes {
+    if i.images.len() == 0 { return text_message("user", i.text) }
+    let size = i.text.len() + 64
+    for image in i.images { size += image.data.len() + 96 }
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.push_str(r#"{"role":"user","content":["#)
+    // Some servers refuse an empty text part.
+    if i.text.len() > 0 {
+        b.push_str(if plan { r#"{"type":"input_text","text":"# } else { r#"{"type":"text","text":"# })
+        std.json.push_str(mut b, i.text)
+        b.push_byte('}')
+    }
+    for n in 0..i.images.len() {
+        if n > 0 || i.text.len() > 0 { b.push_byte(',') }
+        b.push_str(if plan { r#"{"type":"input_image","image_url":"# } else { r#"{"type":"image_url","image_url":{"url":"# })
+        push_data_url(mut b, i.images[n])
+        b.push_str(if plan { "}" } else { "}}" })
+    }
+    b.push_str("]}")
+    b
+}
+
+/// The data URL of a picture as a JSON string. The picture goes straight into `b`, as it can be
+/// large, unless it came from other software with characters that Base64 does not have.
+priv fn push_data_url(mut b: std.bytes.Bytes, i: Image) {
+    if std.json.find_escape(i.data, 0) < i.data.len() {
+        std.json.push_str(mut b, "data:${i.mime};base64,${i.data}")
+        return
+    }
+    std.json.push_str(mut b, "data:${i.mime};base64,")
+    b.truncate(b.len() - 1)
+    b.push_str(i.data)
+    b.push_byte('"')
+}
+
+pub fn tool_message(id: str, text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 64)
+    b.push_str(r#"{"role":"tool","tool_call_id":"#)
+    std.json.push_str(mut b, id)
+    b.push_str(r#","content":"#)
+    std.json.push_str(mut b, text)
+    b.push_byte('}')
+    b
+}
+
+pub fn reply_message(r: Reply) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(r.text.len() + 64)
+    b.push_str(r#"{"role":"assistant","content":"#)
+    if r.text.len() == 0 { b.push_str(if r.calls.len() > 0 { "null" } else { "\"\"" }) } else { std.json.push_str_bytes(mut b, r.text.view_of()) }
+    if r.calls.len() > 0 {
+        b.push_str(r#","tool_calls":["#)
+        for i in 0..r.calls.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str(r#"{"type":"function","id":"#)
+            std.json.push_str(mut b, r.calls[i].id)
+            b.push_str(r#","function":{"name":"#)
+            std.json.push_str(mut b, r.calls[i].name)
+            b.push_str(r#","arguments":"#)
+            if r.calls[i].args.len() == 0 { b.push_str("\"{}\"") } else { std.json.push_str_bytes(mut b, r.calls[i].args.view_of()) }
+            b.push_str("}}")
+        }
+        b.push_byte(']')
+    }
+    b.push_byte('}')
+    b
+}
+
+/// The name the APIs use for a thinking level: theirs for no thinking is "none".
+pub fn effort_name(thinking: str) -> str { if thinking == "off" { "none" } else { thinking.clone() } }
+
+/// The tools array: Vein's own, then `extra`, which went through `tool_spec` when they were found.
+/// The two APIs wrap a spec differently.
+pub fn push_tools(mut b: std.bytes.Bytes, plan: bool, web: bool, extra: Vec<str>) {
+    b.push_str(r#","tools":["#)
+    for i in 0..TOOL_SPECS.len {
+        if i > 0 { b.push_byte(',') }
+        push_tool(mut b, plan, TOOL_SPECS[i])
+    }
+    for spec in extra {
+        if spec.len() > 0 {
+            b.push_byte(',')
+            push_tool(mut b, plan, spec)
+        }
+    }
+    if web { b.push_str(r#",{"type":"web_search"}"#) }
+    b.push_byte(']')
+}
+
+priv fn push_tool(mut b: std.bytes.Bytes, plan: bool, spec: str) {
+    if plan {
+        b.push_str(r#"{"type":"function","strict":false,"#)
+        b.push_str(spec[1..spec.len()])
+    } else {
+        b.push_str(r#"{"type":"function","function":"#)
+        b.push_str(spec)
+        b.push_byte('}')
+    }
+}
+
+/// An outside tool's spec with only what the APIs know. One broken spec would make the server
+/// refuse the whole request, so a spec that is not JSON or has no name fails here instead. This
+/// reads all of the schema, so it is done once and not for every request.
+priv fn tool_spec(raw: str) -> str fails { std.json.Bad } {
+    let _ = std.json.Value.parse(raw)?
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    b.push_str(r#"{"name":"#)
+    std.json.push_str(mut b, c.field("name")?.as_str()?)
+    b.push_str(r#","description":"#)
+    std.json.push_str(mut b, opt_text(c, "description"))
+    b.push_str(r#","parameters":"#)
+    push_parameters(mut b, c.opt_field("parameters")?)?
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Whether OpenAI refuses this field at the top of a tool's parameters.
+priv fn never_on_top(key: str) -> bool {
+    match key {
+        "oneOf" | "anyOf" | "allOf" | "enum" | "not" => true
+        _ => false
+    }
+}
+
+/// Parameters as OpenAI takes them: it refuses the whole request for one schema it does
+/// not like. `properties` has to be there, which tools that take nothing often leave out.
+priv fn push_parameters(mut b: std.bytes.Bytes, found: Option<std.json.Cursor>) fails { std.json.Bad } {
+    let .Some(p) = found else {
+        b.push_str(NO_PARAMETERS)
+        return
+    }
+    if !(p.kind()? is .Object) || (p.opt_field("type")?.is_some() && opt_text(p, "type") != "object") {
+        b.push_str(NO_PARAMETERS)
+        return
+    }
+    let props = p.opt_field("properties")?
+    let has_props = if props is .Some(v) { v.kind()? is .Object } else { false }
+    b.push_str(r#"{"type":"object""#)
+    if !has_props { b.push_str(r#","properties":{}"#) }
+    let fields = p
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "type" || (key == "properties" && !has_props) || never_on_top(key) { continue }
+        b.push_byte(',')
+        push_part(mut b, key, f.value)?
+    }
+    b.push_byte('}')
+}
+
+/// One field of a schema, with the schemas inside it.
+priv fn push_part(mut b: std.bytes.Bytes, key: str, value: std.json.Cursor) fails { std.json.Bad } {
+    std.json.push_str(mut b, key)
+    b.push_byte(':')
+    let kind = value.kind()?
+    let first = true
+    if kind is .Object && (key == "properties" || key == "$$defs" || key == "definitions") {
+        b.push_byte('{')
+        let named = value
+        while named.next_field()? is .Some(f) {
+            if !first { b.push_byte(',') }
+            first = false
+            std.json.push_str(mut b, f.key_str()?)
+            b.push_byte(':')
+            push_schema(mut b, f.value)?
+        }
+        b.push_byte('}')
+    } else if kind is .Array && (key == "oneOf" || key == "anyOf" || key == "allOf") {
+        b.push_byte('[')
+        let list = value
+        while list.next_elem()? is .Some(s) {
+            if !first { b.push_byte(',') }
+            first = false
+            push_schema(mut b, s)?
+        }
+        b.push_byte(']')
+    } else if key == "items" || key == "additionalProperties" {
+        push_schema(mut b, value)?
+    } else {
+        b.push_bytes(value.raw()?)
+    }
+}
+
+/// A schema inside another. An array has to say what its items are, if only that they can be anything.
+priv fn push_schema(mut b: std.bytes.Bytes, s: std.json.Cursor) fails { std.json.Bad } {
+    if !(s.kind()? is .Object) {
+        b.push_bytes(s.raw()?)
+        return
+    }
+    b.push_byte('{')
+    let first = true
+    let fields = s
+    while fields.next_field()? is .Some(f) {
+        if !first { b.push_byte(',') }
+        first = false
+        push_part(mut b, f.key_str()?, f.value)?
+    }
+    let is_array = if s.opt_field("type")? is .Some(t) { std.text.from_utf8_lossy(t.raw()?).contains("\"array\"") } else { false }
+    if is_array && s.opt_field("items")?.is_none() { b.push_str(if first { "\"items\":{}" } else { ",\"items\":{}" }) }
+    b.push_byte('}')
+}
+
+const NO_PARAMETERS: str = r#"{"type":"object","properties":{}}"#
+
+/// The cached tokens in a usage report, 0 when it does not say.
+pub fn cached_of(usage: std.json.Cursor, details: str) -> u64 {
+    try {
+        if usage.opt_field(details)? is .Some(d) { opt_number(d, "cached_tokens") } else { 0 }
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+/// A field that other software filled in: anything but text counts as missing.
+priv fn opt_text(c: std.json.Cursor, key: str) -> str {
+    try { c.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+/// The same for a whole number.
+priv fn opt_number(c: std.json.Cursor, key: str) -> u64 {
+    try { c.u64_or(key, 0)? } catch { std.json.Bad { .. } => 0 }
+}
+
+/// Whether OpenAI finds the cached beginning of a conversation better with a `prompt_cache_key`:
+/// before GPT-5.6 the key leads its requests to the machine that has it. For later models
+/// `thread_headers` does that.
+/// https://developers.openai.com/api/docs/guides/prompt-caching (December 2026)
+priv fn wants_cache_key(m: Model) -> bool {
+    if !m.base_url.starts_with("https://api.openai.com/") { return false }
+    let id = std.bytes.of_str(m.id)
+    let raw = id.view_of()
+    if m.id.starts_with("o") { return digit_at(raw, 1) }
+    if !m.id.starts_with("gpt-") || !digit_at(raw, 4) || digit_at(raw, 5) || raw[4] > '5' { return false }
+    if raw[4] < '5' || raw.len() < 7 || raw[5] != '.' { return true }
+    digit_at(raw, 6) && !digit_at(raw, 7) && raw[6] < '6'
+}
+
+priv fn digit_at(s: [u8], i: u64) -> bool { i < s.len() && s[i] >= '0' && s[i] <= '9' }
+
+/// Whether the server knows OpenAI's way to keep a conversation on one machine.
+priv fn knows_threads(m: Model) -> bool { m.thread.len() > 0 && (m.plan.len() > 0 || m.base_url.starts_with("https://api.openai.com/")) }
+
+/// The headers that name the conversation. Without them the calls of one conversation are spread over
+/// machines that know nothing of each other: on a ChatGPT plan with GPT-6 Luna, 16 % of the input came
+/// from the cache instead of all that had been sent before (measured in December 2026). A
+/// `prompt_cache_key` alone changed nothing there.
+pub fn thread_headers(m: Model) -> Vec<(str, str)> {
+    if knows_threads(m) { [("session-id", m.thread.clone()), ("x-client-request-id", m.thread.clone())] } else { [] }
+}
+
+priv fn push_cache_key(mut b: std.bytes.Bytes, m: Model, h: History) {
+    if h.len() == 0 || !wants_cache_key(m) { return }
+    b.push_str(r#","prompt_cache_key":""#)
+    b.push_u64(h.cache_key())
+    b.push_byte('"')
+}
+
+pub fn request_body(m: Model, system: str, h: History, extra: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(h.wire.len() + system.len() + 4096)
+    b.push_str(r#"{"model":"#)
+    std.json.push_str(mut b, m.id)
+    push_cache_key(mut b, m, h)
+    b.push_str(r#","stream":true"#)
+    if m.usage { b.push_str(r#","stream_options":{"include_usage":true}"#) }
+    if m.max_tokens > 0 {
+        b.push_str(",\"")
+        b.push_str(m.limit_field)
+        b.push_str("\":")
+        b.push_u64(m.max_tokens)
+    }
+    if m.thinking.len() > 0 {
+        b.push_str(r#","reasoning_effort":"#)
+        std.json.push_str(mut b, effort_name(m.thinking))
+    }
+    b.push_str(r#","messages":["#)
+    b.push_bytes(text_message("system", system).view_of())
+    if h.wire.len() > 0 { b.push_byte(',') }
+    b.push_bytes(h.wire.view_of())
+    b.push_byte(']')
+    if m.tools != .None { push_tools(mut b, false, false, extra) }
+    b.push_byte('}')
+    b
+}
+
+/// Folds one stream event into `r` and returns the text it added. Thinking text, which some servers
+/// send beside `content`, is left out.
+pub fn Reply.take(mut r: Reply, data: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let added = ""
+    if c.opt_field("usage")? is .Some(u) {
+        r.input = u.u64_or("prompt_tokens", 0)?
+        r.cached = cached_of(u, "prompt_tokens_details")
+        r.output = u.u64_or("completion_tokens", 0)?
+    }
+    let .Some(choices) = c.opt_field("choices")? else { return added }
+    let .Some(choice) = choices.next_elem()? else { return added }
+    if choice.opt_str("finish_reason")? is .Some(f) { r.finish = f }
+    let .Some(delta) = choice.opt_field("delta")? else { return added }
+    if delta.opt_str("content")? is .Some(t) {
+        r.text.push_str(t)
+        added = t
+    }
+    if delta.opt_field("tool_calls")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(tc) {
+            // Some servers send whole calls without an index; there, a new id starts a new call.
+            let id = tc.opt_str("id")? ?? ""
+            let n = r.calls.len()
+            let guess: u64 = if n == 0 { 0 } else if id.len() > 0 && r.calls[n - 1].id != id { n } else { n - 1 }
+            let index = tc.u64_or("index", guess)?
+            if index > 255 { return added }
+            while r.calls.len() <= index { r.calls.push(ToolCall { args: std.bytes.Bytes.new() }) }
+            if id.len() > 0 { r.calls[index].id = id }
+            if tc.opt_field("function")? is .Some(f) {
+                if f.opt_str("name")? is .Some(n) { if n.len() > 0 { r.calls[index].name = n } }
+                if f.opt_str("arguments")? is .Some(a) { r.calls[index].args.push_str(a) }
+            }
+        }
+    }
+    added
+}
+
+/// `overflow` means the conversation no longer fits the model's context.
+pub struct ChatError { pub message: str, pub retry: bool = false, pub overflow: bool = false }
+
+/// The sentence meant for people in an error body, or else its beginning.
+pub fn server_words(body: str) -> str {
+    let raw = keep_head(body, 40, 4000).text
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        if !(c.kind()? is .Object) { return raw }
+        let e = c
+        if c.opt_field("error")? is .Some(inner) {
+            if inner.kind()? is .Str { return inner.as_str()? }
+            if inner.kind()? is .Object { e = inner }
+        }
+        let said = opt_text(e, "message")
+        if said.len() == 0 { said = opt_text(e, "detail") }
+        if said.len() == 0 { return raw }
+        // The setting it is about, which the sentence does not always name.
+        let about = opt_text(e, "param")
+        if about.len() == 0 || said.contains(about) { said } else { "$said ($about)" }
+    } catch { std.json.Bad { .. } => raw }
+}
+
+/// A request that got no answer, in plain words.
+pub fn no_answer(kind: http.RequestError) -> str {
+    match kind {
+        .Cancelled => STOPPED.clone()
+        .Connect(detail) => "No connection to $detail. Check the network and the server's address."
+        .Dns { host, .. } => "There is no address for $host. Check the network and the server's address."
+        .Timeout { .. } => "The server did not answer in time."
+        .Tls { detail, .. } => "No secure connection: $detail. Vein needs a server with TLS 1.3 and a certificate this system trusts."
+        .InvalidUrl(detail) => "The server's address is not valid: $detail"
+        .Transport(detail) | .BodyRead(detail) => "The connection broke: $detail."
+        _ => "The request failed: $kind."
+    }
+}
+
+/// What went wrong while a server handled a chat request. `status` is 0 for an error in the stream.
+pub fn chat_error(status: u16, body: str) -> ChatError {
+    let detail = server_words(body)
+    let overflow = is_overflow(status, body)
+    ChatError {
+        message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }
+        retry: !overflow && (status == 429 || status >= 500)
+        overflow
+    }
+}
+
+/// Codes that mean only one thing.
+const OVERFLOW_CODES: [str; 4] = ["context_length_exceeded", "exceed_context_size", "context_window_exceeded", "contextwindowexceeded"]
+const RATE_WORDS: [str; 9] = ["rate limit", "rate_limit", "ratelimit", "tokens per min", "per minute", "too many requests", "throttl", "quota", "usage_limit"]
+/// Phrases about the input alone.
+const INPUT_PHRASES: [str; 14] = [
+    "prompt is too long", "prompt too long", "prompt exceeds max", "input is too long", "input tokens exceed",
+    "input token count", "prompt token count", "maximum prompt length", "maximum allowed input length",
+    "range of input length", "exceeded model token limit", "reduce the length of the messages",
+    "request_too_large", "`inputs` tokens + `max_new_tokens`"
+]
+/// One of each of these two together.
+const CONTEXT_WORDS: [str; 6] = ["context length", "context window", "context size", "context limit", "context overflow", "context the overflows"]
+const EXCESS_WORDS: [str; 9] = ["exceed", "overflow", "longer than", "greater than", "too long", "too large", "maximum context length is", "not enough", "is full"]
+
+priv fn has_any(text: str, words: [str]) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+/// Whether an error says the conversation no longer fits. Servers share no code for this, so it
+/// goes by what they write. A limit on tokens per minute or on the reply's length is something
+/// else: a shorter conversation would not cure it.
+pub fn is_overflow(status: u16, body: str) -> bool {
+    if status == 401 || status == 403 || status == 429 { return false }
+    let text = std.text.ascii_lower_str(body)
+    if has_any(text, OVERFLOW_CODES) { return true }
+    if has_any(text, RATE_WORDS) { return false }
+    if status == 413 { return true }
+    let output = has_any(text, ["max_tokens", "max_completion_tokens", "max_output_tokens"])
+    if output && has_any(text, ["too large", "at most", "must "]) { return false }
+    has_any(text, INPUT_PHRASES) || (has_any(text, CONTEXT_WORDS) && has_any(text, EXCESS_WORDS))
+}
+
+const THINKING_WORDS: [str; 8] = [
+    "reasoning_effort", "reasoning.effort", "reasoning effort", "reasoning value", "reasoning is mandatory",
+    "think value", "thinking level", "does not support thinking"
+]
+
+/// Sent when there is no key: local servers take anything.
+pub const NO_KEY: str = "none"
+
+/// Says first, in Vein's own words, what the user can do about an error that has a remedy.
+pub fn with_advice(m: Model, e: ChatError) -> ChatError {
+    let advice = if e.overflow {
+        "The conversation is too long for this model. Shorten it with /compact, or start again with /new."
+    } else if !e.retry && has_any(std.text.ascii_lower_str(e.message), THINKING_WORDS) {
+        if m.thinking.len() > 0 { "The server did not accept the thinking level \"${m.thinking}\" for ${m.id}. Choose another with /thinking." } else { "The server wants another thinking level for ${m.id}. Choose one with /thinking." }
+    } else if m.plan.len() == 0 && m.key == NO_KEY && e.message.starts_with("HTTP 401") {
+        "The server wants an API key: set OPENAI_API_KEY. To use a ChatGPT plan instead, run vein --login, then vein --chatgpt."
+    } else { "" }
+    ChatError { message: if advice.len() > 0 { "$advice\n${e.message}" } else { e.message.clone() }, retry: e.retry, overflow: e.overflow }
+}
+
+/// Sends the conversation and streams the reply, calling `on_piece` with each piece as it comes. `extra`
+/// holds the specs of tools beside `TOOL_SPECS`.
+pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece -> ()) -> Reply
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    let r = Reply.new()
+    let plan = m.plan.len() > 0
+    let key = if plan { plan_token(m.plan)? } else { m.key.clone() }
+    let items = m.in_items()
+    let body = if items { plan_request_body(m, system, h, extra) } else { request_body(m, system, h, extra) }
+    try {
+        let req = http.ClientRequest.post("${m.base_url}/${if items { "responses" } else { "chat/completions" }}")
+            .with_bearer(key)?
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "text/event-stream")?
+            .with_bytes_body(body.into_vec())
+            .with_timeout(http.ClientTimeout { connect_ms: 15000, headers_ms: 300000, total_ms: 0, idle_ms: 300000 })
+        for (name, value) in thread_headers(m) { req = req.with_header(name, value)? }
+        // A call that got no answer is sent again anyway, so it can be when an idle connection was dead.
+        let s = Exchange.open(Reuse { line: m.line, again: true }, req, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+        defer Exchange.close(move s)
+        if !s.is_ok() {
+            let status = s.status()
+            let body = s.read_all_text() ?? ""
+            if plan { fail plan_error(status, body) }
+            fail chat_error(status, body)
+        }
+        let parser = http.SseParser.new()
+        let done = false
+        while s.next_sse(mut parser)? is .Some(ev) {
+            if items {
+                if r.take_plan(ev.data)? is .Some(piece) { on_piece(piece) }
+                if r.finish.len() > 0 {
+                    s.enough()
+                    break
+                }
+                continue
+            }
+            if ev.data == "[DONE]" {
+                done = true
+                s.enough()
+                break
+            }
+            if stream_error(ev.data)? is .Some(e) { fail ChatError { message: "The server reported: $e", overflow: is_overflow(0, ev.data) } }
+            let added = r.take(ev.data)?
+            if added.len() > 0 { on_piece(Piece.Text { delta: added }) }
+        }
+        if !done && r.finish.len() == 0 { fail ChatError { message: "The stream ended before the reply did.", retry: true } }
+    } catch {
+        ChatError { message, retry, overflow } => fail with_advice(m, ChatError { message, retry, overflow })
+        std.json.Bad { .. } => fail ChatError { message: "The server sent an event that is not valid JSON." }
+        http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind), retry: true }
+        http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind.", retry: true }
+        _ => fail ChatError { message: "The API key has characters a header can't hold." }
+    }
+    for i in 0..r.calls.len() {
+        if r.calls[i].id.len() == 0 { r.calls[i].id = "call_${h.wire.len()}_$i" }
+    }
+    r
+}
+
+/// The error a server put in the stream after it had already answered 200.
+pub fn stream_error(data: str) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let .Some(e) = c.opt_field("error")? else { return .None }
+    let raw = std.text.from_utf8_lossy(e.raw()?)
+    let text = raw.clone()
+    try {
+        if e.opt_str("message")? is .Some(m) { text = m }
+    } catch { std.json.Bad { .. } => {} }
+    .Some(text)
+}
+
+/// Asks the server which models it has: the quickest way to test an address and a key.
+pub fn list_models(m: Model) -> Vec<ModelInfo>
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { ChatError } {
+    let plan = m.plan.len() > 0
+    let key = if plan { plan_token(m.plan)? } else { m.key.clone() }
+    try {
+        let req = http.ClientRequest.get("${m.base_url}/models")
+            .with_bearer(key)?
+            .with_header("Accept", "application/json")?
+        // A call that got no answer is sent again anyway, so it can be when an idle connection was dead.
+        let s = Exchange.open(Reuse { line: m.line, again: true }, req, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+        defer Exchange.close(move s)
+        let body = s.read_all_text()?
+        if !s.is_ok() && plan { fail plan_error(s.status(), body) }
+        if !s.is_ok() { fail with_advice(m, chat_error(s.status(), body)) }
+        read_models(body, plan)?
+    } catch {
+        ChatError { message, retry, overflow } => fail ChatError { message, retry, overflow }
+        std.json.Bad { .. } => fail ChatError { message: "The model list is not in the OpenAI format." }
+        http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind) }
+        http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind." }
+        _ => fail ChatError { message: "The API key has characters a header can't hold." }
+    }
+}
+
+/// Reads a model list: `data` as OpenAI has it, `models` on a ChatGPT plan.
+pub fn read_models(body: str, plan: bool) -> Vec<ModelInfo> fails { std.json.Bad } {
+    let out: Vec<ModelInfo> = []
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let list = c.field(if plan { "models" } else { "data" })?
+    while list.next_elem()? is .Some(e) {
+        if plan && opt_text(e, "visibility") != "list" { continue }
+        out.push(ModelInfo { id: e.field(if plan { "slug" } else { "id" })?.as_str()?, window: window_of(e)?, efforts: efforts_of(e)? })
+    }
+    out
+}
+
+/// The context size under the name each server has for it. What a running model or OpenRouter's
+/// chosen provider allows comes before `context_length`, which can be what the model was trained for.
+priv fn window_of(e: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    for (parent, key) in [("top_provider", "context_length"), ("meta", "n_ctx")] {
+        if e.opt_field(parent)? is .Some(p) {
+            if p.kind()? is .Object {
+                let n = opt_number(p, key)
+                if n > 0 { return n }
+            }
+        }
+    }
+    for key in ["context_length", "max_model_len", "context_window"] {
+        let n = opt_number(e, key)
+        if n > 0 { return n }
+    }
+    0
+}
+
+/// The thinking levels a ChatGPT plan's list gives for a model, by the names in `THINKING`.
+priv fn efforts_of(e: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let given: Vec<str> = []
+    if e.opt_field("supported_reasoning_levels")? is .Some(found) {
+        if found.kind()? is .Array {
+            let list = found
+            while list.next_elem()? is .Some(level) {
+                given.push(if level.kind()? is .Object { opt_text(level, "effort") } else { level.as_str() ?? "" })
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for name in THINKING { if given.contains(effort_name(name)) { out.push(name.clone()) } }
+    out
+}
+
+/// OpenAI models by the most input they take, from the model pages at
+/// https://developers.openai.com/api/docs/models (December 2026). Where a page gives no such
+/// number it is the context window less the longest reply.
+const KNOWN_922K: [str; 14] = [
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+    "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4"
+]
+const KNOWN_272K: [str; 2] = ["gpt-5.4-mini", "gpt-5.2"]
+
+/// Tokens an OpenAI model takes in, for lists that do not say; 0 for a model not known here.
+/// A dated snapshot counts as its model.
+pub fn known_window(id: str) -> u64 {
+    let at = (try id.find("-20")).ok() ?? id.len()
+    let name = id[0..at]
+    for known in KNOWN_922K { if name == known { return 922000 } }
+    for known in KNOWN_272K { if name == known { return 272000 } }
+    0
+}

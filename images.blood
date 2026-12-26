@@ -1,0 +1,371 @@
+/// Pictures: telling them from other files, loading them, and taking one from the clipboard.
+namespace vein
+
+/// The largest picture sent to a model; the APIs refuse bigger requests.
+const MAX_PICTURE: u64 = 15728640
+
+/// The MIME type the first bytes show, for PNG, JPEG, GIF and WebP.
+pub fn image_kind(bytes: [u8]) -> Option<str> {
+    if has_bytes(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { return .Some("image/png") }
+    if has_bytes(bytes, [0xff, 0xd8, 0xff]) { return .Some("image/jpeg") }
+    if has_at(bytes, 0, "GIF87a") || has_at(bytes, 0, "GIF89a") { return .Some("image/gif") }
+    if has_at(bytes, 0, "RIFF") && has_at(bytes, 8, "WEBP") { return .Some("image/webp") }
+    .None
+}
+
+priv fn has_bytes(bytes: [u8], mark: [u8]) -> bool {
+    if bytes.len < mark.len { return false }
+    for i in 0..mark.len {
+        if bytes[i] != mark[i] { return false }
+    }
+    true
+}
+
+priv fn has_at(bytes: [u8], at: u64, mark: str) -> bool {
+    if bytes.len < at { return false }
+    let m = std.bytes.of_str(mark)
+    has_bytes(bytes[at..bytes.len], m.view_of())
+}
+
+/// Loads a picture; the failure is a sentence for the user.
+pub fn load_image(path: str) -> Image needs { std.sys.Fs } fails { ChatError } {
+    let raw = read_plain(path, MAX_READ)?
+    let .Some(image) = picture_of(raw.view_of(), path)? else {
+        fail ChatError { message: "$path is not a picture Vein can send. Use a PNG, JPEG, GIF or WebP file." }
+    }
+    image
+}
+
+/// The picture `raw` holds, or `.None` when it is something else.
+pub fn picture_of(raw: [u8], name: str) -> Option<Image> fails { ChatError } {
+    let .Some(mime) = image_kind(raw) else { return .None }
+    if raw.len > MAX_PICTURE { fail too_big(name) }
+    .Some(Image { mime, data: std.enc.base64_str(raw, .Standard), name: name.clone() })
+}
+
+priv fn too_big(name: str) -> ChatError {
+    ChatError { message: "The picture from $name is over ${MAX_PICTURE / 1048576} MB, more than models accept. Shrink it and try again." }
+}
+
+/// What reading a file may cost; a file beyond it is better read in parts by a command.
+const MAX_READ: u64 = 268435456
+
+/// The bytes of an ordinary file. Folders, pipes and devices are refused: reading one could fail
+/// with a riddle, wait forever or never end.
+pub fn read_plain(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { ChatError } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        check_plain(std.sys.Fs.stat_fd(fd)?, path, most)?
+        std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_fd(fd, most)?)
+    } catch {
+        std.sys.IoError { kind, .. } => fail ChatError { message: io_message(std.sys.IoError { kind, path: path.clone() }) }
+        ChatError { message, .. } => fail ChatError { message }
+    }
+}
+
+priv fn check_plain(st: std.sys.Stat, path: str, most: u64) fails { ChatError } {
+    if st.kind is .Dir { fail ChatError { message: "$path is a folder, not a file. List it with ls in bash." } }
+    if !(st.kind is .File) { fail ChatError { message: "$path is a pipe, a socket or a device, not a file with content to read." } }
+    if st.len > most { fail ChatError { message: "$path is over ${most / 1048576} MB, too big to open whole. Use bash to work on part of it." } }
+}
+
+/// What reaching the clipboard depends on. Read it before forking: a forked task has no `Env`.
+pub struct ClipHost {
+    pub wsl: bool = false
+    pub wayland: bool = false
+    pub x11: bool = false
+    pub mac: bool = false
+    /// The folders of `PATH`.
+    pub path: Vec<str> = []
+}
+
+pub fn ClipHost.read() -> ClipHost needs { std.sys.Env, std.sys.Fs } {
+    let version = std.text.ascii_lower_str(std.text.from_utf8_lossy(((try std.sys.Fs.read("/proc/version")).ok() ?? []).view_of()))
+    ClipHost {
+        wsl: is_set("WSL_DISTRO_NAME") || version.contains("microsoft")
+        wayland: is_set("WAYLAND_DISPLAY")
+        x11: is_set("DISPLAY")
+        mac: std.os.target() is .MacOs
+        path: (std.sys.Env.var("PATH") ?? "").split(":")
+    }
+}
+
+
+/// The picture on the clipboard, under WSL, Wayland, X11 or macOS. `.None` when it holds none.
+/// It takes up to about ten seconds, so call it from a task; cancelling the task stops it.
+pub fn clipboard_image(host: ClipHost) -> Option<Image> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ChatError } {
+    if host.wsl && find_program(host, "powershell.exe") is .Some(program) { return from_windows(program)? }
+    if host.mac && find_program(host, "osascript") is .Some(program) { return from_mac(program)? }
+    if host.wayland && find_program(host, "wl-paste") is .Some(program) {
+        return from_linux(program, ["--list-types"], ["--no-newline", "--type"])?
+    }
+    if host.x11 && find_program(host, "xclip") is .Some(program) {
+        return from_linux(program, ["-selection", "clipboard", "-o", "-t", "TARGETS"], ["-selection", "clipboard", "-o", "-t"])?
+    }
+    fail ChatError { message: no_tool(host) }
+}
+
+priv fn no_tool(host: ClipHost) -> str {
+    if host.wsl { return "Vein reads the Windows clipboard with powershell.exe, which was not found. Check that /mnt/c is mounted, or type the picture's path." }
+    if host.wayland { return "Install wl-clipboard to paste pictures (for example: sudo apt install wl-clipboard)." }
+    if host.x11 { return "Install xclip to paste pictures (for example: sudo apt install xclip)." }
+    "There is no clipboard here to take a picture from. Type the picture's path instead."
+}
+
+/// Where `name` is. WSL can be set up to leave the Windows folders out of `PATH`.
+priv fn find_program(host: ClipHost, name: str) -> Option<str> needs { std.sys.Fs } {
+    let places = host.path.clone()
+    if name == "powershell.exe" { places.push("/mnt/c/Windows/System32/WindowsPowerShell/v1.0") }
+    for dir in places {
+        let file = std.path.join(dir, name)
+        if dir.starts_with("/") && ((try std.sys.Fs.exists(file)).ok() ?? false) { return .Some(file) }
+    }
+    .None
+}
+
+/// Prints one `[vein:...]` answer: `none`, `big`, `clip::DATA`, `file:NAME:DATA` or
+/// `error:TEXT`, the last three in base64. That way neither the console's code page nor its line
+/// ends can harm it, and nothing goes through a file. It has no double quote, which PowerShell
+/// would take off a command line. Files copied in Explorer are read there too, as Windows can
+/// reach places that are not mounted here.
+const POWERSHELL: str = r"$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; $answer = 'none'; try { Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $image = [System.Windows.Forms.Clipboard]::GetImage(); if ($image) { $memory = New-Object System.IO.MemoryStream; $image.Save($memory, [System.Drawing.Imaging.ImageFormat]::Png); if ($memory.Length -gt 15728640) { $answer = 'big' } else { $answer = 'clip::' + [Convert]::ToBase64String($memory.ToArray()) } } else { foreach ($file in [System.Windows.Forms.Clipboard]::GetFileDropList()) { if ($file -match '\.(png|jpe?g|gif|webp)$') { if (([System.IO.FileInfo]$file).Length -gt 15728640) { $answer = 'big' } else { $answer = 'file:' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($file)) + ':' + [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($file)) }; break } } } } catch { $answer = 'error:' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($_.Exception.Message)) }; [Console]::Out.Write('[vein:' + $answer + ']')"
+
+priv fn from_windows(program: str) -> Option<Image> needs { std.sys.Process, std.sys.Clock } fails { ChatError } {
+    let ran = run_quietly(program, ["-NoProfile", "-NonInteractive", "-STA", "-Command", POWERSHELL.clone()])?
+    windows_answer(std.text.from_utf8_lossy(ran.out.view_of()))?
+}
+
+/// Reads what `POWERSHELL` printed, whatever a profile or a policy printed around it.
+priv fn windows_answer(printed: str) -> Option<Image> fails { ChatError } {
+    let text = printed.replace("\r", "").replace("\n", "")
+    let parts: Vec<str> = []
+    if text.split("[vein:").get_cloned(1) is .Some(rest) {
+        if rest.contains("]") { parts = rest.split("]")[0].split(":") }
+    }
+    if parts.len() == 0 { fail ChatError { message: "PowerShell gave no answer about the clipboard. Save the picture and type its path instead." } }
+    match parts[0] {
+        "none" => .None
+        "big" => fail too_big("clipboard")
+        "error" => fail ChatError { message: "Windows could not read the clipboard: ${clean(std.text.from_utf8_lossy(unbase64(parts, 1)?.view_of()))}" }
+        _ => {
+            let name = std.text.from_utf8_lossy(unbase64(parts, 1)?.view_of())
+            picture_of(unbase64(parts, 2)?.view_of(), if name.len() > 0 { name } else { "clipboard" })?
+        }
+    }
+}
+
+priv fn unbase64(parts: Vec<str>, at: u64) -> Vec<u8> fails { ChatError } {
+    let text = std.bytes.of_str(parts.get_cloned(at) ?? "")
+    try { std.enc.base64_decode_vec(text.view_of(), .Standard)? } catch {
+        _ => fail ChatError { message: "The picture from the Windows clipboard arrived damaged. Try again." }
+    }
+}
+
+/// `wl-paste` and `xclip` work alike: ask which types there are, then for one of them.
+priv fn from_linux(program: str, list: Vec<str>, get: Vec<str>) -> Option<Image> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ChatError } {
+    let types = run_quietly(program, list)?
+    if !types.ok {
+        // Both also fail this way when nothing at all was copied.
+        for empty in ["Nothing is copied", "No selection", "not available"] {
+            if types.err.contains(empty) { return .None }
+        }
+        fail ChatError { message: "The clipboard could not be read: ${clean(types.err.trim())}" }
+    }
+    let offered = std.text.from_utf8_lossy(types.out.view_of()).lines()
+    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        if !offered.contains(mime) { continue }
+        let args = get.clone()
+        args.push(mime.clone())
+        let ran = run_quietly(program, args)?
+        return if ran.ok { picture_of(ran.out.view_of(), "clipboard")? } else { .None }
+    }
+    if !offered.contains("text/uri-list") { return .None }
+    let args = get.clone()
+    args.push("text/uri-list")
+    copied_file(std.text.from_utf8_lossy(run_quietly(program, args)?.out.view_of()))?
+}
+
+/// The first picture among files copied in a file manager.
+priv fn copied_file(list: str) -> Option<Image> needs { std.sys.Fs } fails { ChatError } {
+    match dropped_paths(list).get_cloned(0) {
+        .Some(path) => .Some(load_image(path)?)
+        .None => .None
+    }
+}
+
+/// A file copied in Finder also puts its icon there, so files are looked at first.
+priv fn from_mac(program: str) -> Option<Image> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ChatError } {
+    let file = run_quietly(program, ["-e", "POSIX path of (the clipboard as «class furl»)"])?
+    if file.ok {
+        let path = std.text.from_utf8_lossy(file.out.view_of()).trim()
+        if has_picture_name(path) && ((try std.sys.Fs.exists(path)).ok() ?? false) { return .Some(load_image(path)?) }
+    }
+    let ran = run_quietly(program, ["-e", "the clipboard as «class PNGf»"])?
+    if !ran.ok { return .None }
+    // It prints «data PNGf89504E47...».
+    let text = std.text.from_utf8_lossy(ran.out.view_of())
+    let .Some(tail) = text.split("PNGf").get_cloned(1) else { return .None }
+    let raw = try { std.enc.hex_decode_vec(tail.split("»")[0])? } catch { _ => { return .None } }
+    picture_of(raw.view_of(), "clipboard")?
+}
+
+priv struct Ran {
+    ok: bool
+    out: std.bytes.Bytes
+    err: str
+}
+
+/// Time a clipboard program gets. PowerShell alone can need a few seconds the first time.
+const CLIP_NS: u64 = 10000000000
+
+/// Runs a clipboard program with no terminal, so it cannot disturb the screen.
+priv fn run_quietly(program: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Clock } fails { ChatError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        e => fail ChatError { message: "The clipboard could not be read: ${io_message(e)}" }
+    }
+    let start = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let open = true
+    let why = ""
+    let status: Option<std.sys.Exit> = .None
+    while status.is_none() && why.len() == 0 {
+        if open {
+            match try child.read_stdout_within(mut out, 50000000) {
+                .Ok(n) => { open = n > 0 }
+                .Err(e) => { open = e.kind is .TimedOut || std.tasks.scope_cancelled() }
+            }
+        } else {
+            status = child.wait_within(50000000) ?? .None
+        }
+        if std.tasks.scope_cancelled() {
+            why = STOPPED.clone()
+        } else if status.is_none() && std.sys.Clock.now() - start > CLIP_NS {
+            why = "The clipboard did not answer within ${CLIP_NS / 1000000000} seconds. Try again, or type the picture's path."
+        } else if out.len() > 3 * MAX_PICTURE {
+            why = too_big("clipboard").message
+        }
+    }
+    let err = std.bytes.Bytes.new()
+    while why.len() == 0 && ((try child.read_stderr_within(mut err, 0)).ok() ?? 0) > 0 {}
+    std.sys.IoChild.abort(move child)
+    if why.len() > 0 { fail ChatError { message: why } }
+    Ran { ok: status == .Some(std.sys.Exit.Code(0)), out, err: std.text.from_utf8_lossy(err.view_of()) }
+}
+
+/// Paths of pictures in a paste or a drop: quoted, escaped, `file://`, or a Windows path under WSL.
+/// Empty when the text holds anything else. The files need not exist, so check before using them.
+pub fn dropped_paths(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len() > 65536 { return out }
+    for line in text.lines() {
+        if line.trim().len() == 0 { continue }
+        let found = paths_in(line.trim())
+        if found.len() == 0 { return [] }
+        for path in found { out.push(path.clone()) }
+    }
+    out
+}
+
+/// The paths a line consists of. Spaces part them, unless only the whole line makes a path.
+priv fn paths_in(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let words = split_words(line)
+    for word in words {
+        if picture_path(word) is .Some(path) { out.push(path) }
+    }
+    if out.len() > 0 && out.len() == words.len() { return out }
+    match picture_path(line) {
+        .Some(path) => [path]
+        .None => []
+    }
+}
+
+/// Splits as a shell would, but leaves the backslashes of a Windows path alone. Nothing when a
+/// quote stays open.
+priv fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let windows = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if word.len() == 0 && b != '\'' && b != '"' { windows = is_windows(line[i..line.len()]) }
+        if quote == 0 && (b == ' ' || b == '\t') {
+            if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word.clear()
+            started = false
+        } else {
+            started = true
+            if quote == 0 && (b == '"' || (b == '\'' && (!windows || word.len() == 0))) {
+                quote = b
+            } else if quote != 0 && b == quote {
+                quote = 0
+            } else if b == '\\' && !windows && quote != '\'' && i + 1 < line.len() {
+                i += 1
+                word.push_byte(line.byte(i))
+            } else {
+                word.push_byte(b)
+            }
+        }
+        i += 1
+    }
+    if quote != 0 { return [] }
+    if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// Whether `s` starts like `C:\`, `C:/` or `\\server`.
+priv fn is_windows(s: str) -> bool {
+    if s.starts_with("\\\\") { return true }
+    s.len() > 2 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' && (s.byte(2) == '\\' || s.byte(2) == '/')
+}
+
+/// The path here for a word that names a picture by its full path.
+priv fn picture_path(word: str) -> Option<str> {
+    let path = word.clone()
+    if word.starts_with("file://") {
+        path = ""
+        try { std.enc.push_percent_decode(mut path, word[7..word.len()])? } catch { _ => { return .None } }
+        if path.starts_with("localhost/") { path = path[9..path.len()].clone() }
+        if path.starts_with("/") && is_windows(path[1..path.len()]) { path = path[1..path.len()].clone() }
+        if path.starts_with("wsl") { path = "//$path" }
+    }
+    if is_windows(path) || path.starts_with("//wsl") {
+        let .Some(here) = from_windows_path(path) else { return .None }
+        path = here
+    }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 { return .None }
+    }
+    if path.starts_with("/") && has_picture_name(path) { .Some(path) } else { .None }
+}
+
+/// `C:\a\b` is `/mnt/c/a/b`, and `\\wsl.localhost\Ubuntu\a` is `/a`. Other shares are not mounted.
+priv fn from_windows_path(path: str) -> Option<str> {
+    let p = path.replace("\\", "/")
+    if p.starts_with("//") {
+        let parts = p.split("/")
+        let server = std.text.ascii_lower_str(parts[2])
+        if (server != "wsl.localhost" && server != "wsl$") || parts.len() < 5 { return .None }
+        return .Some("/${std.text.join(parts.slice(4, parts.len()), "/")}")
+    }
+    // No Windows name has a colon, so another one means this is not one path.
+    let rest = p[2..p.len()].clone()
+    if rest.contains(":") { return .None }
+    let drive = std.text.ascii_lower_str(p[0..1].clone())
+    .Some("/mnt/$drive$rest")
+}
+
+priv fn has_picture_name(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp"] {
+        if low.ends_with(end) && !low.ends_with("/$end") { return true }
+    }
+    false
+}

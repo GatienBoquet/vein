@@ -1,0 +1,155 @@
+namespace vein
+
+test "a session comes back the way it was saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = session_dir("/cfg", "/home/me")
+        let s = Session.create(dir, "/home/me")?
+        s.save(text_message("user", "hi").view_of())?
+        s.save(text_message("user", "x\ny").view_of())?
+        let h = History.new()
+        assert Session.latest(dir, mut h)? is .Some(_)
+        let want = History.new()
+        want.add(text_message("user", "hi").view_of())
+        want.add(text_message("user", "x\ny").view_of())
+        assert h.wire.to_str()? == want.wire.to_str()?
+    }
+}
+
+test "calls without results are left out when a session comes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        s.save(text_message("user", "hi").view_of())?
+        let r = Reply.new()
+        r.calls.push(ToolCall { id: "c", name: "bash", args: std.bytes.Bytes.new() })
+        s.save(reply_message(r).view_of())?
+        let h = History.new()
+        let _ = Session.latest("/s", mut h)?
+        assert h.wire.to_str()? == text_message("user", "hi").to_str()?
+        s.save(tool_message("c", "ok").view_of())?
+        let full = History.new()
+        let _ = Session.latest("/s", mut full)?
+        assert full.wire.to_str()?.contains("tool_calls")
+    }
+}
+
+priv fn told(path: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    replay(path) { e =>
+        match e {
+            .User { text, images } => out.push("U$images:$text|")
+            .Text(delta) => out.push("T:$delta|")
+            .ToolStart { name, .. } => out.push("C:$name|")
+            .ToolEnd { text, .. } => out.push("R:$text|")
+            .Compacted { summary, before, after } => out.push("S:$summary:$before:$after|")
+            _ => {}
+        }
+    }
+    out
+}
+
+test "a shortened conversation comes back short but is replayed in full" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        let h = History.new()
+        let r = Reply.new()
+        r.calls.push(ToolCall { id: "c", name: "bash", args: std.bytes.Bytes.new() })
+        for m in [text_message("user", "one"), text_message("assistant", "two"), text_message("user", "three"), reply_message(r), tool_message("c", "ok")] {
+            h.add_as(s.next_id(), m.view_of())
+            s.save(m.view_of())?
+        }
+        s.save_compaction("notes", h.id_at(3), 900, 90)?
+        h = h.shortened(3, "notes")
+        let more = text_message("user", "four")
+        h.add_as(s.next_id(), more.view_of())
+        s.save(more.view_of())?
+        let back = History.new()
+        let again = Session.open(s.path, mut back)?
+        assert back.wire.to_str()? == h.wire.to_str()? && back.cache_key() == h.cache_key()
+        assert back.summary == "notes" && again.next_id() == s.next_id()
+        assert told(s.path) == "U0:one|T:two|U0:three|C:bash|R:ok|S:notes:900:90|U0:four|"
+
+        // Once more, this time from the reopened session and with nothing kept.
+        again.save_compaction("newer", "", 95, 9)?
+        let last = History.new()
+        let _ = Session.open(s.path, mut last)?
+        assert last.wire.to_str()? == summary_message("newer").to_str()?
+    }
+}
+
+test "a turn of the Responses API is kept whole after a compaction" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        s.save(text_message("user", "one").view_of())?
+        let r = Reply.new()
+        r.items.add(b"{\"type\":\"reasoning\",\"encrypted_content\":\"e\"}")
+        r.items.add(b"{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"read\",\"arguments\":\"{}\"}")
+        r.calls.push(ToolCall { id: "c", name: "read", args: std.bytes.Bytes.new() })
+        let kept = s.next_id()
+        s.save(turn_entry(r).view_of())?
+        s.save(plan_tool_message("c", "ok").view_of())?
+        s.save_compaction("notes", kept, 9, 5)?
+        let h = History.new()
+        let _ = Session.open(s.path, mut h)?
+        let want = History.new()
+        want.add(summary_message("notes").view_of())
+        want.add(r.items.wire.view_of())
+        want.add(plan_tool_message("c", "ok").view_of())
+        assert h.wire.to_str()? == want.wire.to_str()?
+    }
+}
+
+test "files from before compaction existed still open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.write_text("/old.jsonl", """
+        {"type":"session","version":1,"id":"x","timestamp":"t","cwd":"/"}
+        {"type":"message","id":"m1","parentId":null,"timestamp":"t","message":{"role":"user","content":"hi"}}
+        {"type":"message","id":"m2","parentId":"m1","timestamp":"t","message":{"role":"assistant","content":"hello"}}
+        {"type":"mess
+        """)?
+        let h = History.new()
+        let s = Session.open("/old.jsonl", mut h)?
+        assert s.id == "x" && s.name == "" && s.next_id() == "m3" && h.len() == 2
+        s.save(text_message("user", "more").view_of())?
+        let again = History.new()
+        let _ = Session.open("/old.jsonl", mut again)?
+        assert again.len() == 3
+    }
+}
+
+test "messages with pictures are told in both forms, a tool's pictures not at all" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        s.save(b"{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:x\"}}]}")?
+        s.save(b"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:x\"}}]}")?
+        s.save(b"{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"look\"},{\"type\":\"input_image\",\"image_url\":\"data:x\"},{\"type\":\"input_image\",\"image_url\":\"data:x\"}]}")?
+        s.save(std.bytes.of_str(r#"{"role":"user","content":[{"type":"text","text":"NOTE"},{"type":"image_url","image_url":{"url":"data:x"}}]}"#.replace("NOTE", TOOL_PICTURES)))?
+        assert told(s.path) == "U1:|U1:see|U2:look|"
+        assert past_sessions("/s", 5)[0].title == "[Picture]"
+    }
+}
+
+test "a name stands in for the first prompt" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        assert past_sessions("/s", 5).len() == 0
+        s.save(text_message("user", "fix the\nparser").view_of())?
+        assert past_sessions("/s", 5)[0].title == "fix the parser"
+        s.rename(" Parser \"work\" ")?
+        assert s.name == "Parser \"work\"" && past_sessions("/s", 5)[0].title == s.name
+        s.save(text_message("user", "on").view_of())?
+        let h = History.new()
+        let again = Session.open(s.path, mut h)?
+        assert again.name == s.name && h.len() == 2 && again.next_id() == s.next_id()
+        again.rename("")?
+        assert past_sessions("/s", 5)[0].title == "fix the parser"
+    }
+}
+
+test "a session that starts with a command is titled by it, and dated in local time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        s.save(text_message("user", "I ran this command myself:\n\nls\n\nIt printed:\n\nx").view_of())?
+        let past = past_sessions("/s", 5)
+        assert past[0].title == "!ls" && past[0].when.len() == 16 && past[0].when.byte(10) == ' '
+    }
+}

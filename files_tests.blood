@@ -1,0 +1,288 @@
+namespace vein
+
+/// Runs a script in a folder of its own, away from the user's git settings, and lists `sub` in it.
+priv fn listed(script: str, sub: str, most: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("vein-files")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = t.path().clone()
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", "set -e; cd \"$$1\"; export HOME=\"$$1/.home\" GIT_CONFIG_NOSYSTEM=1; git() { command git -c user.name=t -c user.email=t@example.com -c init.defaultBranch=main \"$$@\"; }; $script", "sh", dir.clone()]
+    let done = std.sys.Process.run_status(cmd)?
+    assert done.status is .Code(0)
+    list_files(if sub.len() > 0 { std.path.join(dir, sub) } else { dir }, most)
+}
+
+priv fn sorted(v: Vec<str>) -> Vec<str> {
+    let out = v.clone()
+    out.sort()
+    out
+}
+
+test "a repository lists tracked and new files, with their folders" {
+    provide { std.sys.Host } {
+        let got = listed("git init -q .; mkdir -p src/ui logs; touch src/a.blood src/ui/b.blood gone keep.log; git add -A; git commit -qm x; rm gone; echo '*.log' > .gitignore; touch 'my new file' logs/x.log logs/é.txt", "", 100)?
+        assert sorted(got) == [".gitignore", "keep.log", "logs/", "logs/é.txt", "my new file", "src/", "src/a.blood", "src/ui/", "src/ui/b.blood"]
+        for i in 0..got.len() {
+            if got[i] == "src/ui/b.blood" { assert got.slice(0, i).contains("src/ui/") && got.slice(0, i).contains("src/") }
+        }
+    }
+}
+
+test "odd names do not break a repository's list" {
+    provide { std.sys.Host } {
+        let script = "git init -q .; touch $$'new\\nline' $$'tab\\there' $$'esc\\e[31m' $$'bad\\xff' 'a \"b\" c' -- -dash; git add -A; touch $$'new\\nline2' 'two  spaces' '? x'"
+        assert sorted(listed(script, "", 100)?) == ["-dash", "? x", "a \"b\" c", "two  spaces"]
+        assert sorted(listed("touch $$'new\\nline' $$'c1\\xc2\\x85' 'ok é'", "", 100)?) == ["ok é"]
+    }
+}
+
+test "a folder inside a repository is listed from there" {
+    provide { std.sys.Host } {
+        let script = "git init -q .; mkdir -p in/deep out ign/sub; touch in/deep/a out/b ign/sub/c; echo ign > .gitignore; git add -A; git commit -qm x"
+        assert listed(script, "in", 100)? == ["deep/", "deep/a"]
+        assert listed(script, "ign", 100)? == ["sub/", "sub/c"]
+    }
+}
+
+test "conflicts, submodules, nested repositories and links" {
+    provide { std.sys.Host } {
+        let conflict = "git init -q .; echo 1 > f; git add f; git commit -qm x; git checkout -qb o; echo 2 > f; git commit -qam x; git checkout -q main; echo 3 > f; git commit -qam x; git merge -q o >/dev/null 2>&1 || true"
+        assert listed(conflict, "", 100)? == ["f"]
+        let nested = "git init -q .; git init -q sub; git -C sub commit -q --allow-empty -m x; git add sub 2>/dev/null; git init -q other; touch other/x; mkdir real; touch real/r; ln -s real link; ln -s . loop; mkfifo pipe"
+        assert sorted(listed(nested, "", 100)?) == ["link", "loop", "other/", "real/", "real/r", "sub/"]
+    }
+}
+
+test "a repository cannot start a program through the listing" {
+    provide { std.sys.Host } {
+        let script = "git init -q .; touch a; git add a; printf '#!/bin/sh\\ntouch \"$$PWD/ran\"\\n' > mon; chmod +x mon; git config core.fsmonitor \"$$PWD/mon\""
+        assert sorted(listed(script, "", 100)?) == ["a", "mon"]
+    }
+}
+
+test "without git the tree is walked, nearest first" {
+    provide { std.sys.Host } {
+        let script = "mkdir -p a/deep node_modules/x b; touch a/deep/f a/y.log a/keep.log b/z.log top node_modules/x/i a/deep/only; printf '*.log\\n/b/none\\ndeep/only\\n' > .gitignore; printf '!keep.log\\n/deep/only\\n' > a/.gitignore; ln -s . loop; mkfifo pipe; touch $$'bad\\nname'"
+        assert listed(script, "", 100)? == [".gitignore", "a/", "b/", "loop", "top", "a/.gitignore", "a/deep/", "a/keep.log", "a/deep/f"]
+        assert listed(script, "", 3)? == [".gitignore", "a/", "b/"]
+        assert listed("mkdir e", "e", 100)?.len() == 0
+        assert listed("true", "none", 100)?.len() == 0
+    }
+}
+
+test "the list stops at the limit" {
+    provide { std.sys.Host } {
+        let script = "git init -q .; mkdir d; for i in $$(seq 300); do touch d/$$i; done; git add -A"
+        assert listed(script, "", 50)?.len() == 50
+        assert listed(script, "", 301)?.len() == 301
+        assert listed(script, "", 0)?.len() == 0
+    }
+}
+
+test "a git that hangs or is missing does not hold up the list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("vein-files")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text(std.path.join(t.path(), "f"), "")?
+        let start = std.sys.Clock.now()
+        let out = git_files(t.path(), [], 10, start)
+        assert out.late && out.files.len() == 0 && std.sys.Clock.now() - start < 500000000
+        provide { std.sys.Process.Test } { assert list_files(t.path(), 10) == ["f"] }
+    }
+}
+
+/// The token at the `|` in `s`, as `start-end query`, with `@` in front when it has one.
+priv fn tok(s: str, tab: bool) -> str {
+    let caret = (try s.find("|")).ok() ?? 0
+    match token_at(s.replace("|", ""), caret, tab) {
+        .Some(t) => "${t.start}-${t.end} ${if t.at_sign { "@" } else { "" }}${t.query}"
+        .None => "none"
+    }
+}
+
+test "an @ starts a token only where a word starts" {
+    assert tok("@|", false) == "0-1 @"
+    assert tok("see @src/ma|", false) == "4-11 @src/ma"
+    assert tok("a\n@x|", false) == "2-4 @x"
+    assert tok("(@x|)", false) == "1-3 @x" && tok("`@x|`", false) == "1-3 @x" && tok("f(@x|", false) == "2-4 @x"
+    assert tok("« @é|", false) == "3-6 @é" && tok("«\u{a0}@é|", false) == "4-7 @é" && tok("“@x|", false) == "3-5 @x"
+    assert tok("me@example.com|", false) == "none" && tok("me@example.com|", true) == "0-14 me@example.com"
+    assert tok("|@x", false) == "none" && tok("@x |", false) == "none" && tok("|", true) == "none"
+    assert tok("@app/(g)/@slot/p|", false) == "0-16 @app/(g)/@slot/p"
+    assert tok("@src|/main", false) == "0-4 @src"
+    assert token_at("é", 1, true) is .None && token_at("a", 9, true) is .None
+}
+
+test "Tab takes the word before the caret" {
+    assert tok("cat src/m|", true) == "4-9 src/m"
+    assert tok("cat ~/D|", true) == "4-7 ~/D"
+    assert tok("(../x|)", true) == "1-5 ../x"
+    assert tok("cat |", true) == "none" && tok("cat src|", false) == "none"
+    assert tok("don't src|", true) == "6-9 src"
+}
+
+test "quotes hold paths with spaces" {
+    assert tok("see @\"my dir/f|\" now", false) == "4-15 @my dir/f"
+    assert tok("see @\"my dir/f| now", false) == "4-14 @my dir/f"
+    assert tok("see @\"my dir\"|", false) == "none"
+    assert tok("say \"hi there\" @x|", false) == "15-17 @x"
+    assert tok("cat \"my f|", true) == "4-9 my f"
+    assert tok("\"open\nsrc|", true) == "6-9 src"
+}
+
+/// Chooses `path` for the token at the `|` and shows the caret as `|` again.
+priv fn pick(s: str, path: str) -> str {
+    let caret = (try s.find("|")).ok() ?? 0
+    let text = s.replace("|", "")
+    let .Some(t) = token_at(text, caret, true) else { return "none" }
+    let (done, at) = complete(text, t, path)
+    "${done[0..at]}|${done[at..done.len()]}"
+}
+
+test "a chosen file loses its @, a chosen folder is searched on" {
+    assert pick("see @ma|", "src/main.blood") == "see src/main.blood |"
+    assert pick("see @ma| now", "main.blood") == "see main.blood |now"
+    assert pick("see @ma|\nnow", "main.blood") == "see main.blood|\nnow"
+    assert pick("(@ma|)", "main.blood") == "(main.blood|)"
+    assert pick("@ma|é", "main.blood") == "main.blood |é"
+    assert pick("see @sr|", "src/") == "see @src/|"
+    assert pick("see @my|", "my file") == "see \"my file\" |"
+    assert pick("see @my|", "my dir/") == "see @\"my dir/|\""
+    assert pick("see @\"my dir/|\"", "my dir/a") == "see \"my dir/a\" |"
+    assert pick("see @\"my dir/|\"", "my dir/in/") == "see @\"my dir/in/|\""
+    assert pick("@x|", "a \"b\" c") == "'a \"b\" c' |"
+    assert pick("@x|", "a \"b\"/c d/") == "@'a \"b\"/c d/|'" && pick("@'a \"b\"/c d/|'", "e") == "\"e\" |"
+    assert pick("cat sr|", "src/") == "cat src/|" && pick("cat src/|", "src/a") == "cat src/a |"
+}
+
+test "matches in the name come first, then short paths" {
+    let files: Vec<str> = ["main/other.txt", "src/", "src/domain.blood", "src/main_tests.blood", "src/main.blood", "docs/", "docs/deep/main.md", "README.md", "é/Été.txt"]
+    assert match_files(files, "main", 9) == ["src/main.blood", "docs/deep/main.md", "src/main_tests.blood", "src/domain.blood", "main/other.txt"]
+    assert match_files(files, "main", 2) == ["src/main.blood", "docs/deep/main.md"]
+    assert match_files(files, "readme", 9) == ["README.md"] && match_files(files, "Readme", 9).len() == 0
+    assert match_files(files, "README", 9) == ["README.md"]
+    assert match_files(files, "smb", 1) == ["src/main.blood"]
+    assert match_files(files, "été", 9) == ["é/Été.txt"]
+    assert match_files(files, "zzz", 9).len() == 0 && match_files(files, "main", 0).len() == 0 && match_files([], "", 5).len() == 0
+}
+
+test "a slash narrows by folder, and an empty query goes from the top" {
+    let files: Vec<str> = ["lib/src/ui/a.blood", "src/ui/deep/a.blood", "src/", "src/ui/", "src/ui/a.blood", "src/ui/b.blood", "src/a.blood", "z", "lib/"]
+    assert match_files(files, "src/ui/", 9) == ["src/ui/a.blood", "src/ui/b.blood", "src/ui/deep/a.blood", "lib/src/ui/a.blood"]
+    assert match_files(files, "src/ui/a", 2) == ["src/ui/a.blood", "src/ui/deep/a.blood"]
+    assert match_files(files, "./SRC/", 9).len() == 0 && match_files(files, "./src/", 2) == ["src/a.blood", "src/ui/"]
+    assert match_files(files, "l/ui/a", 9) == ["lib/src/ui/a.blood"]
+    assert match_files(files, "", 4) == ["lib/", "src/", "z", "src/a.blood"]
+}
+
+test "one folder is listed for paths that lead elsewhere" {
+    provide { std.sys.MemFs } {
+        for p in ["/home/me/Documents/a", "/home/me/.ssh/k", "/w/src/main", "/w/scripts/x", "/w/Makefile", "/w/two words/x"] {
+            std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+            std.sys.write_text(p, "")?
+        }
+        std.sys.Fs.symlink("/home/me", "/w/link")?
+        let at = "/w/src"
+        assert list_dir_matches(at, "/home/me", "~/d", 9) == ["~/Documents/"]
+        assert list_dir_matches(at, "/home/me", "~/", 9) == ["~/Documents/"]
+        assert list_dir_matches(at, "/home/me", "~/.", 9) == ["~/.ssh/"]
+        assert list_dir_matches(at, "/home/me", "~", 9) == ["~/"] && list_dir_matches(at, "/home/me", "..", 9) == ["../"]
+        assert list_dir_matches(at, "/home/me", "../s", 9) == ["../src/", "../scripts/"]
+        assert list_dir_matches(at, "/home/me", "../sp", 9) == ["../scripts/"]
+        assert list_dir_matches(at, "/home/me", "../li", 9) == ["../link/"]
+        assert list_dir_matches(at, "/home/me", "/w/m", 9) == ["/w/Makefile"] && list_dir_matches(at, "/home/me", "/w/m", 0).len() == 0
+        assert list_dir_matches("/w", "/home/me", "./tw", 9) == ["./two words/"] && list_dir_matches("/w", "/home/me", "src/ma", 9) == ["src/main"]
+        assert list_dir_matches(at, "/home/me", "/none/x", 9).len() == 0
+    }
+    assert leads_outside("~/x") && leads_outside("../") && leads_outside("/") && !leads_outside("src/x") && !leads_outside("..x")
+}
+
+test "a special file named .gitignore does not block the walk" {
+    provide { std.sys.Host } { assert listed("mkfifo .gitignore; touch a", "", 9)? == ["a"] }
+}
+
+/// As `listed`, but what the index alone says.
+priv fn listed_from_index(script: str, sub: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("vein-files")?
+    defer std.r#test.TempDir.close_quiet(move t)
+    let dir = t.path().clone()
+    let cmd = std.sys.command("bash")
+    cmd.args = ["-c", "set -e; cd \"$$1\"; export HOME=\"$$1/.home\" GIT_CONFIG_NOSYSTEM=1; git() { command git -c user.name=t -c user.email=t@example.com -c init.defaultBranch=main \"$$@\"; }; $script", "sh", dir.clone()]
+    let done = std.sys.Process.run_status(cmd)?
+    assert done.status is .Code(0)
+    indexed_files(if sub.len() > 0 { std.path.join(dir, sub) } else { dir }, 100)
+}
+
+test "the index is read without git, whatever its version" {
+    provide { std.sys.Host } {
+        let fill = "git init -q .; mkdir -p src/ui out; touch src/a.blood src/ui/b.blood src/ui/bc.blood src/ui.md out/é z $$'bad\\nname' new; git add src out z bad*; rm new"
+        let all: Vec<str> = ["out/", "out/é", "src/", "src/a.blood", "src/ui.md", "src/ui/", "src/ui/b.blood", "src/ui/bc.blood", "z"]
+        for v in ["2", "3", "4"] {
+            assert listed_from_index("$fill; git update-index --index-version $v", "")? == all
+            assert listed_from_index("$fill; touch n; git add -N n; git update-index --index-version $v", "src/ui")? == ["b.blood", "bc.blood"]
+        }
+        assert listed_from_index("$fill; git commit -qm x; git worktree add -q wt", "wt/src")? == ["a.blood", "ui.md", "ui/", "ui/b.blood", "ui/bc.blood"]
+        assert listed_from_index("git init -q .; git init -q sub; git -C sub commit -q --allow-empty -m x; git add sub 2>/dev/null", "")? == ["sub/"]
+    }
+}
+
+test "an index that is not understood gives no list" {
+    provide { std.sys.Host } {
+        let fill = "git init -q .; touch a b; git add a b"
+        assert listed_from_index(fill, "")? == ["a", "b"]
+        assert listed_from_index("$fill; git update-index --split-index", "")?.len() == 0
+        assert listed_from_index("git init -q --object-format=sha256 .; touch a b; git add a b", "")?.len() == 0
+        assert listed_from_index("$fill; truncate -s 100 .git/index", "")?.len() == 0
+        assert listed_from_index("$fill; rm .git/index; mkfifo .git/index", "")?.len() == 0
+        assert listed_from_index("touch a", "")?.len() == 0
+    }
+}
+
+test "a broken index is refused wherever it breaks" {
+    let good = std.bytes.Bytes.new()
+    good.push_str("DIRC")
+    good.push_u32_be(4)
+    good.push_u32_be(2)
+    for (cut, rest, len) in [(0u8, "src/a", 5u16), (1u8, "b", 5u16)] {
+        for _ in 0..24 { good.push_byte(0) }
+        good.push_u32_be(0o100644)
+        for _ in 0..32 { good.push_byte(0) }
+        good.push_u16_be(len)
+        good.push_byte(cut)
+        good.push_str(rest)
+        good.push_byte(0)
+    }
+    good.push_str("TREE")
+    good.push_u32_be(0)
+    for _ in 0..20 { good.push_byte(0) }
+    let list = read_index(good.view_of(), "", 9)
+    assert list is .Some(_)
+    if list is .Some(l) { assert l.files == ["src/a", "src/b"] }
+    for i in 0..good.len() {
+        // Whatever a byte turns into, reading ends, and inside the file.
+        for v in [0u8, 1u8, 127u8, 255u8] {
+            let bad = good.view_of().to_vec()
+            bad[i] = v
+            let _ = read_index(bad, "src/", 9)
+        }
+        let _ = read_index(good.view_of()[0..i], "", 9)
+    }
+}
+
+test "leaving out what cannot win changes no result" {
+    let parts: Vec<str> = ["src", "main", "Main", "ui", "é", "ſk", "a.b", ".x", "test_main", "K", "README", "s", "m1", "x y"]
+    let files: Vec<str> = []
+    for a in parts { for b in parts { for c in ["", "/", ".md", "/main.rs", "/src/ui.md"] { files.push("$a/$b$c") } } }
+    files.append_cloned(parts)
+    let x = FileIndex.of(files)
+    for q in ["", "s", "m", "main", "Main", "MAIN", "k", "sk", "É", "é", "K", ".", "./", "./s", "src/", "src/m", "s/m", "s/u/m", "a.b/", "x y", "main.rs", "README", "readme", "main/src/ui", "é/", "é/m", "ẞ", "zz", ".//m", "1"] {
+        // With room for all, only letters that are missing leave a path out early.
+        let all = x.find(q, files.len() + 1)
+        for most in [1u64, 7u64, 50u64] { assert x.find(q, most) == all.slice(0, std.num.min(most, all.len())) }
+        if q.contains("/") { continue }
+        let m = fuzzy.Matcher.new(if std.text.lower(q) != q { .Sensitive } else { .Insensitive })
+        let fits: u64 = 0
+        for f in files { if m.score_only(q, if f.ends_with("/") { f[0..f.len() - 1] } else { f }).is_some() { fits += 1 } }
+        assert all.len() == fits
+    }
+}
