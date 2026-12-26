@@ -10,7 +10,7 @@ Vein is a minimal coding agent for the terminal. It is the core of [pi](https://
 
 | | Vein | pi 1.12.0 | |
 |---|---|---|---|
-| Start (`--help`) | 2.5 ms | 248 ms | 99× |
+| Start (`--help`) | 2.5 ms | 248 ms | 98× |
 | Read a file | 3.6 ms | 322 ms | 90× |
 | Edit a file | 4.5 ms | 335 ms | 75× |
 | Search 300 files | 8.0 ms | 329 ms | 41× |
