@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_proxy(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: proxy_dispatch })
+    let m = rt.add_mod(NativeMod.Proxy)
     let ctor = rt.new_ctor(m, 0, "Proxy", 2, UNDEFINED)
     rt.unlazy(ctor.ix())
     rt.define_global("Proxy", ctor)

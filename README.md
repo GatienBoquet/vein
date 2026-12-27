@@ -40,6 +40,8 @@ One answer, for scripts: `vein -p --model MODEL "fix the failing test"`.
 
 - **Four tools:** read, edit, write and bash. Every change is shown as a diff.
 - **Codemode:** for a step that takes many calls, the model writes one script that makes them, side by side where that helps, and gets back only what the script prints. The scripts run on a JavaScript engine written in Blood, in a package the compiler lets touch nothing but Vein's own tools.
+- **Subagents:** independent parts of a job run side by side, each in a conversation of its own, and only their reports come back.
+- **Extensions:** a `.js` file in `~/.vein/extensions` adds tools, `/` commands and hooks that can stop or change a call. No Node, no build step, and no way out but Vein's tools, which ask as usual.
 - **Asks before commands,** or lets a second model read them first (`/permissions review`) and asks you only when that one has a doubt.
 - **Web search** with sources, on a ChatGPT plan.
 - **Sessions** you can resume, name and export; long ones are summarized before they reach the model's limit.
@@ -115,7 +117,7 @@ Three runs are a small sample, and runs of one agent differ by more than the two
 - MCP servers get no OAuth; put a token in `headers`.
 - Closing the terminal window while a command runs can leave that command running. Stop it first with Esc.
 - Two copies of Vein carrying on the same session at once mix it up.
-- No extensions, themes or sign-in for other providers.
+- No themes, and no sign-in for providers other than OpenAI.
 
 ## Build it
 

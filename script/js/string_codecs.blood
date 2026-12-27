@@ -6,7 +6,7 @@ priv const TEXT_ENCODER: u32 = 91
 priv const TEXT_DECODER: u32 = 92
 
 priv fn install_text_codecs(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: codec_dispatch })
+    let m = rt.add_mod(NativeMod.Codec)
     for i in 0u32..2 {
         let p = rt.new_object()
         let name = if i == 0 { "TextEncoder" } else { "TextDecoder" }

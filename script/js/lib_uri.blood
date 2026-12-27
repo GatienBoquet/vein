@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_uri_functions(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: uri_dispatch })
+    let m = rt.add_mod(NativeMod.Uri)
     rt.install(rt.global(), m, [
         Def { name: "encodeURI", id: 0, len: 1 }
         Def { name: "encodeURIComponent", id: 1, len: 1 }

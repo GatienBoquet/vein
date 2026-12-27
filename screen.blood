@@ -33,6 +33,8 @@ pub enum Msg {
     Pictures { images: Vec<Image>, error: str, pasted: str }
     Library { library: Library }
     Servers { report: Vec<str> }
+    /// The extensions, with name and description of their commands. `again` when they were loaded anew.
+    Plugs { report: Vec<str>, problems: Vec<str>, commands: Vec<(str, str)>, again: bool }
     /// The answer is on the clipboard once the terminal gets `terminal`, or already when that is empty.
     Copied { terminal: str }
     Stats { stats: SessionStats }
@@ -61,6 +63,8 @@ pub enum Job {
     New
     Resume { path: str }
     Name { name: str }
+    /// Loads the extensions anew.
+    Reload
 }
 
 /// From the screen to the task beside the agent's, which answers while the agent works.
@@ -131,6 +135,9 @@ priv struct Item {
     done: bool = false
     bad: bool = false
     pictures: u64 = 0
+    /// What a subagent did so far, a line each, and the tokens it took that the server did not have yet.
+    steps: Vec<str> = []
+    tokens: u64 = 0
     lines: Vec<Line>
     /// The width `lines` were made for, 0 when they are out of date.
     width: u64 = 0
@@ -182,6 +189,9 @@ pub struct Screen {
     pub trust: Vec<str>
     /// One line per MCP server; none while they are being connected.
     pub servers: Option<Vec<str>>
+    /// One line per extension, and what went wrong; none while they are being loaded.
+    priv plugs: Option<Vec<str>> = .None
+    priv plug_commands: Vec<(str, str)> = []
     priv library: Library
     priv items: Vec<Item>
     /// Tool calls in `items` that have not ended.
@@ -217,6 +227,8 @@ pub struct Screen {
     /// Messages for after the task.
     priv queue: Vec<Input>
     priv ask: bool = false
+    /// The call of a subagent that the next question is about.
+    priv sub_call: Option<ToolCall> = .None
     /// The letter typed as an answer, 0 for none, and the ticks since. It counts once no other
     /// follows: one that starts a message must not let a command run.
     priv reply: u32 = 0
@@ -289,7 +301,7 @@ pub fn Screen.new(model: str, place: str, plan: bool) -> Screen {
 pub fn Screen.begin(mut s: Screen, list: bool) -> Vec<Do> {
     let out: Vec<Do> = []
     if s.trust.len() > 0 {
-        let text = "This folder brings its own skills, prompts or MCP servers:"
+        let text = "This folder brings its own skills, prompts, extensions or MCP servers:"
         for i in 0..std.num.min(s.trust.len(), 10) { text.push("\n  ${s.trust[i]}") }
         if s.trust.len() > 10 { text.push("\n  and ${s.trust.len() - 10} more") }
         text.push("\nThey can instruct the agent and start programs. Load them only if you trust where they come from.")
@@ -300,7 +312,7 @@ pub fn Screen.begin(mut s: Screen, list: bool) -> Vec<Do> {
     out
 }
 
-const COMMANDS: [(str, str); 15] = [
+const COMMANDS: [(str, str); 17] = [
     ("/model", "choose the model"),
     ("/thinking", "how hard the model thinks"),
     ("/compact", "summarise the conversation so far; add what to keep in mind"),
@@ -312,6 +324,8 @@ const COMMANDS: [(str, str); 15] = [
     ("/export", "write the session to an HTML or .md file"),
     ("/settings", "your defaults, kept for every start"),
     ("/mcp", "the MCP servers and their tools"),
+    ("/extensions", "the extensions and what they add"),
+    ("/reload", "load the extensions again after a change"),
     ("/permissions", "who decides about commands: you, a second model, or nobody"),
     ("/auto", "stop or start asking before commands"),
     ("/help", "keys and commands"),
@@ -377,18 +391,23 @@ priv fn is_command(name: str) -> bool {
 priv fn Screen.is_prompt(s: Screen, text: str) -> bool {
     let name = head(text)
     if is_command(name) { return false }
+    if s.is_plug(name) { return true }
     for k in s.library.skills { if name == "/skill:${k.name}" { return true } }
     for t in s.library.templates { if name == "/${t.name}" { return true } }
     false
 }
 
+/// Whether `name` is a command of an extension.
+priv fn Screen.is_plug(s: Screen, name: str) -> bool { s.plug_commands.any({ c => c.0 == name }) }
+
 /// Commands, templates and skills that `text` could still become.
 priv fn Screen.commands(s: Screen, text: str) -> Vec<Entry> {
     let out: Vec<Entry> = []
     for c in COMMANDS { if c.0.starts_with(text) { out.push(Entry { name: c.0.clone(), what: c.1.clone() }) } }
+    for c in s.plug_commands { if c.0.starts_with(text) { out.push(Entry { name: c.0.clone(), what: c.1.clone() }) } }
     for t in s.library.templates {
         let name = "/${t.name}"
-        if name.starts_with(text) && !is_command(name) {
+        if name.starts_with(text) && !is_command(name) && !s.is_plug(name) {
             out.push(Entry { name, what: if t.hint.len() > 0 { "${t.hint}  ${t.description}" } else { t.description.clone() } })
         }
     }
@@ -488,6 +507,10 @@ pub fn Screen.update(mut s: Screen, move m: Msg) -> Vec<Do> {
             out.push(Do.Answer { yes: true })
         } else {
             s.ask = true
+            if std.mem.replace(mut s.sub_call, .None) is .Some(c) {
+                s.items.push(Item { kind: .Tool, id: c.id.clone(), name: c.name.clone(), args: std.text.from_utf8_lossy(c.args.view_of()), lines: [] })
+                s.open += 1
+            }
             if doubt.len() > 0 { s.note("The reviewer has a doubt: ${visible(doubt)}", false) }
             s.reply = 0
             s.asked = 0
@@ -556,6 +579,17 @@ pub fn Screen.update(mut s: Screen, move m: Msg) -> Vec<Do> {
         .Servers(report) => {
             s.servers = .Some(report.clone())
             for line in report { if !is_well(line) { s.note("MCP server $line", true) } }
+        }
+        .Plugs { report, problems, commands, again } => {
+            let all = report.clone()
+            for p in problems {
+                all.push(p.clone())
+                s.note("Extension ${clean(p)}", true)
+            }
+            if again { s.note(if report.len() == 0 { "No extension is loaded." } else { "Loaded:\n${clean(std.text.join(report, "\n"))}" }, false) }
+            s.plugs = .Some(all)
+            s.plug_commands = commands.clone()
+            s.look(true, mut out)
         }
         .Copied(terminal) => {
             if terminal.len() > 0 { out.push(Do.Write { text: terminal.clone() }) }
@@ -672,7 +706,24 @@ priv fn Screen.event(mut s: Screen, e: Event) {
             s.sent_tokens += input
             s.kept_tokens += cached
         }
+        .Asking { id, name, args } => { s.sub_call = .Some(ToolCall { id: id.clone(), name: name.clone(), args: std.bytes.Bytes.from_vec(std.bytes.of_str(args)) }) }
+        .Spent { id, input, cached, output } => {
+            s.sent_tokens += input
+            s.kept_tokens += cached
+            if s.helper_item(id) is .Some(at) {
+                s.items[at].tokens += input - std.num.min(cached, input) + output
+                s.items[at].width = 0
+            }
+        }
         .ToolStart { id, name, args } => {
+            if id.starts_with(SUB) {
+                if s.helper_item(id) is .Some(at) {
+                    s.items[at].steps.push(step_line(name, args))
+                    s.items[at].width = 0
+                }
+                return
+            }
+            s.sub_call = .None
             s.items.push(Item { kind: .Tool, id: id.clone(), name: name.clone(), args: args.clone(), lines: [] })
             s.open += 1
         }
@@ -705,6 +756,35 @@ priv fn Screen.event(mut s: Screen, e: Event) {
             s.items.push(Item { kind: .Summary, text: summary.clone(), args: "Compacted the conversation: ${roughly(before)} to ${roughly(after)} tokens.", lines: [] })
         }
     }
+}
+
+/// The running subagent that `id` belongs to: its own call, or one it made.
+priv fn Screen.helper_item(s: Screen, id: str) -> Option<u64> {
+    let at = s.items.len()
+    let left = s.open
+    while left > 0 && at > 0 {
+        at -= 1
+        let it = s.items[at]
+        if it.kind != .Tool || it.done { continue }
+        left -= 1
+        if it.name == AGENT && (it.id == id || id.starts_with("$SUB${it.id}/")) { return .Some(at) }
+    }
+    .None
+}
+
+/// How many subagents are at work.
+priv fn Screen.helpers(s: Screen) -> u64 {
+    let n: u64 = 0
+    let at = s.items.len()
+    let left = s.open
+    while left > 0 && at > 0 {
+        at -= 1
+        let it = s.items[at]
+        if it.kind != .Tool || it.done { continue }
+        left -= 1
+        if it.name == AGENT { n += 1 }
+    }
+    n
 }
 
 // --- keys
@@ -1020,6 +1100,21 @@ priv fn Screen.answer(mut s: Screen, mut out: Vec<Do>) {
         return
     }
     s.ask = false
+    let n = s.items.len()
+    // The question of a subagent: the call goes on among its steps.
+    for i in 0..n {
+        let at = n - 1 - i
+        if s.items[at].kind != .Tool || s.items[at].done { continue }
+        if s.items[at].id.starts_with(SUB) {
+            s.items[at].done = true
+            s.items[at].width = 0
+            s.items[at].bad = !yes
+            if !yes { s.items[at].text = "Not allowed." }
+            s.open -= 1
+            break
+        }
+        if i > 20 { break }
+    }
     if always { s.set_consent(.Auto, mut out) }
     out.push(Do.Answer { yes })
 }
@@ -1089,7 +1184,7 @@ priv fn Screen.submit(mut s: Screen, later: bool, mut out: Vec<Do>) {
         let input = Input { text, images: std.mem.take(mut s.images) }
         if !s.busy {
             s.send(input, mut out)
-        } else if later {
+        } else if later || s.is_plug(head(input.text)) {
             s.queue.push(input)
         } else {
             s.waiting.push(input.clone())
@@ -1174,6 +1269,12 @@ priv fn Screen.command(mut s: Screen, text: str, mut out: Vec<Do>) {
         } else {
             s.note("The MCP servers are still being connected.", false)
         }
+        "/extensions" => if s.plugs is .Some(all) {
+            s.note(if all.len() == 0 { "No extension is loaded. They are .js files in ${if s.home.len() > 0 { "~/.vein/extensions" } else { "the folder extensions of Vein's folder" }}." } else { clean(std.text.join(all, "\n")) }, false)
+        } else {
+            s.note("The extensions are still being loaded.", false)
+        }
+        "/reload" => if s.idle(text) { out.push(Do.Job { job: .Reload }) }
         "/copy" => if rest == "all" {
             let text = s.whole()
             if text.len() == 0 { s.note("There is nothing to copy yet.", true) } else { s.send_copy(text, "the whole conversation, ${lines_in(text)}", mut out) }
@@ -1195,7 +1296,7 @@ priv fn Screen.command(mut s: Screen, text: str, mut out: Vec<Do>) {
         "/session" => out.push(Do.Aid { aid: .Stats { path: s.session.clone() } })
         _ => {
             s.input.set_text(text.clone())
-            s.note("There is no command ${clean(name)}. /help lists them.", true)
+            s.note(if s.plugs.is_none() { "There is no command ${clean(name)} yet: the extensions are still being loaded." } else { "There is no command ${clean(name)}. /help lists them." }, true)
         }
     }
 }
@@ -1615,7 +1716,9 @@ priv fn Item.layout(mut it: Item, width: u64, full: bool) {
             }
         }
         .Say => p.grow(it.text, mut it.grown)
-        .Tool => if it.done && !full && it.id.starts_with(INNER) { p.inner_tool(it.name, it.args, it.text, it.bad) } else { p.tool(it.name, it.args, if it.done { .Some(it.text.clone()) } else { .None }, it.bad, full) }
+        .Tool => if it.name == AGENT {
+            p.helper(it.args, it.steps, it.tokens, if it.done { .Some(it.text.clone()) } else { .None }, it.bad, full, it.id.starts_with(INNER))
+        } else if it.done && !full && (it.id.starts_with(INNER) || it.id.starts_with(SUB)) { p.inner_tool(it.name, it.args, it.text, it.bad) } else { p.tool(it.name, it.args, if it.done { .Some(it.text.clone()) } else { .None }, it.bad, full) }
         .Note => for row in clean(it.text).split("\n") { p.para([seg(row, if it.bad { .Danger } else { .Quiet })], "", "", .Faint, .None) }
         .Help => for row in it.text.split("\n") {
             let cut = (try row.find("\t")).ok() ?? row.len()
@@ -1951,7 +2054,9 @@ priv fn Screen.status(s: Screen) -> Line {
         segs.push(seg(if s.input.is_empty() { "y yes · a always · n no · Esc stop" } else { "Send or clear your text to answer · Esc stop" }, .Text))
     } else if s.busy {
         segs.push(seg("${tui.kit.spinner_glyph(s.spin)} ", .Accent))
-        segs.push(seg("${if s.doing.len() > 0 { s.doing } else { "Working" }}. Esc stops.", .Quiet))
+        let helpers = s.helpers()
+        let what = if s.doing.len() > 0 { s.doing.clone() } else if helpers > 0 { "$helpers ${if helpers == 1 { "subagent" } else { "subagents" }} at work" } else { "Working" }
+        segs.push(seg("$what. Esc stops.", .Quiet))
     } else if s.held > 0 {
         segs.push(seg("Sends when the picture is there. Esc keeps it here.", .Quiet))
     } else if s.asking {

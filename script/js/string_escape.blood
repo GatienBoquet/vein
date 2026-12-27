@@ -3,7 +3,7 @@
 namespace js
 
 priv fn install_escape(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: escape_dispatch })
+    let m = rt.add_mod(NativeMod.Escape)
     rt.install(rt.global(), m, [Def { name: "escape", id: 0, len: 1 }, Def { name: "unescape", id: 1, len: 1 }])
 }
 

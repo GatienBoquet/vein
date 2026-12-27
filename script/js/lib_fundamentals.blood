@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_lib_fundamentals(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: legacy_dispatch })
+    let m = rt.add_mod(NativeMod.Legacy)
     rt.install(rt.proto(P_OBJECT), m, [
         Def { name: "__defineGetter__", id: 0, len: 2 }
         Def { name: "__defineSetter__", id: 1, len: 2 }

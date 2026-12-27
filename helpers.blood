@@ -1,0 +1,207 @@
+/// Subagents: a call of `agent` runs a task in a conversation of its own, and only its last answer comes back. Several calls in
+/// one reply run side by side. Each works in a task of its own and has no way to the screen: what it does, and what it needs the
+/// user's word for, goes through one channel to the task of the agent that waits for it.
+namespace vein
+
+pub const AGENT: str = "agent"
+
+pub const AGENT_SPEC: str = r#"{"name":"agent","description":"Give a task to a subagent: a copy of you with the same tools and an empty conversation, which works on its own and gives back only its final report. Use it to look through much that would fill this conversation when only the findings matter, and for large parts of a job that don't depend on each other: call it several times in one reply, and they run at the same time. For what a few calls of your own can do it is slower. It knows nothing of this conversation, so `prompt` has to say everything: the goal, the paths, what is known already, whether it may change files, and what to report. Subagents that run together must not change the same files.","parameters":{"type":"object","required":["title","prompt"],"properties":{"title":{"type":"string","description":"What it does, in a few words, for the user"},"prompt":{"type":"string","description":"The whole task"}}}}"#
+
+/// Follows the instructions of the agent.
+const HELPER_HINT: str = """
+
+You are a subagent: the message comes from another agent, which waits for you and sees nothing but your last message. Nobody answers questions, so settle what is unclear yourself and say how you did. Do the task and no more. End with a report: what you found or changed, with paths and line numbers, and what is left open.
+"""
+
+/// The start of the ids of what a subagent does; the id of its own call and a slash follow.
+pub const SUB: str = "sub:"
+
+/// Subagents at work at once. More wait for their turn.
+const HELPERS: u64 = 8
+
+/// From a task that works for the agent to the one that speaks for it.
+pub enum End {
+    /// A call came to its end.
+    Over { id: u32, answer: script.Answer }
+    /// Something a subagent did.
+    Say { event: Event }
+    /// It asks whether a call may run. The word goes to the channel beside this one.
+    Ask { id: str, name: str, args: str, doubt: Option<str> }
+}
+
+/// Asks from another task whether a call may run. `turn` holds something while no question is open: whoever takes it asks, and puts
+/// it back, so that the next one in `words` is the answer.
+priv fn ask_booth(ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>, move question: End) -> Word {
+    try {
+        let _ = turn.recv()?
+        let _ = ends.send(move question)
+        let word = words.recv()?
+        let _ = turn.send(true)
+        word
+    } catch { _ => .No { why: STOPPED } }
+}
+
+/// The agent as a subagent starts: the same but for the conversation. It can't start others.
+pub fn Agent.helper(a: Agent) -> Agent {
+    let model = a.model.clone()
+    if a.agent_model.len() > 0 {
+        model.id = a.agent_model.clone()
+        if model.id != a.model.id { model.window = known_window(model.id) }
+    }
+    model.thread = ""
+    model.line = 0
+    Agent {
+        model, system: "${a.system}$HELPER_HINT", history: History.new(), session: Session.none(), max_turns: a.max_turns, hub: a.hub.clone()
+        reviewer: a.reviewer.clone(), cwd: a.cwd.clone(), codemode: a.codemode, agents: false, plugs: a.plugs.clone(), said: .Some(a.words())
+    }
+}
+
+/// What the user said, for the reviewer. A subagent is asked by a model, and that must not pass for the user's own words.
+pub fn Agent.words(a: Agent) -> Vec<str> { if a.said is .Some(list) { list.clone() } else { user_words(a.history) } }
+
+/// The title and the task of a call.
+priv fn task_of(args: str) -> Option<(str, str)> {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try { .Some((c.str_or("title", "")?, c.field("prompt")?.as_str()?)) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Runs one subagent to its end. `id` is that of the call.
+pub fn run_helper(start: Agent, id: str, args: str, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>) -> script.Answer
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let .Some((_, prompt)) = task_of(args) else { return .Failed("The arguments for agent are not valid. It takes title and prompt.") }
+    let a = start.clone()
+    a.model.line = new_line()
+    defer close_line(a.model.line)
+    a.plugs = try { start.plugs.twin()? } catch { e => return .Failed(e.message) }
+    defer a.plugs.close()
+    let last = ""
+    let why = try {
+        a.prompt(
+            Input.of(prompt),
+            { e =>
+                if e is .Reply { text, .. } { if text.trim().len() > 0 { last = text.trim().clone() } }
+                if heard_of(id, e) is .Some(event) { let _ = ends.send(End.Say { event }) }
+            },
+            { name, args, doubt => ask_booth(ends, words, turn, End.Ask { id: "$SUB$id/", name: name.clone(), args: args.clone(), doubt: doubt.clone() }) },
+            { => [] },
+        )?
+        return .Text(if last.len() > 0 { last } else { "(It ended without a report.)" })
+    } catch {
+        ChatError { message, .. } => message
+        std.sys.IoError { path, kind } => io_message(std.sys.IoError { path, kind })
+    }
+    .Failed(if why == STOPPED { why } else { "The subagent failed: $why${if last.len() > 0 { "\n\nThe last it said:\n\n$last" } else { "" }}" })
+}
+
+/// What the agent's side hears of an event of the subagent that call `id` started.
+priv fn heard_of(id: str, e: Event) -> Option<Event> {
+    match e {
+        .ToolStart { id: own, name, args } => .Some(Event.ToolStart { id: "$SUB$id/$own", name: name.clone(), args: args.clone() })
+        .ToolEnd { id: own, text, is_error } => .Some(Event.ToolEnd { id: "$SUB$id/$own", text: text.clone(), is_error })
+        .Reply { input, cached, output, .. } => .Some(Event.Spent { id: id.clone(), input, cached, output })
+        .Retry(message) => .Some(Event.Retry { message: message.clone() })
+        .Note(message) => .Some(Event.Note { message: message.clone() })
+        _ => .None
+    }
+}
+
+/// Passes on what a subagent said or asked. The answer is false for the end of a call, which is for the caller.
+pub fn pass_on(words: std.sync.Channel<Word>, e: End, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> bool {
+    match e {
+        .Over { .. } => { return false }
+        .Say(event) => say(event)
+        .Ask { id, name, args, doubt } => {
+            say(Event.Asking { id: id.clone(), name: name.clone(), args: args.clone() })
+            let _ = words.send(allow(name, args, doubt))
+        }
+    }
+    true
+}
+
+/// How many calls from `from` on are for subagents.
+pub fn helpers_from(calls: Vec<ToolCall>, from: u64) -> u64 {
+    let n: u64 = 0
+    while from + n < calls.len() && calls[from + n].name == AGENT { n += 1 }
+    n
+}
+
+/// Runs the calls from `from` to before `to`, all for subagents, side by side. The results are in the order of the calls.
+pub fn Agent.run_helpers(a: Agent, calls: Vec<ToolCall>, from: u64, to: u64, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Vec<ToolOut>
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let outs: Vec<Option<ToolOut>> = []
+    let jobs = std.sync.Channel.unbounded<(u32, str, str)>()
+    defer std.sync.Channel.release(jobs)
+    let ends = std.sync.Channel.unbounded<End>()
+    defer std.sync.Channel.release(ends)
+    let words = std.sync.Channel.unbounded<Word>()
+    defer std.sync.Channel.release(words)
+    let turn = std.sync.Channel.unbounded<bool>()
+    defer std.sync.Channel.release(turn)
+    let _ = turn.send(true)
+    let count: u64 = 0
+    for i in from..to {
+        let args = std.text.from_utf8_lossy(calls[i].args.view_of())
+        let refused = a.start_call(calls[i], mut args, false, "", say, allow)
+        if refused.is_none() {
+            // Two calls may have the same id, and the end of one must not be that of the other.
+            let _ = jobs.send((i.to_u32(), calls[i].id.clone(), args))
+            count += 1
+        }
+        outs.push(move refused)
+    }
+    std.sync.Channel.close(jobs)
+    let start = a.helper()
+    scope {
+        let work = fork { work_helpers(start, jobs, ends, words, turn, std.num.min(count, HELPERS)) }
+        gather_helpers(calls, from, count, ends, words, mut outs, say, allow)
+        if std.tasks.scope_cancelled() { std.tasks.Task.cancel(move work) } else { std.tasks.Task.join_ok(move work) }
+    }
+    let all: Vec<ToolOut> = []
+    for i in 0..outs.len() {
+        if outs[i].is_none() {
+            outs[i] = .Some(stopped_out())
+            end_call(calls[from + i], stopped_out(), say)
+        }
+    }
+    for out in move outs { all.push(move out ?? stopped_out()) }
+    all
+}
+
+priv fn gather_helpers(calls: Vec<ToolCall>, from: u64, count: u64, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, mut outs: Vec<Option<ToolOut>>, say: Event -> (), allow: (str, str, Option<str>) -> Word) {
+    let left = count
+    while left > 0 {
+        let e = try { ends.recv()? } catch { _ => return }
+        if e is .Over { id, answer } {
+            let out = report_of(answer)
+            end_call(calls[id.to_u64()], out, say)
+            outs[id.to_u64() - from] = .Some(move out)
+            left -= 1
+        } else { let _ = pass_on(words, e, say, allow) }
+    }
+}
+
+priv fn report_of(a: script.Answer) -> ToolOut {
+    match a {
+        .Text(s) => ToolOut { text: keep_head(s, MAX_LINES, MAX_BYTES).text.clone() }
+        .Failed(why) => ToolOut { text: why.clone(), is_error: true }
+        _ => ToolOut { text: "" }
+    }
+}
+
+priv fn work_helpers(start: Agent, jobs: std.sync.Channel<(u32, str, str)>, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>, workers: u64)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers { tasks.push_linear(fork { help_out(start, jobs, ends, words, turn) }) }
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn help_out(start: Agent, jobs: std.sync.Channel<(u32, str, str)>, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        if std.tasks.scope_cancelled() { return }
+        let _ = ends.send(End.Over { id: job.0, answer: run_helper(start, job.1, job.2, ends, words, turn) })
+    }
+}

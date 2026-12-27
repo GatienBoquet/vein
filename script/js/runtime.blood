@@ -12,7 +12,7 @@
 ///     ]
 ///
 ///     priv fn install_point(mut rt: Runtime) {
-///         let m = rt.add_mod(NativeMod { f: point_mod })
+///         let m = rt.add_mod(NativeMod.PointMod)
 ///         let proto = rt.new_object()
 ///         rt.install(proto, m, POINT)
 ///         rt.set_tag(proto, "Point")
@@ -100,8 +100,45 @@ namespace js
 
 /// A module's dispatcher: runs native `id` with its arguments at `stack[base..base + argc]`. It puts
 /// the result in `rt.ret` and answers true, or a thrown value in `rt.exc` and answers false.
+/// Vein: a name and not a pointer to the function, as a runtime that waits for its next call is kept where nothing may hold those.
 @derive(Copy)
-pub struct NativeMod { pub f: fn(mut Runtime, u32, u32, u32) -> bool }
+pub enum NativeMod { Array, Atomics, Builtin, Class, Clone, Codec, Collection, Core, Date, Desk, Disposable, Escape, Generator, Helper, Ic, Iterator, Json, Legacy, LibArray, LibAsync, Math, Module, Numeric, Promise, Proxy, Rx, String, Tp, Typed, Uri, Weak }
+
+fn NativeMod.run(m: NativeMod, mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    match m {
+        .Array => array_dispatch(mut rt, id, base, argc)
+        .Atomics => atomics_dispatch(mut rt, id, base, argc)
+        .Builtin => builtin_dispatch(mut rt, id, base, argc)
+        .Class => class_dispatch(mut rt, id, base, argc)
+        .Clone => clone_dispatch(mut rt, id, base, argc)
+        .Codec => codec_dispatch(mut rt, id, base, argc)
+        .Collection => collection_dispatch(mut rt, id, base, argc)
+        .Core => core_dispatch(mut rt, id, base, argc)
+        .Date => date_dispatch(mut rt, id, base, argc)
+        .Desk => script.dispatch(mut rt, id, base, argc)
+        .Disposable => disposable_dispatch(mut rt, id, base, argc)
+        .Escape => escape_dispatch(mut rt, id, base, argc)
+        .Generator => generator_dispatch(mut rt, id, base, argc)
+        .Helper => helper_dispatch(mut rt, id, base, argc)
+        .Ic => ic_dispatch(mut rt, id, base, argc)
+        .Iterator => iterator_dispatch(mut rt, id, base, argc)
+        .Json => json_dispatch(mut rt, id, base, argc)
+        .Legacy => legacy_dispatch(mut rt, id, base, argc)
+        .LibArray => lib_array_dispatch(mut rt, id, base, argc)
+        .LibAsync => lib_async_dispatch(mut rt, id, base, argc)
+        .Math => math_dispatch(mut rt, id, base, argc)
+        .Module => module_dispatch(mut rt, id, base, argc)
+        .Numeric => numeric_dispatch(mut rt, id, base, argc)
+        .Promise => promise_dispatch(mut rt, id, base, argc)
+        .Proxy => proxy_dispatch(mut rt, id, base, argc)
+        .Rx => rx_dispatch(mut rt, id, base, argc)
+        .String => string_dispatch(mut rt, id, base, argc)
+        .Tp => tp_dispatch(mut rt, id, base, argc)
+        .Typed => typed_dispatch(mut rt, id, base, argc)
+        .Uri => uri_dispatch(mut rt, id, base, argc)
+        .Weak => weak_dispatch(mut rt, id, base, argc)
+    }
+}
 
 @derive(Copy, Eq)
 pub enum DefKind { Method, Getter, Setter }
@@ -177,7 +214,6 @@ pub linear struct Runtime {
     pub consts: Vec<Value>
     pub funcs: Vec<Func>
     pub units: Vec<Unit>
-    pub module_loader: Option<ModuleLoader> = .None
     priv modules: ModuleMap = ModuleMap {}
     pub scope_infos: Vec<ScopeInfo>
     /// Counts changes that inline caches on prototype chains must notice: see `shape.blood`.
@@ -308,8 +344,6 @@ pub linear struct Runtime {
     pub next_job: u64
     /// Promises rejected without a handler, for the host to report after the jobs have run.
     pub unhandled: Vec<Value>
-    /// Named and indexed properties of platform objects: `ExoticMod`.
-    pub exotic_mod: ExoticMod
     pub symbol_registry: Vec<Value>
     pub joining: Vec<Value> = []
     /// The last error made, and how deep the scripts were then: `web.name_error` puts the function's name in its message.
@@ -819,15 +853,14 @@ pub fn Runtime.new_private_name(mut rt: Runtime, description: Value) -> Key {
 
 // -- Hooks ----------------------------------------------------------------------------------------
 
-/// What an object of `CLASS_HOST_EXOTIC` does itself. The hook answers false to leave `key` to the
-/// ordinary rules, and true when it dealt with it:
-///   EXOTIC_GET     the property is in `rt.desc`
-///   EXOTIC_DEFINE  the descriptor was in `rt.desc` (and its value in `v`); `rt.ret` is FALSE if refused
-///   EXOTIC_DELETE  `rt.ret` is FALSE if refused
-///   EXOTIC_KEYS    push the names to `rt.keys`
-/// To throw, set `rt.exc`; it is EMPTY otherwise.
-@derive(Copy)
-pub struct ExoticMod { pub f: fn(mut Runtime, u32, u32, Key, Value) -> bool }
+// Vein: nobody makes objects of `CLASS_HOST_EXOTIC` here, so the hook of the browser is gone and only its names are left.
+// What such an object does itself: the hook answers false to leave `key` to the
+// ordinary rules, and true when it dealt with it:
+//   EXOTIC_GET     the property is in `rt.desc`
+//   EXOTIC_DEFINE  the descriptor was in `rt.desc` (and its value in `v`); `rt.ret` is FALSE if refused
+//   EXOTIC_DELETE  `rt.ret` is FALSE if refused
+//   EXOTIC_KEYS    push the names to `rt.keys`
+// To throw, set `rt.exc`; it is EMPTY otherwise.
 
 pub const EXOTIC_GET: u32 = 0
 pub const EXOTIC_DEFINE: u32 = 1
@@ -836,13 +869,8 @@ pub const EXOTIC_KEYS: u32 = 3
 /// A legacy named setter can handle an own assignment before prototype lookup.
 pub const EXOTIC_SET: u32 = 4
 
-priv fn no_exotic(mut _rt: Runtime, _op: u32, _o: u32, _key: Key, _v: Value) -> bool { false }
-
-pub fn Runtime.exotic(mut rt: Runtime, op: u32, o: u32, key: Key, v: Value) -> bool fails { Throw } {
+pub fn Runtime.exotic(mut rt: Runtime, _op: u32, _o: u32, _key: Key, _v: Value) -> bool fails { Throw } {
     rt.exc = EMPTY
     rt.ret = TRUE
-    let f = rt.exotic_mod.f
-    let done = f(mut rt, op, o, key, v)
-    if !rt.exc.is_empty() { fail Throw { v: rt.exc } }
-    done
+    false
 }

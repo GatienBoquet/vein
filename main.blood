@@ -27,6 +27,7 @@ usage: vein [options]              full-screen chat
   --auto              the same as --permission auto
   --no-web            don't let the model search the web (ChatGPT plan only)
   --no-codemode       don't let the model write scripts that call the tools
+  --no-agents         don't let the model start subagents
   --max-turns N       stop after N model calls per prompt
   -c, --continue      carry on this directory's latest session
   --resume            full screen only: start by choosing an earlier session
@@ -35,6 +36,7 @@ usage: vein [options]              full-screen chat
   --no-context-files  ignore AGENTS.md and CLAUDE.md
   --no-skills         ignore skills and prompt templates
   --no-mcp            connect no MCP servers
+  --no-extensions     load no extensions
   --version           say which version this is
 
 @FILE among the words of PROMPT attaches a picture or adds the text of a file.
@@ -44,7 +46,7 @@ What is not given here comes from the environment, then from settings.json in
 The API key is read from OPENAI_API_KEY. Piped input is added before the prompt.
 """
 
-const VERSION: str = "0.3.0 (2026-12-27)"
+const VERSION: str = "0.4.0 (2026-12-27)"
 
 const INSTRUCTIONS: str = """
 You are Vein, a coding agent working in the user's project from the command line. You act through four tools: read, bash, edit and write.
@@ -93,6 +95,7 @@ priv struct Args {
     window: u64 = 0
     skills: bool = true
     mcp: bool = true
+    plugs: bool = true
     /// `-p`: never open the screen.
     print: bool = false
     login: bool = false
@@ -102,6 +105,7 @@ priv struct Args {
     permission: str = ""
     web: bool = true
     codemode: bool = true
+    agents: bool = true
     prompt: Vec<str>
     files: Vec<str>
 }
@@ -139,12 +143,14 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { Usage } {
             "--auto" => { a.permission = "auto" }
             "--no-web" => { a.web = false }
             "--no-codemode" => { a.codemode = false }
+            "--no-agents" => { a.agents = false }
             "--legacy" => { a.legacy = true }
             "--list-models" => { a.list = true }
             "--no-session" => { a.save = false }
             "--no-context-files" => { a.context = false }
             "--no-skills" => { a.skills = false }
             "--no-mcp" => { a.mcp = false }
+            "--no-extensions" => { a.plugs = false }
             "--model" | "--base-url" | "--system-prompt" | "--mode" | "--max-turns" | "--max-tokens" | "--thinking" | "--window" | "--name" | "--permission" => {
                 let .Some(v) = argv.get_cloned(i) else { fail Usage { message: "$arg needs a value" } }
                 i += 1
@@ -325,8 +331,8 @@ priv fn run(args: Args)
     let resumed = old.is_some()
     let session = if !args.save { Session.none() } else { old ?? Session.create(dir, cwd)? }
     if args.name.len() > 0 { session.rename(args.name)? }
-    let agent = Agent { model, system, history, session, max_turns: args.max_turns, hub: Hub.none(), auto_compact: saved.auto_compact, reviewer: saved.reviewer.clone(), cwd: cwd.clone(), codemode: args.codemode && saved.codemode }
-    let project = project_of(config, home, cwd, args.skills, args.mcp)
+    let agent = Agent { model, system, history, session, max_turns: args.max_turns, hub: Hub.none(), auto_compact: saved.auto_compact, reviewer: saved.reviewer.clone(), cwd: cwd.clone(), codemode: args.codemode && saved.codemode, agents: args.agents && saved.agents, agent_model: saved.agent_model.clone() }
+    let project = project_of(config, home, cwd, args.skills, args.mcp, args.plugs)
     if screen {
         let place = if home.len() > 0 && cwd.starts_with(home) { "~${cwd[home.len()..cwd.len()]}" } else { cwd.clone() }
         let s = Screen.new(agent.model.id, place, chatgpt)
@@ -343,7 +349,7 @@ priv fn run(args: Args)
         s.images = given.images.clone()
         for path in given.others { let _ = s.input.insert("$path ") }
         s.trust = project.ask.clone()
-        let desk = Desk { dir, cwd, config, home, save: args.save, replay: resumed, list: args.resume, skills: args.skills, mcp: args.mcp, trusted: project.trusted }
+        let desk = Desk { dir, cwd, config, home, save: args.save, replay: resumed, list: args.resume, skills: args.skills, mcp: args.mcp, plugs: args.plugs, free: saved.trust_extensions, trusted: project.trusted }
         let status = run_screen(move agent, mut s, desk)
         if status != 0 { std.sys.Stdio.eprintln("vein: the terminal could not be used; try vein --plain") }
         return
@@ -355,6 +361,8 @@ priv fn run(args: Args)
     let library = if args.skills { Library.load_trusted(config, home, cwd, project.trusted) } else { Library.none() }
     for w in library.warnings { complain(w) }
     agent.system.push(library.prompt())
+    if args.plugs { agent.plugs = Plugs.load(config, project.root, project.trusted, saved.trust_extensions) }
+    for p in agent.plugs.problems { complain("extension $p") }
     let first = Input { text: given.text.clone(), images: given.images.clone() }
     if !live { first.text.push(library.expand(prompt)? ?? prompt.clone()) }
     if args.permission == "ask" { fail Usage { message: "--permission ask needs the full screen; without it nobody is asked" } }
@@ -380,10 +388,20 @@ priv fn Guard.word(g: Guard, name: str, args: str, doubt: Option<str>) -> Word n
 }
 
 /// Answers `first`, or in a chat line by line whatever comes in after it.
-priv fn converse(mut agent: Agent, first: Input, library: Library, mode: Output, guard: Guard)
+priv fn converse(mut agent: Agent, move first: Input, library: Library, mode: Output, guard: Guard)
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { ChatError, std.sys.IoError } {
-    if !(mode is .Live) { return agent.prompt(first, { e => print_event(mode, e) }, { name, args, doubt => guard.word(name, args, doubt) }, { => [] })? }
+    if !(mode is .Live) {
+        match agent.plug_command(first.text, { e => print_event(mode, e) }, { name, args, doubt => guard.word(name, args, doubt) })? {
+            .Some(.Shown(text)) => {
+                if mode is .Json { print_event(mode, Event.Note { message: text.clone() }) } else { std.sys.Stdio.write_out("${plain(text)}\n")? }
+                return
+            }
+            .Some(.Prompt(text)) => { first.text = text.clone() }
+            .None => {}
+        }
+        return agent.prompt(first, { e => print_event(mode, e) }, { name, args, doubt => guard.word(name, args, doubt) }, { => [] })?
+    }
     let given = first.clone()
     loop {
         std.sys.Stdio.write_out("\n> ")?
@@ -393,8 +411,17 @@ priv fn converse(mut agent: Agent, first: Input, library: Library, mode: Output,
         if line.len() == 0 { continue }
         if line == "/exit" { return }
         try {
+            let said = line.clone()
+            match agent.plug_command(line, { e => print_event(mode, e) }, { name, args, doubt => guard.word(name, args, doubt) })? {
+                .Some(.Shown(text)) => {
+                    std.sys.Stdio.write_out("${plain(text)}\n")?
+                    continue
+                }
+                .Some(.Prompt(text)) => { said = text.clone() }
+                .None => {}
+            }
             // Files from the command line go with the first message.
-            let input = Input { text: "${given.text}${library.expand(line)? ?? line.clone()}", images: given.images.clone() }
+            let input = Input { text: "${given.text}${library.expand(said)? ?? said.clone()}", images: given.images.clone() }
             given = Input.of("")
             agent.prompt(input, { e => print_event(mode, e) }, { name, args, doubt => guard.word(name, args, doubt) }, { => [] })?
         } catch {
@@ -463,7 +490,7 @@ priv fn connected(agent: std.sync.Mutex<Agent>, first: Input, library: Library, 
     agent.with { mut a =>
         a.hub = hub.clone()
         try {
-            converse(mut a, first, library, mode, guard)?
+            converse(mut a, first.clone(), library, mode, guard)?
             ""
         } catch {
             ChatError { message, .. } => message

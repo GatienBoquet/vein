@@ -17,7 +17,7 @@ priv const TP_SCALE: [i64; 10] = [0,0,604800000000000,86400000000000,36000000000
 priv struct TpTime { day: i64 = 0, ns: i64 = 0, zone: Value = UNDEFINED, cal: u32 = 0 }
 
 priv fn install_temporal(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: tp_dispatch })
+    let m = rt.add_mod(NativeMod.Tp)
     let ns = rt.new_state_object(rt.proto(P_OBJECT), TP_STATE + 8, [Value.uint(m.to_u64()), Value.uint(rt.realm.to_u64())])
     rt.set_tag(ns, "Temporal")
     rt.define_global("Temporal", ns)

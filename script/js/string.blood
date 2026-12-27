@@ -2,7 +2,7 @@
 namespace js
 
 priv fn install_strings(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: string_dispatch })
+    let m = rt.add_mod(NativeMod.String)
     let p = rt.new_object_with(rt.proto(P_OBJECT), CLASS_STRING, 1)
     rt.set_hidden(p, 0, EMPTY_STRING)
     rt.set_intrinsic(P_STRING, p)

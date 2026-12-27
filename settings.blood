@@ -16,6 +16,11 @@ pub struct Settings {
     pub web_search: bool = true
     /// Let the model write scripts that call the tools.
     pub codemode: bool = true
+    /// Let the model start subagents, and the model those use, empty for the same.
+    pub agents: bool = true
+    pub agent_model: str = ""
+    /// Run the calls of the user's own extensions without asking.
+    pub trust_extensions: bool = false
     /// One of `CONSENTS`.
     pub permission: str = "ask"
     /// The model that reviews calls, empty for Vein's choice.
@@ -46,6 +51,9 @@ priv fn Settings.set(mut s: Settings, path: str, key: str, value: str) fails { C
         "auto_compact" => { s.auto_compact = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
         "web_search" => { s.web_search = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
         "codemode" => { s.codemode = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
+        "agents" => { s.agents = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
+        "agent_model" => { s.agent_model = c.as_str() ?? fail setting_wrong(path, key, "text in quotes") }
+        "trust_extensions" => { s.trust_extensions = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
         "permission" => {
             s.permission = c.as_str() ?? ""
             if consent_of(s.permission).is_none() { fail setting_wrong(path, key, "one of \"ask\", \"review\", \"auto\"") }
@@ -111,6 +119,9 @@ pub fn Settings.save(s: Settings, config: str) needs { std.sys.Fs } fails { Chat
     put_setting(mut fields, "auto_compact", "${s.auto_compact}", "${plain.auto_compact}")
     put_setting(mut fields, "web_search", "${s.web_search}", "${plain.web_search}")
     put_setting(mut fields, "codemode", "${s.codemode}", "${plain.codemode}")
+    put_setting(mut fields, "agents", "${s.agents}", "${plain.agents}")
+    put_setting(mut fields, "agent_model", setting_text(s.agent_model), setting_text(plain.agent_model))
+    put_setting(mut fields, "trust_extensions", "${s.trust_extensions}", "${plain.trust_extensions}")
     put_setting(mut fields, "permission", setting_text(s.permission), setting_text(plain.permission))
     put_setting(mut fields, "reviewer", setting_text(s.reviewer), setting_text(plain.reviewer))
     let b = std.bytes.Bytes.new()
@@ -123,10 +134,17 @@ pub fn Settings.save(s: Settings, config: str) needs { std.sys.Fs } fails { Chat
     let text = try { std.json.format_pretty(b.to_str()?)? } catch { _ => fail ChatError { message: "$path could not be written." } }
     try {
         std.sys.Fs.make_dir_all(config)?
+    } catch { e => fail ChatError { message: io_message(e) } }
+    replace_file(path, std.bytes.of_str("$text\n").view_of())?
+}
+
+/// Writes a file of the user's settings in one step, so that it is never half there.
+fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ChatError } {
+    try {
         // Someone who keeps the file elsewhere and links to it keeps the link.
         let target = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() }
         let f = std.sys.AtomicFile.create(target, 0o600)?
-        let wrote = try f.write_all(std.bytes.of_str("$text\n").view_of())
+        let wrote = try f.write_all(bytes)
         match wrote {
             .Ok(_) => std.sys.AtomicFile.commit(move f)?
             .Err(e) => {

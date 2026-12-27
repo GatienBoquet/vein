@@ -50,7 +50,7 @@ pub fn Runtime.iter_result(mut rt: Runtime, v: Value, done: bool) -> Value {
 }
 
 priv fn install_iterators(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: iterator_dispatch })
+    let m = rt.add_mod(NativeMod.Iterator)
     let iterator = rt.proto(P_ITERATOR)
     rt.install(iterator, m, [Def { name: "@@iterator", id: 0 }])
     let array = rt.proto(P_ARRAY)

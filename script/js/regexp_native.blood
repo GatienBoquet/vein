@@ -66,7 +66,7 @@ priv const RX_LEGACY: [str; 19] = [
 ]
 
 pub fn install_regexp(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: rx_dispatch })
+    let m = rt.add_mod(NativeMod.Rx)
     let proto = rt.proto(P_REGEXP)
     let ctor = rt.new_ctor(m, 0, "RegExp", 2, proto)
     rt.set_intrinsic(F_REGEXP, ctor)

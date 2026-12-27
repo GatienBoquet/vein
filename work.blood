@@ -17,6 +17,9 @@ pub struct Desk {
     pub list: bool
     pub skills: bool
     pub mcp: bool
+    pub plugs: bool
+    /// Run the calls of the user's own extensions without asking.
+    pub free: bool
     /// Whether to load what the folder brings along, unless the screen asks first.
     pub trusted: bool
 }
@@ -32,8 +35,8 @@ const TICK: u64 = 100000000
 /// Whether a call needs the user's word: any command, and changes that `leaves_work` tells of.
 pub fn needs_word(name: str, args: str, cwd: str) -> bool needs { std.sys.Fs } {
     match name {
-        // A script does nothing by itself: each call it makes is asked about.
-        "read" | "codemode" => false
+        // A script or a subagent does nothing by itself: each call it makes is asked about.
+        "read" | "codemode" | "agent" => false
         "write" | "edit" => {
             let path = call_view(name, args).path
             if path.starts_with("$cwd/") { path = path[cwd.len() + 1..].clone() }
@@ -62,12 +65,14 @@ priv fn leaves_work(path: str, cwd: str) -> bool needs { std.sys.Fs } {
 /// Whether the folder is trusted, and what it would load when nobody has decided that yet.
 pub struct Project { pub trusted: bool, pub ask: Vec<str>, pub root: str }
 
-pub fn project_of(config: str, home: str, cwd: str, skills: bool, mcp: bool) -> Project needs { std.sys.Fs } {
+pub fn project_of(config: str, home: str, cwd: str, skills: bool, mcp: bool, plugs: bool) -> Project needs { std.sys.Fs } {
     let real = real_path(cwd)
     let root = git_root(real)
     let brings: Vec<str> = if skills { Library.paths_between(real, root, config, home) } else { [] }
     let servers = std.path.join(root, ".vein/mcp.json")
     if mcp && servers != std.path.join(config, "mcp.json") && (std.sys.Fs.exists(servers) ?? false) { brings.push(servers) }
+    let theirs = project_plugs(root)
+    if plugs && theirs != std.path.join(config, "extensions") && plug_files(theirs).len() > 0 { brings.push(theirs) }
     if brings.len() == 0 { return Project { trusted: false, ask: [], root } }
     match is_trusted_within(config, real, root) {
         .Some(yes) => Project { trusted: yes, ask: [], root }
@@ -95,10 +100,11 @@ priv struct Crew {
     agent: Agent
     library: Library
     ready: bool = false
+    trusted: bool = false
 }
 
 /// What the third task gets ready.
-priv struct Kit { library: Library, hub: Hub }
+priv struct Kit { library: Library, hub: Hub, plugs: Plugs, trusted: bool }
 
 pub fn run_screen(move a: Agent, mut s: Screen, desk: Desk) -> i32
     needs {
@@ -163,8 +169,14 @@ pub fn run_screen(move a: Agent, mut s: Screen, desk: Desk) -> i32
         std.tasks.Task.join_ok(move worker)
         status
     }
-    while kits.try_recv().ok() is .Some(kit) { kit.hub.close() }
-    crew.with { c => c.agent.hub.close() }
+    while kits.try_recv().ok() is .Some(kit) {
+        kit.hub.close()
+        kit.plugs.close()
+    }
+    crew.with { c =>
+        c.agent.hub.close()
+        c.agent.plugs.close()
+    }
     status
 }
 
@@ -241,9 +253,11 @@ priv fn prepare(desk: Desk, around: Around, trust: std.sync.Channel<(bool, bool)
     }
     let library = if desk.skills { Library.load_trusted(desk.config, desk.home, desk.cwd, trusted) } else { Library.none() }
     tell(inbox, waker, Msg.Library { library: library.clone() })
+    let plugs = if desk.plugs { Plugs.load(desk.config, project_root(desk.cwd), trusted, desk.free) } else { Plugs {} }
+    tell(inbox, waker, Msg.Plugs { report: plugs.report.clone(), problems: plugs.problems.clone(), commands: plugs.menu(), again: false })
     let hub = if desk.mcp { open_hub(desk.config, desk.cwd, trusted, around.env) } else { Hub.none() }
     tell(inbox, waker, Msg.Servers { report: hub.report.clone() })
-    let _ = kits.send(Kit { library, hub })
+    let _ = kits.send(Kit { library, hub, plugs, trusted })
 }
 
 /// Does the agent's jobs one at a time until the screen closes.
@@ -289,6 +303,17 @@ priv fn work(crew: std.sync.Mutex<Crew>, desk: Desk, jobs: std.sync.Channel<Job>
                     turn_to(crew, session, h, inbox, waker)
                     retell(crew, path, inbox, waker)
                 } catch { e => tell(inbox, waker, Msg.Note { text: io_message(e), bad: true }) }
+            }
+            .Reload => crew.with { mut c =>
+                if !c.ready && kits.len() > 0 { let _ = try c.settle(kits) }
+                if !c.ready {
+                    tell(inbox, waker, Msg.Note { text: "Vein is still getting ready. Try again in a moment.", bad: false })
+                } else {
+                    c.agent.plugs.close()
+                    c.agent.plugs = if desk.plugs { Plugs.load(desk.config, project_root(desk.cwd), c.trusted, desk.free) } else { Plugs {} }
+                    let p = c.agent.plugs
+                    tell(inbox, waker, Msg.Plugs { report: p.report.clone(), problems: p.problems.clone(), commands: p.menu(), again: true })
+                }
             }
             .Name(name) => {
                 try { crew.with { mut c => c.agent.session.rename(name)? } } catch { e => tell(inbox, waker, Msg.Note { text: io_message(e), bad: true }) }
@@ -355,6 +380,16 @@ priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, cwd: str, steers: std.sync
                 .Prompt { input, setup } => {
                     let first = c.first(input, setup, kits, inbox, waker)?
                     let library = c.library.clone()
+                    let typed = c.agent.plug_command(
+                        first.text,
+                        { e => tell(inbox, waker, Msg.Agent { event: e.clone() }) },
+                        { name, args, doubt => ask(name, args, doubt, cwd, answers, mode, inbox, waker) },
+                    )?
+                    if typed is .Some(.Shown(text)) {
+                        if text.len() > 0 { tell(inbox, waker, Msg.Note { text: text.clone(), bad: false }) }
+                        return ""
+                    }
+                    if typed is .Some(.Prompt(text)) { first.text = text.clone() }
                     c.agent.prompt(
                         first,
                         { e => if e is .Text { .. } { pace.tell(inbox, waker, e) } else { tell(inbox, waker, Msg.Agent { event: e.clone() }) } },
@@ -377,6 +412,17 @@ priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, cwd: str, steers: std.sync
     }
 }
 
+/// Takes in what the third task got ready.
+priv fn Crew.settle(mut c: Crew, kits: std.sync.Channel<Kit>) fails { ChatError } {
+    let kit = try { kits.recv()? } catch { _ => fail ChatError { message: STOPPED.clone() } }
+    c.ready = true
+    c.trusted = kit.trusted
+    c.library = kit.library.clone()
+    c.agent.hub = kit.hub.clone()
+    c.agent.plugs = kit.plugs.clone()
+    c.agent.system.push(kit.library.prompt())
+}
+
 /// The prompt as the agent gets it. The first one waits here for the skills and MCP servers. When
 /// it can't go to the agent, the screen gets it back.
 priv fn Crew.first(mut c: Crew, input: Input, setup: Setup, kits: std.sync.Channel<Kit>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Input
@@ -385,11 +431,7 @@ priv fn Crew.first(mut c: Crew, input: Input, setup: Setup, kits: std.sync.Chann
     try {
         if !c.ready {
             if kits.len() == 0 { tell(inbox, waker, Msg.Waiting { what: "the MCP servers" }) }
-            let kit = try { kits.recv()? } catch { _ => fail ChatError { message: STOPPED.clone() } }
-            c.ready = true
-            c.library = kit.library.clone()
-            c.agent.hub = kit.hub.clone()
-            c.agent.system.push(kit.library.prompt())
+            c.settle(kits)?
             tell(inbox, waker, Msg.Waiting { what: "" })
         }
         c.agent.use_setup(setup)

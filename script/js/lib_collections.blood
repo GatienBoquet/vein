@@ -2,7 +2,7 @@ namespace js
 
 /// Operation numbers 0..31 on Map, +32 on Set, +64 on WeakMap, +96 on WeakSet.
 priv fn install_lib(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: collection_dispatch })
+    let m = rt.add_mod(NativeMod.Collection)
     install_collection(mut rt, m, "Map", 0)
     install_collection(mut rt, m, "Set", 32)
     install_set_ops(mut rt, m)

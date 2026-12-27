@@ -61,6 +61,54 @@ return files.filter(f => f.text.includes("oldName")).map(f => f.path);
 
 `--no-codemode`, or `"codemode": false` in `settings.json`, takes it away.
 
+## Subagents
+
+For a search whose reading would fill the conversation, or for parts of a job that don't depend on each other, the model can start subagents: copies of itself with the same tools and an empty conversation. Up to eight work at the same time, and only their final reports come back.
+
+- Each has a line with what it does right now, its calls and the tokens it took that were not in the cache. Ctrl-O shows its task, every call and its report. Esc stops all of them.
+- Their calls ask like any other, one question at a time, or go to the reviewer, who is told what you asked for and not what the agent told the subagent.
+- They can't start others, and what they did is not saved with the session, only their reports.
+- They cost tokens: each reads what it needs for itself. You can ask for them ("look at the four services with a subagent each") or tell the model not to use any.
+
+`"agent_model"` in `settings.json` gives them another model than the one in use. `--no-agents`, or `"agents": false`, takes them away.
+
+## Extensions
+
+A `.js` file in `~/.vein/extensions` adds tools, commands and hooks. It needs no Node and no build step. Three to start from are in [`examples/extensions`](../examples/extensions). `/extensions` lists what is loaded, `/reload` loads the files again after a change, and `--no-extensions` loads none.
+
+```js
+// A tool for the model. `parameters` is a JSON schema, or for short names with a description or a schema; `?` makes one optional.
+vein.tool({
+  name: "word_count",
+  description: "Counts the words of a file",
+  parameters: { path: "The file", "least?": { type: "number" } },
+  async run({ path, least = 1 }) {
+    const text = await tools.read({ path });
+    return text.split(/\s+/).filter(w => w.length >= least).length;
+  },
+});
+
+// A command for you: /review src. What it returns is shown; { prompt } goes to the model instead.
+vein.command({ name: "review", description: "review a folder", run: text => ({ prompt: `Review the code in ${text || "."}.` }) });
+
+// Before a call: { block: "why" } stops it, changed `args` are what runs.
+vein.on("call", ({ tool, args }) => { if (args.path?.endsWith(".env")) return { block: "Secrets stay closed." } });
+// After a call: a text you return takes the place of the result.
+vein.on("result", ({ tool, args, text, error }) => {});
+// Your message is about to go out: a text you return is added below it.
+vein.on("prompt", async ({ text }) => "Branch: " + (await tools.bash("git branch --show-current")).output.trim());
+// The agent is done; `text` is its last answer.
+vein.on("done", async ({ text }) => {});
+```
+
+- `tools.read`, `tools.bash`, `tools.edit` and `tools.write` work as in codemode. `console.log` shows you a line. `store(key, value)` and `load(key)` keep JSON values in `NAME.json` beside the file, for the next start too; variables last until Vein closes or you reload.
+- Extensions run on the engine of codemode with the same limits: no files, network, programs, `import` or timers but through the tools.
+- **Their calls ask like the model's.** `"trust_extensions": true` in `settings.json` lets those of your own extensions run without a question.
+- The hooks see the calls of scripts and subagents too, but not those that extensions make. When a `call` hook fails, the call does not run; when another hook fails, you get a note.
+- A subagent has the extensions too, with variables of its own; what `store` keeps is the same for all.
+- A project can bring extensions in `.vein/extensions`. They are loaded once you say that you trust the folder, always ask, and keep their values only until Vein closes.
+- Names of Vein's own tools and commands can't be taken. A command of an extension that you send while the agent works runs once it is done.
+
 ## The screen
 
 | Key | Does |
@@ -88,6 +136,7 @@ Windows Terminal keeps Alt-Enter and Ctrl-V for itself, hence Ctrl-Q and Alt-V. 
 | `/new`, `/resume`, `/name` | sessions |
 | `/session`, `/export`, `/copy` (`/copy all` for the whole conversation) | facts about the session; write it as HTML or `.md`; copy the last answer |
 | `/settings`, `/mcp`, `/help` | defaults; MCP servers; keys |
+| `/extensions`, `/reload` | what extensions add; load them again after a change |
 | `/permissions` | who decides about commands: you, a second model, or nobody |
 | `/auto` | stops or starts asking before commands |
 | `/quit` | leaves |
@@ -105,10 +154,11 @@ All of this is a check on the agent, not a sandbox: a command you allow has all 
 
 They are in `~/.vein`, or the folder in `VEIN_DIR`.
 
-- `settings.json`: `model`, `base_url`, `chatgpt`, `thinking`, `window` (tokens the model takes, when the server doesn't say), `auto_compact`, `web_search`, `codemode`, `permission` (`ask`, `review` or `auto`) and `reviewer`. Options come first, then the environment, then this file.
+- `settings.json`: `model`, `base_url`, `chatgpt`, `thinking`, `window` (tokens the model takes, when the server doesn't say), `auto_compact`, `web_search`, `codemode`, `agents`, `agent_model`, `trust_extensions`, `permission` (`ask`, `review` or `auto`) and `reviewer`. Options come first, then the environment, then this file.
 - `AGENTS.md`, or else `CLAUDE.md`: instructions for every project. Those of the project and the folders above it are read too, without asking; `--no-context-files` leaves all of them out.
 - `skills/NAME/SKILL.md`: skills in the [Agent Skills](https://agentskills.io) format, also read from `~/.agents/skills`. The model reads one when it needs it, or you call it with `/skill:NAME`.
 - `prompts/NAME.md`: prompt templates, called with `/NAME arguments`. `$1`, `$2` and `$@` stand for the arguments.
+- `extensions/NAME.js`: extensions, and `NAME.json` beside one that keeps values.
 - `mcp.json`: MCP servers, over stdio or HTTP.
 - `sessions/`, with a folder of its own for the ChatGPT plan (`chatgpt/`) and for OpenAI with a key (`openai/`): one JSONL file per session, by folder. `-c` carries on the latest, `--resume` lists them.
 

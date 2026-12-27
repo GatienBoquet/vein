@@ -259,7 +259,7 @@ priv fn promise_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool
 }
 
 priv fn install_promise(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: promise_dispatch })
+    let m = rt.add_mod(NativeMod.Promise)
     rt.promise_mod = m
     let p = rt.proto(P_PROMISE)
     let ctor = rt.new_ctor(m, 0, "Promise", 1, p)

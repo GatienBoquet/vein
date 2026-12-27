@@ -3,7 +3,7 @@
 namespace js
 
 priv fn install_clone(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: clone_dispatch })
+    let m = rt.add_mod(NativeMod.Clone)
     let f = rt.new_native(m, 0, "structuredClone", 1)
     rt.define_global("structuredClone", f)
 }

@@ -101,8 +101,7 @@ pub fn only_looks(command: str) -> bool {
 }
 
 /// What the reviewer reads: what the user said, newest last, and the call.
-pub fn review_request(h: History, name: str, args: str, cwd: str) -> str {
-    let said = user_words(h)
+pub fn review_request(said: Vec<str>, name: str, args: str, cwd: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("Working folder: $cwd\n\n<developer>\n")
     let from = said.len() - std.num.min(said.len(), REVIEW_WORDS)
@@ -121,7 +120,7 @@ pub fn review_request(h: History, name: str, args: str, cwd: str) -> str {
 
 /// The messages of the conversation that the user wrote. Notes that stand in for summarised ones
 /// were written by a model, so they are left out, and so is what the user's own commands printed.
-priv fn user_words(h: History) -> Vec<str> {
+pub fn user_words(h: History) -> Vec<str> {
     let out: Vec<str> = []
     let array = h.array(if h.summary.len() > 0 { 1 } else { 0 }, h.len())
     let items = std.json.Cursor.new(array.view_of())
@@ -152,13 +151,13 @@ pub fn read_review(answer: str) -> str {
 
 /// Asks the reviewer about a call. The answer is empty when it may run, else why the user should
 /// look at it. `m` is the model of the conversation, whose sign-in or key is used.
-pub fn review(m: Model, reviewer: str, h: History, name: str, args: str, cwd: str) -> str
+pub fn review(m: Model, reviewer: str, said: Vec<str>, name: str, args: str, cwd: str) -> str
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     if name == "bash" && only_looks(call_view(name, args).title) { return "" }
     if args.len() > REVIEW_BYTES { return "too long to be reviewed" }
     let judge = reviewer_model(m, reviewer)
     let ask = History.new()
-    ask.add(text_message("user", review_request(h, name, args, cwd)).view_of())
+    ask.add(text_message("user", review_request(said, name, args, cwd)).view_of())
     race {
         {
             let got = try chat(judge, REVIEWER, ask, [], { _ => () })

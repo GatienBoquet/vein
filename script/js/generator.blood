@@ -29,7 +29,7 @@ priv fn function_proto(f: js.ast.Func) -> u32 {
 }
 
 priv fn install_generators(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: generator_dispatch })
+    let m = rt.add_mod(NativeMod.Generator)
     let ctor = rt.get(rt.proto(P_FUNCTION), js.sym.CONSTRUCTOR) ?? UNDEFINED
     for i in P_GENERATOR_FUNCTION..=P_ASYNC_GENERATOR_FUNCTION {
         let p = rt.proto(i)

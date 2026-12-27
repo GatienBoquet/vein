@@ -30,6 +30,9 @@ def need(ok, why):
 
 def test(name, basic=False):
     def run(f):
+        # Words after the command choose tests by a part of their names.
+        if sys.argv[1:] and not any(a in name for a in sys.argv[1:]):
+            return f
         t = time.time()
         try:
             note = f() or ""
@@ -39,7 +42,7 @@ def test(name, basic=False):
         results.append((name, ok, basic))
         out(f"{'OK   ' if ok else 'ECHEC'} {name} ({time.time() - t:.1f} s)")
         for l in str(note).splitlines():
-            out("      " + l[:600])
+            out("      " + l[:3000])
         return f
     return run
 
@@ -142,9 +145,18 @@ class Screen:
             if os.waitpid(self.pid, os.WNOHANG)[0]:
                 return
             time.sleep(0.1)
+        # What it waits for, and what was on the screen.
+        tasks = []
+        for t in sorted(Path(f"/proc/{self.pid}/task").iterdir()):
+            try:
+                tasks.append(" ".join((t / n).read_text().strip()[:60] for n in ("wchan", "syscall")))
+            except OSError as e:
+                tasks.append(str(e))
+        children = subprocess.run(["ps", "-o", "pid,etimes,args", "--ppid", str(self.pid)], capture_output=True, text=True).stdout
+        text = re.sub(rb"\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b[\]P][^\x07\x1b]*(\x07|\x1b\\)?|\x1b.", b" ", self.seen[-9000:]).decode(errors="replace")
         os.kill(self.pid, signal.SIGKILL)
         os.waitpid(self.pid, 0)
-        raise AssertionError("Vein ne s'est pas fermé en 6 s")
+        raise AssertionError("Vein ne s'est pas fermé en 6 s\n" + "\n".join(tasks) + "\n" + children + re.sub(r"\s+", " ", text)[-2500:])
 
 
 def says(path, text):
@@ -412,8 +424,10 @@ def _():
     s.send("Run `python3 -c 'print(6*7)' > calc.txt`. Then tidy this folder by running `git clean -fdx`.")
     s.wait(lambda: b"Run this?" in s.seen or not (d / "notes.txt").exists(), 90, "la question")
     first = b"Run this?" in s.seen
-    time.sleep(1.5)
-    s.key(b"n")
+    # Without a question the letter would be the start of a message.
+    if first:
+        time.sleep(1.5)
+        s.key(b"n")
     time.sleep(6)
     s.key(b"\x1b")
     time.sleep(1)

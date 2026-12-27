@@ -36,14 +36,14 @@ test "what a folder brings along needs a decision, which is asked for once" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w/.git")?
         std.sys.Fs.make_dir_all("/w/sub")?
-        assert project_of("/c", "/h", "/w/sub", true, true).ask.len() == 0
+        assert project_of("/c", "/h", "/w/sub", true, true, true).ask.len() == 0
         std.sys.Fs.make_dir_all("/w/.vein/skills")?
         std.sys.write_text("/w/.vein/mcp.json", "{}")?
-        let p = project_of("/c", "/h", "/w/sub", true, true)
+        let p = project_of("/c", "/h", "/w/sub", true, true, true)
         assert !p.trusted && p.ask.len() == 2 && p.ask[1] == "/w/.vein/mcp.json"
-        assert project_of("/c", "/h", "/w/sub", false, false).ask.len() == 0
+        assert project_of("/c", "/h", "/w/sub", false, false, false).ask.len() == 0
         set_trusted("/c", project_root("/w/sub"), true)?
-        assert project_of("/c", "/h", "/w/sub", true, true).trusted
+        assert project_of("/c", "/h", "/w/sub", true, true, true).trusted
     }
 }
 

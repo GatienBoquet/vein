@@ -86,7 +86,7 @@ priv fn weak_call(mut rt: Runtime, op: u32, set: bool, o: Value, x: Value, y: Va
 }
 
 priv fn install_weak(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: weak_dispatch })
+    let m = rt.add_mod(NativeMod.Weak)
     let p = rt.proto(P_WEAK_REF)
     let ctor = rt.new_ctor(m, 0, "WeakRef", 1, p)
     rt.define_global("WeakRef", ctor)

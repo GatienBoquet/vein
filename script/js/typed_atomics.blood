@@ -3,7 +3,7 @@
 namespace js
 
 priv fn install_atomics(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: atomics_dispatch })
+    let m = rt.add_mod(NativeMod.Atomics)
     let obj = rt.new_object()
     rt.define_global("Atomics", obj)
     rt.set_tag(obj, "Atomics")

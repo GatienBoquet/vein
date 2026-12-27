@@ -22,6 +22,8 @@ pub struct Host {
     /// Values kept for later scripts, as JSON.
     pub store: Map<str, str> = Map.new()
     pub exited: bool = false
+    /// `store` was changed since the last look.
+    pub stored: bool = false
 }
 
 /// A call to a tool: its number, the tool's name and its arguments as JSON.

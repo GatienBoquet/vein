@@ -6,7 +6,7 @@ Vein follows the design of the core of pi, <https://github.com/earendil-works/pi
 
 ## Blood Browser
 
-`script/js`, `script/base` and `script/unorm` are the JavaScript engine of Blood Browser, <https://github.com/context-dot-dev/blood-browser>, at commit 7930f96. The web platform, WebAssembly, Temporal, ShadowRealm and `Intl.Segmenter` were taken out; sorting by name, changing case and the remainder of integers were made faster.
+`script/js`, `script/base` and `script/unorm` are the JavaScript engine of Blood Browser, <https://github.com/context-dot-dev/blood-browser>, at commit 7930f96. The web platform, WebAssembly, Temporal, ShadowRealm and `Intl.Segmenter` were taken out; sorting by name, changing case and the remainder of integers were made faster, and the hooks for modules and page objects removed.
 
 MIT License
 

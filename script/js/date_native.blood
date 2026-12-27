@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_date(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: date_dispatch })
+    let m = rt.add_mod(NativeMod.Date)
     let p = rt.proto(P_DATE)
     let ctor = rt.new_ctor(m, 0, "Date", 7, p)
     rt.define_global("Date", ctor)

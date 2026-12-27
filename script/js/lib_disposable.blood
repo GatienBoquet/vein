@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_disposable(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: disposable_dispatch })
+    let m = rt.add_mod(NativeMod.Disposable)
     for offset in [0u32, 8u32] {
         let sync = offset == 0
         let p = rt.proto(if sync { P_DISPOSABLE_STACK } else { P_ASYNC_DISPOSABLE_STACK })

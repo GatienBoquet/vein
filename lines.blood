@@ -616,6 +616,11 @@ pub fn call_view(name: str, args: str) -> CallView {
                 let named = first.starts_with("//")
                 CallView { title: if named { first[2..].trim().clone() } else { "" }, path: "script.js", body: if named { code[first.len()..].trim().clone() } else { code }, edits: [] }
             }
+            "agent" => {
+                let prompt = c.str_or("prompt", "")?
+                let title = c.str_or("title", "")?
+                CallView { title: if title.trim().len() > 0 { title } else { first_lines(prompt, 1).trim().clone() }, path: "task.md", body: prompt, edits: [] }
+            }
             "web_search" => CallView { title: search_title(c)?, edits: [] }
             _ => CallView { title: args.clone(), edits: [] }
         }
@@ -667,6 +672,42 @@ pub fn Page.inner_tool(mut p: Page, name: str, args: str, text: str, is_error: b
     if c.edits.len() > 1 { title.push(" (${c.edits.len()} places)") }
     p.para([seg("↳ ${visible(name)} ", .Quiet), seg(title, .Quiet)], "  ", "    ", .Faint, .None)
     if is_error { p.para([seg(first_lines(clean(text), 3).trim(), .Danger)], "    ", "    ", .Faint, .None) }
+}
+
+/// One call of a subagent in a line.
+pub fn step_line(name: str, args: str) -> str {
+    let c = call_view(name, args)
+    "${visible(name)} ${first_lines(visible(c.title), 1).trim()}"
+}
+
+/// Steps of a subagent that are shown while it works.
+const STEPS: u64 = 3
+
+/// A subagent: what it is for, what it does right now, and in the end how much that was. `full` shows its task, every step and
+/// its report.
+pub fn Page.helper(mut p: Page, args: str, steps: Vec<str>, tokens: u64, out: Option<str>, is_error: bool, full: bool, inner: bool) {
+    let c = call_view("agent", args)
+    let ink: Ink = if is_error { .Danger } else if out.is_some() { .Ok } else { .Warn }
+    let title = first_lines(visible(c.title), 1).trim().clone()
+    let pad = if inner { "    " } else { "  " }
+    p.para([seg("agent ", if inner { .Quiet } else { .Strong }), seg(title, if inner { .Quiet } else { .Text })], if inner { "  ↳ " } else { "● " }, pad, ink, .None)
+    if full { for row in visible(c.body).trim().split("\n") { p.para([seg(row, .Quiet)], "$pad│ ", "$pad│ ", .Faint, .None) } }
+    let from = if full { 0 } else if out.is_some() { steps.len() } else { steps.len() - std.num.min(steps.len(), STEPS) }
+    for i in from..steps.len() {
+        let line = Page { lines: [], width: p.width }
+        line.para([seg(steps[i], .Quiet)], "$pad↳ ", "$pad  ", .Faint, .None)
+        if full { p.lines.append_cloned(line.lines) } else { p.lines.push(line.lines[0].clone()) }
+    }
+    if steps.len() > 0 || tokens > 0 {
+        p.para([seg("${steps.len()} ${if steps.len() == 1 { "call" } else { "calls" }}${if tokens > 0 { " · ${roughly(tokens)} tokens" } else { "" }}", .Faint)], pad, pad, .Faint, .None)
+    }
+    let .Some(text) = out else { return }
+    if is_error {
+        p.para([seg(if full { clean(text).trim() } else { first_lines(clean(text), 3).trim() }, .Danger)], pad, pad, .Faint, .None)
+    } else if full {
+        p.blank()
+        p.markdown(text)
+    }
 }
 
 /// A tool call and what came of it. `out` is absent while it runs or waits for the user's word, and

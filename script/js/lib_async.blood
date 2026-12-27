@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_lib_async(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: lib_async_dispatch })
+    let m = rt.add_mod(NativeMod.LibAsync)
     let ap = rt.proto(P_ASYNC_ITERATOR)
     rt.install(ap, m, [
         Def { name: "@@asyncIterator", id: 0 }

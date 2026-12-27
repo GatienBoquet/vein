@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_math(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: math_dispatch })
+    let m = rt.add_mod(NativeMod.Math)
     let obj = rt.new_object()
     rt.set_tag(obj, "Math")
     rt.define_global("Math", obj)

@@ -74,3 +74,53 @@ test "sorting by name is quick and in the usual order" {
     assert play("return ['f10','f2'].sort((x, y) => x.localeCompare(y, undefined, {numeric: true})).join()", { c => echo(c) }) == "f2,f10"
     assert play("return 'aB1é'.toUpperCase() + 'aB1'.toLowerCase() + 'ab'.toLowerCase()", { c => echo(c) }) == "AB1Éab1ab"
 }
+
+/// Runs what `serve` started, with `echo` for its calls.
+priv fn served(mut m: Machine, kind: str, name: str, json: str) -> str {
+    m.serve(kind, name, json)
+    loop {
+        let state = m.run()
+        let calls = m.take()
+        for c in calls { m.give(c.id, echo(c)) }
+        if state is .Waiting && calls.len() > 0 { continue }
+        let end = over(state)
+        return if end == "done" { m.value() } else { "! $end" }
+    }
+}
+
+test "an extension registers things and answers for them again and again" {
+    let m = Machine.extension("""
+let n = 0
+vein.tool({ name: "count", description: "Counts", parameters: { by: "How far", "to?": { type: "number" } }, run: async a => { n += Number(a.by); const t = await tools.read({ path: "x" }); return { n, t } } })
+vein.command({ name: "go", run: t => t === "ask" ? { prompt: "do it" } : "went " + t })
+vein.on("call", c => { if (c.args.path === ".env") return { block: "secret" }; if (c.tool === "bash") c.args.command += " -v" })
+vein.on("result", r => r.error ? undefined : r.text + "!")
+vein.on("prompt", p => p.text.includes("time") ? "It is noon." : null)
+""", [Tool { name: "read", about: "" }], Map.new(), 0.0, [1u8])
+    assert over(m.run()) == "done"
+    assert m.list() == r#"{"tools":[{"name":"count","description":"Counts","parameters":{"type":"object","required":["by"],"properties":{"by":{"type":"string","description":"How far"},"to":{"type":"number"}}}}],"commands":[{"name":"go","description":""}],"call":true,"result":true,"prompt":true,"done":false}"#
+    assert served(mut m, "tool", "count", r#"{"by":"2"}"#) == r#"{"text":"{\"n\":2,\"t\":\"read {\\\"path\\\":\\\"x\\\"}\"}"}"#
+    assert served(mut m, "tool", "count", r#"{"by":"3"}"#).contains("5")
+    assert served(mut m, "command", "go", r#"{"text":"far"}"#) == r#"{"text":"went far"}"#
+    assert served(mut m, "command", "go", r#"{"text":"ask"}"#) == r#"{"prompt":"do it"}"#
+    assert served(mut m, "call", "read", r#"{"path":".env"}"#) == r#"{"block":"secret"}"#
+    assert served(mut m, "call", "read", r#"{"path":"a"}"#) == "{}"
+    assert served(mut m, "call", "bash", r#"{"command":"ls"}"#) == r#"{"args":"{\"command\":\"ls -v\"}"}"#
+    assert served(mut m, "result", "read", r#"{"args":{},"text":"a","error":false}"#) == r#"{"text":"a!"}"#
+    assert served(mut m, "result", "read", r#"{"args":{},"text":"a","error":true}"#) == "{}"
+    assert served(mut m, "prompt", "", r#"{"text":"what time"}"#) == r#"{"text":"It is noon."}"#
+    // One that is stopped in the middle leaves nothing behind.
+    m.serve("tool", "count", r#"{"by":"1"}"#)
+    assert over(m.run()) == "waiting"
+    assert served(mut m, "command", "go", r#"{"text":"on"}"#) == r#"{"text":"went on"}"#
+    assert served(mut m, "tool", "nope", "{}").starts_with("! TypeError")
+    m.close()
+}
+
+test "mistakes of an extension are said with their place" {
+    for (code, want) in [("vein.tool({ name: 'a b', run() {} })", "the name may hold"), ("\nvein.on('later', () => 1)", "vein.on knows"), ("vein.command({ name: 'a' })", "needs a function run"), ("let = 1 1", "SyntaxError"), ("vein.tool = 1", "")] {
+        let m = Machine.extension(code, [], Map.new(), 0.0, [1u8])
+        assert over(m.run()).contains(want)
+        m.close()
+    }
+}

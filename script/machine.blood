@@ -29,6 +29,10 @@ pub linear struct Machine {
     priv main: js.Root
     /// What went wrong before it ran.
     priv broken: str = ""
+    /// For an extension: the two functions of `SERVICE`, and what the last call gave.
+    priv list: Option<js.Root> = .None
+    priv serve: Option<js.Root> = .None
+    priv value: str = ""
 }
 
 /// The most a script may print, in bytes. More is a mistake in the script.
@@ -45,12 +49,88 @@ const LOAD: u32 = 6
 const ABOUT: u32 = 7
 const NO_TIMERS: u32 = 8
 
+/// What an extension finds under `vein`, and the way in to what it registers there.
+const SERVICE: str = r#"(() => {
+  const tools = new Map, commands = new Map, hooks = { call: [], result: [], prompt: [], done: [] };
+  const text = v => v === undefined || v === null ? "" : typeof v === "string" ? v : JSON.stringify(v);
+  const must = (ok, why) => { if (!ok) throw new TypeError(why) };
+  const add = (map, what, it, pattern) => {
+    must(it && typeof it === "object", "vein." + what + " takes an object");
+    must(typeof it.name === "string" && pattern.test(it.name), "vein." + what + ": the name may hold letters, digits, _ and -");
+    must(typeof it.run === "function", "vein." + what + ": " + it.name + " needs a function run");
+    must(!map.has(it.name), "vein." + what + ": there are two called " + it.name);
+    map.set(it.name, it);
+  };
+  const schema = p => {
+    if (!p) return { type: "object", properties: {} };
+    if (p.type === "object") return p;
+    const out = { type: "object", required: [], properties: {} };
+    for (const [key, v] of Object.entries(p)) {
+      const name = key.replace(/\?$/, "");
+      if (name === key) out.required.push(name);
+      out.properties[name] = typeof v === "string" ? { type: "string", description: v } : v;
+    }
+    return out;
+  };
+  globalThis.vein = Object.freeze({
+    tool: t => add(tools, "tool", t, /^[a-zA-Z0-9_-]{1,64}$/),
+    command: c => add(commands, "command", c, /^[a-zA-Z0-9_-]{1,64}$/),
+    on: (event, f) => {
+      must(Object.hasOwn(hooks, event), "vein.on knows call, result, prompt and done");
+      must(typeof f === "function", "vein.on needs a function");
+      hooks[event].push(f);
+    },
+  });
+  const run = {
+    tool: async (name, x) => ({ text: text(await tools.get(name).run(x)) }),
+    command: async (name, x) => {
+      const r = await commands.get(name).run(x.text);
+      return r && typeof r === "object" && r.prompt !== undefined ? { prompt: text(r.prompt) } : { text: text(r) };
+    },
+    call: async (name, x) => {
+      const before = JSON.stringify(x);
+      for (const f of hooks.call) {
+        const r = await f({ tool: name, args: x });
+        if (r && r.block) return { block: r.block === true ? "An extension does not allow this call." : text(r.block) };
+        if (r && r.args) x = r.args;
+      }
+      const after = JSON.stringify(x);
+      return after === before ? {} : { args: after };
+    },
+    result: async (name, x) => {
+      const before = x.text;
+      for (const f of hooks.result) { const r = await f({ tool: name, args: x.args, text: x.text, error: x.error }); if (r !== undefined && r !== null) x.text = text(r) }
+      return x.text === before ? {} : { text: x.text };
+    },
+    prompt: async (name, x) => {
+      const out = [];
+      for (const f of hooks.prompt) { const r = text(await f({ text: x.text })); if (r) out.push(r) }
+      return { text: out.join("\n\n") };
+    },
+    done: async (name, x) => { for (const f of hooks.done) await f({ text: x.text }); return {} },
+  };
+  return [
+    () => JSON.stringify({
+      tools: [...tools.values()].map(t => ({ name: t.name, description: text(t.description), parameters: schema(t.parameters) })),
+      commands: [...commands.values()].map(c => ({ name: c.name, description: text(c.description) })),
+      ...Object.fromEntries(Object.entries(hooks).map(([k, list]) => [k, list.length > 0])),
+    }),
+    async (kind, name, json) => JSON.stringify(await run[kind](name, JSON.parse(json))),
+  ];
+})()"#
+
+/// Gets an extension ready: a script that registers tools, commands and hooks, and then stays. Run it like a script first; `list`
+/// tells what it registered, and `serve` starts one of them.
+pub fn Machine.extension(code: str, tools: Vec<Tool>, store: Map<str, str>, now_ms: f64, seed: [u8]) -> Machine { Machine.make(code, tools, store, now_ms, seed, true) }
+
 /// Gets a script ready. `code` is the body of an async function.
-pub fn Machine.start(code: str, tools: Vec<Tool>, store: Map<str, str>, now_ms: f64, seed: [u8]) -> Machine {
+pub fn Machine.start(code: str, tools: Vec<Tool>, store: Map<str, str>, now_ms: f64, seed: [u8]) -> Machine { Machine.make(code, tools, store, now_ms, seed, false) }
+
+priv fn Machine.make(code: str, tools: Vec<Tool>, store: Map<str, str>, now_ms: f64, seed: [u8], stays: bool) -> Machine {
     let host = web.Host.new(now_ms, seed)
     host.store = store.clone()
     let rt = js.Runtime.with_host(move host)
-    let m = rt.add_mod(js.NativeMod { f: dispatch })
+    let m = rt.add_mod(js.NativeMod.Desk)
     let list = rt.new_object()
     let all = rt.new_array([])
     for t in tools {
@@ -79,11 +159,24 @@ pub fn Machine.start(code: str, tools: Vec<Tool>, store: Map<str, str>, now_ms: 
     rt.define_global("console", console)
     let globals: [(str, u32); 8] = [("print", PRINT), ("text", PRINT), ("image", IMAGE), ("exit", EXIT), ("store", STORE), ("load", LOAD), ("describeTool", ABOUT), ("setTimeout", NO_TIMERS)]
     for i in 0..globals.len {
+        // An extension has no end of its own.
+        if stays && globals[i].1 == EXIT { continue }
         let f = rt.new_native(m, globals[i].1, globals[i].0, 1)
         rt.define_global(globals[i].0, f)
     }
     rt.set_heap_limit(268435456)
     rt.set_deadline(std.perf.now_ns() + COMPUTE)
+    let list_root: Option<js.Root> = .None
+    let serve_root: Option<js.Root> = .None
+    if stays {
+        // It can only fail through a mistake of Vein's own, which the first call then tells of.
+        if (try rt.eval_script(SERVICE, "vein")).ok() is .Some(pair) {
+            let l = rt.get(pair, js.Key.index(0)) ?? js.UNDEFINED
+            list_root = .Some(rt.root(l))
+            let f = rt.get(pair, js.Key.index(1)) ?? js.UNDEFINED
+            serve_root = .Some(rt.root(f))
+        }
+    }
     // On the first line, so that the numbers of the others are those the model wrote.
     let got = try rt.eval_script("(async()=>{${unfenced(code)}\n})()", "script")
     let broken = ""
@@ -95,13 +188,61 @@ pub fn Machine.start(code: str, tools: Vec<Tool>, store: Map<str, str>, now_ms: 
         }
     }
     let main = rt.root(v)
-    Machine { rt: move rt, main, broken }
+    Machine { rt: move rt, main, broken, list: list_root, serve: serve_root }
 }
 
 pub fn Machine.close(move m: Machine) {
     let Machine { rt, .. } = move m
     rt.close()
 }
+
+/// What an extension registered, as JSON: `tools`, `commands`, and whether it has hooks of each kind.
+pub fn Machine.list(mut m: Machine) -> str {
+    let .Some(root) = m.list else { return "{}" }
+    let f = m.rt.rooted(root)
+    m.rt.set_deadline(std.perf.now_ns() + COMPUTE)
+    let got = try m.rt.call(f, js.UNDEFINED, [])
+    match got {
+        .Ok(v) => if v.is_string() { m.rt.to_utf8(v) } else { "{}" }
+        .Err(_) => "{}"
+    }
+}
+
+/// Starts something an extension registered: `kind` is tool, command, call, result, prompt or done, `json` what it is given. Then
+/// run it like a script; `value` holds what came of it, as JSON. What an earlier one that was stopped left behind is dropped.
+pub fn Machine.serve(mut m: Machine, kind: str, name: str, json: str) {
+    // What still hangs on answers that came at the end of the last one runs now, and not into this one.
+    m.rt.set_deadline(std.perf.now_ns() + COMPUTE)
+    let _ = try m.rt.run_jobs()
+    for id in m.rt.host.open.keys() {
+        if m.rt.host.open.remove(id) is .Some(root) { m.rt.unroot(root) }
+    }
+    m.rt.host.asked.clear()
+    m.rt.host.out.clear()
+    m.rt.host.printed = 0
+    m.rt.unhandled.clear()
+    m.broken = ""
+    m.value = ""
+    let .Some(root) = m.serve else { m.broken = "The extension is not ready."; return }
+    let f = m.rt.rooted(root)
+    m.rt.set_deadline(std.perf.now_ns() + COMPUTE)
+    let args: Vec<js.Root> = []
+    for s in [kind.clone(), name.clone(), json.clone()] {
+        let v = m.rt.str(s)
+        args.push(m.rt.root(v))
+    }
+    let got = try m.rt.call(f, js.UNDEFINED, [m.rt.rooted(args[0]), m.rt.rooted(args[1]), m.rt.rooted(args[2])])
+    for r in args { m.rt.unroot(r) }
+    match got {
+        .Ok(p) => m.rt.set_root(m.main, p)
+        .Err(e) => { m.broken = trouble(mut m.rt, e.v) }
+    }
+}
+
+pub fn Machine.value(m: Machine) -> str { m.value.clone() }
+
+/// Whether `store` was used since the last time this was asked.
+pub fn Machine.stored(mut m: Machine) -> bool { std.mem.replace(mut m.rt.host.stored, false) }
 
 /// Goes on until the script needs an answer or is over. Calls it did not wait for are waited for all the same: a forgotten
 /// `await` must not lose a change to a file.
@@ -121,7 +262,10 @@ pub fn Machine.run(mut m: Machine) -> State {
     if m.rt.host.open.len() > 0 { return .Waiting }
     if state == 0 { return .Failed("The script waits for something that never comes: nothing it called is under way.") }
     let v = m.rt.hidden(p, 1)
-    if !v.is_undefined() {
+    if m.serve.is_some() {
+        m.value = if v.is_string() { m.rt.to_utf8(v) } else { "" }
+        m.rt.set_root(m.main, js.UNDEFINED)
+    } else if !v.is_undefined() {
         let line = shown(mut m.rt, v)
         put(mut m.rt, line)
         // Reading it may have run code of the script.
@@ -143,6 +287,8 @@ pub fn Machine.take(mut m: Machine) -> Vec<web.Call> { std.mem.take(mut m.rt.hos
 pub fn Machine.printed(mut m: Machine) -> Vec<web.Item> { std.mem.take(mut m.rt.host.out) }
 
 pub fn Machine.store(m: Machine) -> Map<str, str> { m.rt.host.store.clone() }
+
+pub fn Machine.set_store(mut m: Machine, values: Map<str, str>) { m.rt.host.store = values.clone() }
 
 /// Hands in what came of call `id`.
 pub fn Machine.give(mut m: Machine, id: u32, a: Answer) {
@@ -187,7 +333,7 @@ pub fn Machine.give(mut m: Machine, id: u32, a: Answer) {
 
 // --- what a script can call
 
-priv fn dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+fn dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
     let v = native(mut rt, id, js.Args { base, argc }) catch { js.Throw { v } => { return rt.threw(v) } }
     rt.ret = v
     true
@@ -254,6 +400,7 @@ priv fn native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.T
         STORE => {
             let key = rt.to_text(x)?
             let v = rt.arg(a, 1)
+            rt.host.stored = true
             if v.is_undefined() {
                 let _ = rt.host.store.remove(key)
                 return js.UNDEFINED

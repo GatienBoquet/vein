@@ -3,7 +3,7 @@ namespace js
 priv const F_ITERATOR_LIB: u32 = 119
 
 priv fn install_helpers(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: helper_dispatch })
+    let m = rt.add_mod(NativeMod.Helper)
     let p = rt.proto(P_ITERATOR)
     let ctor = rt.new_ctor(m, 0, "Iterator", 0, p)
     rt.set_intrinsic(F_ITERATOR_LIB, ctor)

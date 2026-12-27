@@ -3,7 +3,7 @@ namespace js
 priv const RAW_JSON: u32 = 90
 
 priv fn install_json(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: json_dispatch })
+    let m = rt.add_mod(NativeMod.Json)
     let obj = rt.new_object()
     rt.set_tag(obj, "JSON")
     rt.install(obj, m, [

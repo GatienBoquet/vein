@@ -3,7 +3,7 @@ namespace js
 /// Install after the intrinsic prototypes exist, before modules which add
 /// methods on String.prototype or wrap primitive values.
 pub fn install_jsnum(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: numeric_dispatch })
+    let m = rt.add_mod(NativeMod.Numeric)
     let p = rt.new_object_with(rt.proto(P_OBJECT), CLASS_NUMBER, 1)
     rt.set_hidden(p, 0, Value.int(0))
     rt.set_intrinsic(P_NUMBER, p)

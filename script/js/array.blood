@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_array(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: array_dispatch })
+    let m = rt.add_mod(NativeMod.Array)
     let p = rt.proto(P_ARRAY)
     let ctor = rt.new_ctor(m, 0, "Array", 1, p)
     rt.set_intrinsic(F_ARRAY, ctor)

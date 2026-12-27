@@ -1,18 +1,5 @@
 namespace js
 
-/// Set rt.module_loader = .Some(js.ModuleLoader { load: ... }) once per page.
-/// The hook receives an absolute URL and whether JSON was requested. Return
-/// None on refusal or fetch failure. The host owns network policy and decoding.
-/// Optional import-map resolver arguments: host, referrer URL, specifier.
-@derive(Copy)
-pub struct ModuleLoader {
-    pub load: fn(mut web.Host, str, bool) -> Option<str>
-    pub resolve: Option<fn(web.Host, str, str) -> Option<str>> = .None
-    /// Optional nonblocking import() fetch. Return a token (NIL for refusal)
-    /// and call finish_imports(token, final_url, ok) when its graph is ready.
-    pub request: Option<fn(mut web.Host, str, bool) -> u32> = .None
-}
-
 priv const IMPORT_META: u32 = 96
 priv const IMPORT_CALL: u32 = 97
 
@@ -94,10 +81,7 @@ priv fn resolve_import(rt:Runtime, unit:u32, name:str) -> Option<str> {
 }
 
 priv fn resolve_url(rt: Runtime, from: str, name: str) -> Option<str> {
-    if rt.module_loader is .Some(hook) && hook.resolve is .Some(f) {
-        let .Some(s) = f(rt.host, from, name) else { return .None }
-        return .Some(base.own(s))
-    }
+    // Vein: no script may load modules, so what a page would load them with is left out.
     if !name.starts_with("/") && !name.starts_with("./") && !name.starts_with("../") {
         let .Ok(u) = try std.url.parse(name) else { return .None }
         return .Some(u.text.clone())
@@ -108,10 +92,6 @@ priv fn resolve_url(rt: Runtime, from: str, name: str) -> Option<str> {
 
 priv fn module_source(mut rt: Runtime, url: str, json: bool) -> str fails { Throw } {
     if rt.modules.sources.get_view(url) is .Some(src) { return base.own(src) }
-    if rt.module_loader is .Some(hook) {
-        let load = hook.load
-        if load(mut rt.host, url, json) is .Some(src) { return src.clone() }
-    }
     fail rt.type_error("Failed to fetch dynamically imported module: $url")
 }
 
@@ -231,7 +211,7 @@ priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view st
 
 priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 fails { Throw } {
     if rt.modules.dispatcher == NIL {
-        let m = rt.add_mod(NativeMod { f: module_dispatch })
+        let m = rt.add_mod(NativeMod.Module)
         rt.modules.dispatcher = m
     }
     let first = rt.modules.entries.len()
@@ -606,7 +586,7 @@ priv fn schedule_import(mut rt: Runtime, unit: u32, x: Value, options: Value, ph
     let referrer = rt.modules.referrers.get(unit) ?? unit
     let .Some(url) = resolve_import(rt, referrer, name) else { fail rt.type_error("Failed to resolve module specifier '$name'") }
     if rt.modules.dispatcher == NIL {
-        let m = rt.add_mod(NativeMod { f: module_dispatch })
+        let m = rt.add_mod(NativeMod.Module)
         rt.modules.dispatcher = m
     }
     let address = rt.str(url)
@@ -615,13 +595,6 @@ priv fn schedule_import(mut rt: Runtime, unit: u32, x: Value, options: Value, ph
 }
 
 priv fn import_job(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) fails { Throw } {
-    if !rt.modules.ids.contains(module_key(rt.realm, url, json)) && rt.module_loader is .Some(hook) && hook.request is .Some(request) {
-        let token = request(mut rt.host, url, json)
-        if token == NIL { fail rt.type_error("Failed to fetch dynamically imported module: $url") }
-        let promise = rt.root(p)
-        rt.modules.waiting.push_entry(token, ImportWait { promise, json, phase, realm: rt.realm })
-        return
-    }
     fulfill_import(mut rt, p, url, json, phase)?
 }
 

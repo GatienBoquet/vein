@@ -115,6 +115,7 @@ priv fn name_of(e: Event) -> str {
         .Compacting => "compacting"
         .Compacted { .. } => "compacted"
         .Note(message) => "note:$message"
+        .Asking { .. } | .Spent { .. } => "sub"
         .Text(_) => ""
     }
 }

@@ -6,7 +6,7 @@ priv const F_FUNCTION_CALL: u32 = 126
 priv const F_FUNCTION_APPLY: u32 = 127
 
 priv fn install_fundamentals(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: builtin_dispatch })
+    let m = rt.add_mod(NativeMod.Builtin)
     let obj = rt.proto(P_OBJECT)
     let ctor = rt.new_ctor(m, 0, "Object", 1, obj)
     rt.define_global("Object", ctor)

@@ -1,0 +1,362 @@
+/// Extensions: `.js` files that add tools and commands, and look on at calls and prompts. Each runs in an interpreter of its own
+/// that stays for the session. Like a script of codemode it can do nothing by itself but compute: it asks for calls, and those
+/// go through the same questions as the model's.
+namespace vein
+
+priv struct Plug {
+    name: str
+    code: str
+    /// Where its interpreter is in the table of `PLUGS`.
+    place: u64
+    /// Where it keeps its values, empty when they last as long as Vein runs.
+    store: str
+    on_call: bool = false
+    on_result: bool = false
+    on_prompt: bool = false
+    on_done: bool = false
+    /// It comes from the user's own folder.
+    own: bool = false
+}
+
+priv struct PlugPart { name: str, about: str, plug: u64 }
+
+/// All extensions. Copies share the interpreters.
+pub struct Plugs {
+    /// Tool specs for the model, in the form of `TOOL_SPECS`.
+    pub specs: Vec<str> = []
+    /// For the user: a line for each extension, and what went wrong.
+    pub report: Vec<str> = []
+    pub problems: Vec<str> = []
+    /// Whether calls of the user's own extensions run without being asked about.
+    pub free: bool = false
+    priv list: Vec<Plug> = []
+    priv tools: Vec<PlugPart> = []
+    priv commands: Vec<PlugPart> = []
+}
+
+priv const PLUGS: std.hot.BoxKey<script.Machine> = std.hot.box_key<script.Machine>()
+
+/// Most extensions, and the bytes of each.
+const MOST_PLUGS: u64 = 100
+const PLUG_BYTES: u64 = 4194304
+
+/// The folder with a project's extensions.
+pub fn project_plugs(root: str) -> str { std.path.join(root, ".vein/extensions") }
+
+/// Loads the extensions of the user, and those of the project at `root` when it is trusted.
+pub fn Plugs.load(config: str, root: str, trusted: bool, free: bool) -> Plugs needs { std.sys.Fs, std.sys.Clock } {
+    let p = Plugs { free }
+    let own = std.path.join(config, "extensions")
+    p.add_folder(own, true)
+    let theirs = project_plugs(root)
+    if trusted && theirs != own { p.add_folder(theirs, false) }
+    p
+}
+
+/// The `.js` files in a folder, in the order of their names.
+pub fn plug_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.ends_with(".js") && !e.name.starts_with(".") { out.push(std.path.join(dir, e.name)) } }
+    out.sort()
+    out
+}
+
+priv fn Plugs.add_folder(mut p: Plugs, dir: str, own: bool) needs { std.sys.Fs, std.sys.Clock } {
+    for path in plug_files(dir) {
+        if p.list.len() == MOST_PLUGS {
+            p.problems.push("$path and what comes after it is not loaded: more than $MOST_PLUGS extensions.")
+            return
+        }
+        let base = last_part(path)
+        let name = base[0..base.len() - 3].clone()
+        if p.list.any({ x => x.name == name }) {
+            p.problems.push("$path is not loaded: another extension is also called $name.")
+            continue
+        }
+        let store = if own { std.path.join(dir, "$name.json") } else { "" }
+        try { p.add(name, std.text.from_utf8_lossy(read_plain(path, PLUG_BYTES)?.view_of()), store, own)? } catch { e => p.problems.push("$name: ${e.message}") }
+    }
+}
+
+/// Runs an extension once and takes in what it registered.
+pub fn Plugs.add(mut p: Plugs, name: str, code: str, store: str, own: bool) needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+    let tools: Vec<script.Tool> = []
+    for i in 0..TOOL_SPECS.len { tools.push(script_tool(TOOL_SPECS[i])) }
+    let now = std.sys.Clock.wall().ns
+    let kept: Map<str, str> = if store.len() > 0 { read_store(store)? } else { Map.new() }
+    let m = script.Machine.extension(code, tools, kept, (now / 1000000).to_f64(), std.bytes.of_str("$now $name").view_of())
+    let why = match m.run() {
+        .Done => ""
+        .Waiting => "it calls a tool while it is loaded. Do that in a tool, a command or a hook."
+        .Failed(why) => why.clone()
+    }
+    let said = if why.len() == 0 { m.list() } else { "" }
+    if why.len() > 0 {
+        m.close()
+        fail ChatError { message: why }
+    }
+    let place = match move std.hot.try_box_new_shared_with_key<script.Machine>(move m, PLUGS) {
+        .Ok(place) => place
+        .Err(m) => {
+            m.close()
+            fail ChatError { message: "there are too many extensions." }
+        }
+    }
+    let plug = Plug { name: name.clone(), code: code.clone(), place, store: store.clone(), own }
+    try { p.take_in(said, mut plug)? } catch { std.json.Bad { .. } => {
+        close_plug(place)
+        fail ChatError { message: "what it registers can't be written as JSON." }
+    } }
+    p.list.push(plug)
+}
+
+/// The same extensions with interpreters of their own, for a subagent: one that waits for an answer to a question can hold nobody up.
+pub fn Plugs.twin(p: Plugs) -> Plugs needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+    let q = Plugs { free: p.free }
+    for x in p.list {
+        try { q.add(x.name, x.code, x.store, x.own)? } catch { e => {
+            q.close()
+            fail ChatError { message: "The extension ${x.name} can't be loaded for a subagent: ${e.message}" }
+        } }
+    }
+    q
+}
+
+/// Reads what `Machine.list` gives.
+priv fn Plugs.take_in(mut p: Plugs, said: str, mut plug: Plug) fails { std.json.Bad } {
+    let at = p.list.len()
+    let bytes = std.bytes.of_str(said)
+    let c = std.json.Cursor.new(bytes.view_of())
+    plug.on_call = c.field("call")?.as_bool()?
+    plug.on_result = c.field("result")?.as_bool()?
+    plug.on_prompt = c.field("prompt")?.as_bool()?
+    plug.on_done = c.field("done")?.as_bool()?
+    let tools = c.field("tools")?
+    let names: Vec<str> = []
+    while tools.next_elem()? is .Some(t) {
+        let name = t.field("name")?.as_str()?
+        if is_own_tool(name) || p.tools.any({ x => x.name == name }) {
+            p.problems.push("${plug.name}: the tool $name is left out, as there is one of this name already.")
+            continue
+        }
+        let spec = tool_spec(std.bytes.to_str(t.raw()?) ?? "")?
+        p.specs.push(spec)
+        p.tools.push(PlugPart { name: name.clone(), about: "", plug: at })
+        names.push(name)
+    }
+    let commands = c.field("commands")?
+    while commands.next_elem()? is .Some(x) {
+        let name = x.field("name")?.as_str()?
+        if is_command("/$name") || p.commands.any({ y => y.name == name }) {
+            p.problems.push("${plug.name}: the command /$name is left out, as there is one of this name already.")
+            continue
+        }
+        p.commands.push(PlugPart { name: name.clone(), about: spaced_line(x.str_or("description", "")?), plug: at })
+        names.push("/$name")
+    }
+    for (kind, on) in [("calls", plug.on_call), ("results", plug.on_result), ("prompts", plug.on_prompt), ("the end", plug.on_done)] { if on { names.push("watches $kind") } }
+    p.report.push("${plug.name}: ${if names.len() > 0 { std.text.join(names, ", ") } else { "it registers nothing" }}")
+}
+
+/// Names that extensions can't take.
+priv fn is_own_tool(name: str) -> bool {
+    match name {
+        "read" | "bash" | "edit" | "write" | "codemode" | "agent" | "web_search" => true
+        _ => name.starts_with("mcp__")
+    }
+}
+
+/// Ends the interpreters. Copies are of no use after it.
+pub fn Plugs.close(p: Plugs) { for x in p.list { close_plug(x.place) } }
+
+priv fn close_plug(place: u64) {
+    if move std.hot.try_box_lease<script.Machine>(place, PLUGS) is .Claimed(pair) {
+        let (lease, m) = move pair
+        std.hot.box_retire(move lease)
+        m.close()
+    }
+}
+
+pub fn Plugs.has(p: Plugs, name: str) -> bool { p.tools.len() > 0 && p.tools.any({ t => t.name == name }) }
+pub fn Plugs.watches_calls(p: Plugs) -> bool { p.list.any({ x => x.on_call }) }
+pub fn Plugs.watches_results(p: Plugs) -> bool { p.list.any({ x => x.on_result }) }
+/// Whether calls of the extension `by` run without a question.
+pub fn Plugs.is_free(p: Plugs, by: str) -> bool { p.free && p.list.any({ x => x.own && x.name == by }) }
+
+/// Name and description of each command, with its slash.
+pub fn Plugs.menu(p: Plugs) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for c in p.commands { out.push(("/${c.name}", c.about.clone())) }
+    out
+}
+
+// --- the values an extension keeps
+
+priv fn read_store(path: str) -> Map<str, str> needs { std.sys.Fs } fails { ChatError } {
+    let out: Map<str, str> = Map.new()
+    for (key, value) in setting_fields(path)? { out.insert(key.clone(), value.clone()) }
+    out
+}
+
+priv fn write_store(path: str, values: Map<str, str>) needs { std.sys.Fs } fails { ChatError } {
+    let b = std.bytes.Bytes.new()
+    let keys = values.keys()
+    keys.sort()
+    for key in keys {
+        b.push_str(if b.len() == 0 { "{" } else { ",\n" })
+        std.json.push_str(mut b, key)
+        b.push_byte(':')
+        b.push_str(values.lookup(key) ?? "null")
+    }
+    b.push_str(if b.len() == 0 { "{}\n" } else { "}\n" })
+    replace_file(path, b.view_of())?
+}
+
+// --- running them
+
+/// What came of something an extension did.
+priv struct Served {
+    /// JSON as `Machine.value` gives it.
+    value: str = ""
+    why: str = ""
+    images: Vec<Image> = []
+}
+
+/// Runs a tool, a command or a hook of extension `at`, with the calls it makes. What it prints is told to the user.
+priv fn Agent.use_plug(a: Agent, at: u64, kind: str, name: str, json: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Served
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let plug = a.plugs.list[at].clone()
+    loop {
+        match move std.hot.try_box_lease<script.Machine>(plug.place, PLUGS) {
+            .Claimed(pair) => {
+                let (lease, m) = move pair
+                defer std.hot.box_restore(move lease, move m)
+                // Another Vein, or a subagent, may have changed them.
+                if plug.store.len() > 0 && (std.sys.Fs.exists(plug.store) ?? false) {
+                    try { m.set_store(read_store(plug.store)?) } catch { e => return Served { why: e.message.clone() } }
+                }
+                m.serve(kind, name, json)
+                let out = Served { why: a.drive(mut m, plug.name, say, allow) }
+                out.value = m.value()
+                for item in m.printed() {
+                    match item {
+                        .Line(text) => say(Event.Note { message: "${plug.name}: $text" })
+                        .Picture { mime, data } => out.images.push(Image { mime: mime.clone(), data: data.clone() })
+                    }
+                }
+                if m.stored() && plug.store.len() > 0 {
+                    try { write_store(plug.store, m.store())? } catch { e => say(Event.Note { message: "${plug.name}: its values could not be saved. ${e.message}" }) }
+                }
+                return out
+            }
+            .Busy => {
+                if std.tasks.scope_cancelled() { return Served { why: STOPPED.clone() } }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            .Invalid => return Served { why: "it was closed." }
+        }
+    }
+}
+
+/// A field of what an extension gave.
+priv fn given(value: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(value)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try { if c.opt_field(key)? is .Some(v) { .Some(v.as_str()?) } else { .None } } catch { _ => .None }
+}
+
+/// Runs the tool `name` of an extension.
+pub fn Agent.plug_tool(a: Agent, name: str, args: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> ToolOut
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let .Some(i) = a.plugs.tools.find_index({ t => t.name == name }) else { return ToolOut { text: "There is no tool named $name.", is_error: true } }
+    let bytes = std.bytes.of_str(args)
+    if !args.trim().starts_with("{") || !is_json(bytes.view_of()) { return ToolOut { text: "The arguments for $name are not a JSON object.", is_error: true } }
+    let got = a.use_plug(a.plugs.tools[i].plug, "tool", name, args, say, allow)
+    if got.why.len() > 0 { return ToolOut { text: if got.why == STOPPED { got.why.clone() } else { "$name failed: ${got.why}" }, is_error: true } }
+    let text = given(got.value, "text") ?? ""
+    ToolOut { text: if text.len() > 0 { shorten_output(text) } else if got.images.len() > 0 { "[Picture]" } else { "(no output)" }, images: got.images.clone() }
+}
+
+/// Lets the extensions look at a call before anyone is asked about it. They may change `args`; the answer is why the call must
+/// not run, or nothing. One that fails stops the call: it may be there to protect something.
+pub fn Agent.before_call(a: Agent, name: str, mut args: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let bytes = std.bytes.of_str(args)
+    // The tool itself says what is wrong with arguments that can't be read.
+    if !is_json(bytes.view_of()) { return "" }
+    for i in 0..a.plugs.list.len() {
+        if !a.plugs.list[i].on_call { continue }
+        let got = a.use_plug(i, "call", name, args, say, allow)
+        if got.why == STOPPED { return STOPPED.clone() }
+        if got.why.len() > 0 { return "Not run, because the extension ${a.plugs.list[i].name} failed when it looked at the call: ${got.why}" }
+        if given(got.value, "block") is .Some(why) { return why }
+        if given(got.value, "args") is .Some(next) { args = next }
+    }
+    ""
+}
+
+/// Lets the extensions change what a call gave.
+pub fn Agent.after_call(a: Agent, name: str, args: str, text: str, is_error: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let now = text.clone()
+    let bytes = std.bytes.of_str(args)
+    let given_args: str = if is_json(bytes.view_of()) { args } else { "{}" }
+    for i in 0..a.plugs.list.len() {
+        if !a.plugs.list[i].on_result || std.tasks.scope_cancelled() { continue }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"args\":$given_args,\"error\":$is_error,\"text\":")
+        std.json.push_str(mut b, now)
+        b.push_byte('}')
+        let got = a.use_plug(i, "result", name, std.text.from_utf8_lossy(b.view_of()), say, allow)
+        a.tell_trouble(i, got.why, say)
+        if given(got.value, "text") is .Some(next) { now = next }
+    }
+    now
+}
+
+/// Runs the hooks of `kind`, prompt or done, on a text. The answer is what they say, one below the other.
+pub fn Agent.tell_plugs(a: Agent, kind: str, text: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for i in 0..a.plugs.list.len() {
+        if !(if kind == "prompt" { a.plugs.list[i].on_prompt } else { a.plugs.list[i].on_done }) { continue }
+        let got = a.use_plug(i, kind, "", text_json(text), say, allow)
+        a.tell_trouble(i, got.why, say)
+        let more = given(got.value, "text") ?? ""
+        if more.len() > 0 { out.push(more) }
+    }
+    std.text.join(out, "\n\n")
+}
+
+priv fn Agent.tell_trouble(a: Agent, at: u64, why: str, say: Event -> ()) {
+    if why.len() > 0 && why != STOPPED { say(Event.Note { message: "The extension ${a.plugs.list[at].name} failed: $why" }) }
+}
+
+priv fn text_json(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_byte('}')
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// What became of a command.
+pub enum Typed {
+    /// It is over, with this to show.
+    Shown { text: str }
+    /// It wants this said to the model.
+    Prompt { text: str }
+}
+
+/// Runs `text` when it is a command of an extension.
+pub fn Agent.plug_command(a: Agent, text: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Option<Typed>
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { ChatError } {
+    if !text.starts_with("/") || a.plugs.commands.len() == 0 { return .None }
+    let name = head(text)[1..].clone()
+    let i = a.plugs.commands.find_index({ c => c.name == name })?
+    let got = a.use_plug(a.plugs.commands[i].plug, "command", name, text_json(text[name.len() + 1..].trim()), say, allow)
+    if got.why.len() > 0 { fail ChatError { message: if got.why == STOPPED { got.why.clone() } else { "/$name failed: ${got.why}" } } }
+    if given(got.value, "prompt") is .Some(next) { return .Some(.Prompt { text: next }) }
+    .Some(.Shown { text: given(got.value, "text") ?? "" })
+}

@@ -1,7 +1,7 @@
 namespace js
 
 priv fn install_lib_array(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: lib_array_dispatch })
+    let m = rt.add_mod(NativeMod.LibArray)
     let p = rt.proto(P_ARRAY)
     rt.install(p, m, [
         Def { name: "flat", id: 0 }

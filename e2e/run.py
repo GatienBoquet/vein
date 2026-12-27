@@ -26,6 +26,7 @@ from pathlib import Path
 
 import bench
 import tests_new  # noqa: F401  (registers its tests)
+import tests_more  # noqa: F401
 import tests_today  # noqa: F401
 
 

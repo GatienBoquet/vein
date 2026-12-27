@@ -114,6 +114,22 @@ pub fn json_event(e: Event) -> std.bytes.Bytes {
             b.push_str("\"note\"")
             put(mut b, "message", message)
         }
+        .Asking { id, name, args } => {
+            b.push_str("\"permission\"")
+            put(mut b, "id", id)
+            put(mut b, "name", name)
+            put(mut b, "arguments", args)
+        }
+        .Spent { id, input, cached, output } => {
+            b.push_str("\"subagent_usage\"")
+            put(mut b, "id", id)
+            b.push_str(",\"input\":")
+            b.push_u64(input)
+            b.push_str(",\"cached\":")
+            b.push_u64(cached)
+            b.push_str(",\"output\":")
+            b.push_u64(output)
+        }
         .Retry(message) => {
             b.push_str("\"retry\"")
             put(mut b, "message", message)

@@ -9,7 +9,7 @@ priv const IC_NAMES: [str;10] = [
 ]
 
 priv fn install_intl(mut rt: Runtime) {
-    let m = rt.add_mod(NativeMod { f: ic_dispatch })
+    let m = rt.add_mod(NativeMod.Ic)
     let intl = rt.new_object()
     rt.set_tag(intl,"Intl")
     let desc = rt.str("IntlLegacyConstructedSymbol")
