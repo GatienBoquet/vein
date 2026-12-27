@@ -1,0 +1,43 @@
+/// What the engine asks of its surroundings. In Blood Browser this is the page. Here it is the desk between a script and
+/// Vein: the calls the script asked for, and what it printed. Nothing here needs a capability, and neither does the engine.
+namespace web
+
+pub struct Host {
+    /// Wall clock in milliseconds when the host was made, given by the caller; `std.perf` adds what passed since.
+    pub started_ms: f64 = 0.0
+    pub started_ns: u64 = 0
+    pub seed: Vec<u8> = []
+    pub language: str = ""
+    pub zone_name: str = ""
+
+    /// Calls the script made since the last look, and the names behind their numbers.
+    pub asked: Vec<Call> = []
+    pub names: Vec<str> = []
+    /// The promises of calls without an answer, by number of the call.
+    pub open: Map<u32, js.Root> = Map.new()
+    pub calls: u32 = 0
+    pub out: Vec<Item> = []
+    /// Bytes in `out`.
+    pub printed: u64 = 0
+    /// Values kept for later scripts, as JSON.
+    pub store: Map<str, str> = Map.new()
+    pub exited: bool = false
+}
+
+/// A call to a tool: its number, the tool's name and its arguments as JSON.
+pub struct Call { pub id: u32, pub name: str, pub args: str }
+
+/// Something the script printed: a line of text, or a picture as base64.
+pub enum Item { Line(str), Picture { mime: str, data: str } }
+
+pub fn Host.new(now_ms: f64, seed: [u8]) -> Host {
+    Host { started_ms: now_ms, started_ns: std.perf.now_ns(), seed: std.slice.to_vec(seed) }
+}
+pub fn Host.now_ms(h: Host) -> f64 { h.started_ms + ((std.perf.now_ns() - h.started_ns) / 1000000).to_f64() }
+
+@derive(Copy)
+pub struct Handle { pub ix: u32 }
+@derive(Copy)
+pub struct Ref { pub cls: u16, pub ix: u32 }
+
+pub fn unwrap(_rt: js.Runtime, _v: js.Value) -> Ref { Ref { cls: 0, ix: 0 } }

@@ -1,0 +1,362 @@
+/// Runs one script of the model. It never waits: `run` goes on until the script needs an answer, the caller makes the calls it
+/// finds in `take`, hands in what came of each with `give`, and runs it on. So the tools, and whoever decides about them, stay
+/// entirely on the other side, and this side can hold no capability at all.
+namespace script
+
+/// A tool as a script sees it: `tools.<name>`.
+pub struct Tool { pub name: str, pub about: str }
+
+/// What came of a call.
+pub enum Answer {
+    Text(str)
+    /// The call throws, with this message.
+    Failed(str)
+    /// A command that ran to its end.
+    Ran { output: str, code: i32, whole: bool, seconds: f64 }
+    Picture { mime: str, data: str }
+}
+
+pub enum State {
+    /// Something is still to be answered.
+    Waiting
+    Done
+    Failed(str)
+}
+
+pub linear struct Machine {
+    priv rt: js.Runtime
+    /// The promise of the whole script.
+    priv main: js.Root
+    /// What went wrong before it ran.
+    priv broken: str = ""
+}
+
+/// The most a script may print, in bytes. More is a mistake in the script.
+const MOST_PRINTED: u64 = 16777216
+/// How long a script may compute without asking for anything, in nanoseconds.
+const COMPUTE: u64 = 60000000000
+
+const CALL: u32 = 1
+const PRINT: u32 = 2
+const IMAGE: u32 = 3
+const EXIT: u32 = 4
+const STORE: u32 = 5
+const LOAD: u32 = 6
+const ABOUT: u32 = 7
+const NO_TIMERS: u32 = 8
+
+/// Gets a script ready. `code` is the body of an async function.
+pub fn Machine.start(code: str, tools: Vec<Tool>, store: Map<str, str>, now_ms: f64, seed: [u8]) -> Machine {
+    let host = web.Host.new(now_ms, seed)
+    host.store = store.clone()
+    let rt = js.Runtime.with_host(move host)
+    let m = rt.add_mod(js.NativeMod { f: dispatch })
+    let list = rt.new_object()
+    let all = rt.new_array([])
+    for t in tools {
+        let n = rt.host.names.len().to_u32()
+        rt.host.names.push(t.name.clone())
+        let f = rt.new_native_with(m, CALL, t.name, 1, [js.Value.uint(n.to_u64())])
+        let plain = identifier(t.name)
+        name_it(mut rt, list, t.name, f)
+        if plain != t.name { name_it(mut rt, list, plain, f) }
+        // Models trained on other agents write `tools.Bash`.
+        name_it(mut rt, list, capital(plain), f)
+        let o = rt.new_object()
+        let name = rt.str(t.name)
+        name_it(mut rt, o, "name", name)
+        let about = rt.str(t.about)
+        name_it(mut rt, o, "description", about)
+        rt.array_push(all, o)
+    }
+    rt.define_global("tools", list)
+    rt.define_global("ALL_TOOLS", all)
+    let console = rt.new_object()
+    for name in ["log", "info", "warn", "error", "debug"] {
+        let f = rt.new_native(m, PRINT, name, 0)
+        name_it(mut rt, console, name, f)
+    }
+    rt.define_global("console", console)
+    let globals: [(str, u32); 8] = [("print", PRINT), ("text", PRINT), ("image", IMAGE), ("exit", EXIT), ("store", STORE), ("load", LOAD), ("describeTool", ABOUT), ("setTimeout", NO_TIMERS)]
+    for i in 0..globals.len {
+        let f = rt.new_native(m, globals[i].1, globals[i].0, 1)
+        rt.define_global(globals[i].0, f)
+    }
+    rt.set_heap_limit(268435456)
+    rt.set_deadline(std.perf.now_ns() + COMPUTE)
+    // On the first line, so that the numbers of the others are those the model wrote.
+    let got = try rt.eval_script("(async()=>{${unfenced(code)}\n})()", "script")
+    let broken = ""
+    let v = match got {
+        .Ok(v) => v
+        .Err(e) => {
+            broken = trouble(mut rt, e.v)
+            js.UNDEFINED
+        }
+    }
+    let main = rt.root(v)
+    Machine { rt: move rt, main, broken }
+}
+
+pub fn Machine.close(move m: Machine) {
+    let Machine { rt, .. } = move m
+    rt.close()
+}
+
+/// Goes on until the script needs an answer or is over. Calls it did not wait for are waited for all the same: a forgotten
+/// `await` must not lose a change to a file.
+pub fn Machine.run(mut m: Machine) -> State {
+    if m.rt.host.exited { return .Done }
+    if m.broken.len() > 0 { return .Failed(m.broken.clone()) }
+    m.rt.set_deadline(std.perf.now_ns() + COMPUTE)
+    let ran = try m.rt.run_jobs()
+    if m.rt.host.exited { return .Done }
+    if move ran is .Err(e) { return .Failed(trouble(mut m.rt, e.v)) }
+    let p = m.rt.rooted(m.main)
+    let state = m.rt.hidden(p, 0).bits
+    if state == 2 {
+        let v = m.rt.hidden(p, 1)
+        return .Failed(trouble(mut m.rt, v))
+    }
+    if m.rt.host.open.len() > 0 { return .Waiting }
+    if state == 0 { return .Failed("The script waits for something that never comes: nothing it called is under way.") }
+    let v = m.rt.hidden(p, 1)
+    if !v.is_undefined() {
+        let line = shown(mut m.rt, v)
+        put(mut m.rt, line)
+        // Reading it may have run code of the script.
+        m.rt.set_root(m.main, js.UNDEFINED)
+    }
+    // What failed after the script had stopped looking at it.
+    if m.rt.unhandled.len() > 0 {
+        let lost = m.rt.unhandled[0]
+        let v = m.rt.hidden(lost, 1)
+        return .Failed("A call that was not awaited failed: ${trouble(mut m.rt, v)}")
+    }
+    .Done
+}
+
+/// The calls made since the last time.
+pub fn Machine.take(mut m: Machine) -> Vec<web.Call> { std.mem.take(mut m.rt.host.asked) }
+
+/// What it printed so far, in order.
+pub fn Machine.printed(mut m: Machine) -> Vec<web.Item> { std.mem.take(mut m.rt.host.out) }
+
+pub fn Machine.store(m: Machine) -> Map<str, str> { m.rt.host.store.clone() }
+
+/// Hands in what came of call `id`.
+pub fn Machine.give(mut m: Machine, id: u32, a: Answer) {
+    let .Some(root) = m.rt.host.open.remove(id) else { return }
+    let p = m.rt.rooted(root)
+    match a {
+        .Text(s) => {
+            let v = m.rt.str(s)
+            m.rt.resolve(p, v)
+        }
+        .Failed(why) => {
+            let e = m.rt.new_error(js.P_ERROR, why)
+            m.rt.reject(p, e)
+        }
+        .Ran { output, code, whole, seconds } => {
+            let o = m.rt.new_object()
+            let text = m.rt.str(output)
+            name_it(mut m.rt, o, "output", text)
+            name_it(mut m.rt, o, "exit_code", js.Value.int(code))
+            if !whole { name_it(mut m.rt, o, "truncated", js.TRUE) }
+            name_it(mut m.rt, o, "wall_time_seconds", js.Value.num(seconds))
+            // Under the names other agents use. They stay out of what `return` prints.
+            for other in ["stdout", "exitCode"] {
+                let k = m.rt.key(other)
+                m.rt.define_flags(o, k, if other == "stdout" { text } else { js.Value.int(code) }, js.HIDDEN)
+            }
+            m.rt.resolve(p, o)
+        }
+        .Picture { mime, data } => {
+            let o = m.rt.new_object()
+            let kind = m.rt.str("image")
+            name_it(mut m.rt, o, "type", kind)
+            let t = m.rt.str(mime)
+            name_it(mut m.rt, o, "mimeType", t)
+            let d = m.rt.str(data)
+            name_it(mut m.rt, o, "data", d)
+            m.rt.resolve(p, o)
+        }
+    }
+    m.rt.unroot(root)
+}
+
+// --- what a script can call
+
+priv fn dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = native(mut rt, id, js.Args { base, argc }) catch { js.Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+    let x = rt.arg(a, 0)
+    match id {
+        CALL => {
+            let n = rt.hidden(rt.callee(a), 2).ix().to_u64()
+            let name = rt.host.names[n].clone()
+            let args = if x.is_undefined() { "{}" } else if x.is_object() {
+                let text = js.json_stringify(mut rt, x, js.UNDEFINED, js.UNDEFINED)?
+                if text.is_string() { rt.to_utf8(text) } else { "{}" }
+            } else if x.is_string() && (name == "bash" || name == "read") {
+                // `tools.bash("ls")` says all there is to say.
+                let key = if name == "bash" { "command" } else { "path" }
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"$key\":")
+                std.json.push_str(mut b, rt.to_utf8(x))
+                b.push_byte('}')
+                std.text.from_utf8_lossy(b.view_of())
+            } else { fail rt.type_error("tools.$name takes one object with the arguments") }
+            let p = rt.new_promise()
+            rt.host.calls += 1
+            let id = rt.host.calls
+            let root = rt.root(p)
+            rt.host.open.insert(id, root)
+            rt.host.asked.push(web.Call { id, name, args })
+            p
+        }
+        PRINT => {
+            let line = ""
+            for i in 0..a.argc {
+                if i > 0 { line.push(" ") }
+                line.push(shown(mut rt, rt.arg(a, i)))
+            }
+            put(mut rt, line)
+            if rt.host.printed > MOST_PRINTED { fail rt.range_error("The script printed more than 16 MB. Print less, or write it to a file.") }
+            js.UNDEFINED
+        }
+        IMAGE => {
+            let url = if x.is_string() { rt.to_utf8(x) } else if x.is_object() { text_of(mut rt, x, "image_url")? } else { "" }
+            let mime = ""
+            let data = ""
+            if url.starts_with("data:") && url.contains(";base64,") {
+                let at = url.find(";base64,") ?? 0
+                mime = url[5..at].clone()
+                data = url[at + 8..].clone()
+            } else if x.is_object() {
+                mime = text_of(mut rt, x, "mimeType")?
+                data = text_of(mut rt, x, "data")?
+            }
+            if mime.len() == 0 || data.len() == 0 { fail rt.type_error("image takes what tools.read gave for a picture, or a base64 data: address") }
+            rt.host.printed += data.len()
+            rt.host.out.push(web.Item.Picture { mime, data })
+            js.UNDEFINED
+        }
+        EXIT => {
+            rt.host.exited = true
+            rt.terminated = true
+            fail rt.range_error("exit")
+        }
+        STORE => {
+            let key = rt.to_text(x)?
+            let v = rt.arg(a, 1)
+            if v.is_undefined() {
+                let _ = rt.host.store.remove(key)
+                return js.UNDEFINED
+            }
+            let text = js.json_stringify(mut rt, v, js.UNDEFINED, js.UNDEFINED)?
+            if !text.is_string() { fail rt.type_error("store takes values that JSON can hold") }
+            let json = rt.to_utf8(text)
+            if json.len() > 262144 { fail rt.range_error("store takes at most 256 KB for one value. Write it to a file.") }
+            rt.host.store.insert(key, json)
+            js.UNDEFINED
+        }
+        LOAD => {
+            let key = rt.to_text(x)?
+            let .Some(json) = rt.host.store.lookup(key) else { return js.UNDEFINED }
+            let text = json.clone()
+            js.json_parse(mut rt, std.bytes.of_str(text), js.UNDEFINED)?
+        }
+        ABOUT => {
+            let name = rt.to_text(x)?
+            let all = rt.get_str(rt.global(), "ALL_TOOLS")?
+            for i in 0..rt.host.names.len() {
+                if rt.host.names[i] == name || identifier(rt.host.names[i]) == name { return rt.get(all, js.Key.index(i.to_u32()))? }
+            }
+            js.UNDEFINED
+        }
+        _ => fail rt.type_error("There are no timers here. To wait, run sleep with tools.bash.")
+    }
+}
+
+priv fn name_it(mut rt: js.Runtime, o: js.Value, name: str, v: js.Value) {
+    let k = rt.key(name)
+    rt.define(o, k, v)
+}
+
+priv fn text_of(mut rt: js.Runtime, o: js.Value, name: str) -> str fails { js.Throw } {
+    let v = rt.get_str(o, name)?
+    if v.is_string() { rt.to_utf8(v) } else { "" }
+}
+
+priv fn put(mut rt: js.Runtime, line: str) {
+    rt.host.printed += line.len() + 1
+    rt.host.out.push(web.Item.Line(line.clone()))
+}
+
+/// A value as it is printed: text as it is, errors with their message, the rest as JSON.
+priv fn shown(mut rt: js.Runtime, v: js.Value) -> str {
+    if v.is_string() { return rt.to_utf8(v) }
+    if !v.is_object() || rt.is_callable(v) { return rt.describe(v) }
+    if rt.class_of(v) == js.CLASS_ERROR { return rt.describe(v) }
+    if rt.class_of(v) == js.CLASS_PROMISE { return "[a promise: await is missing]" }
+    let seen = try js.json_stringify(mut rt, spread(mut rt, v), js.UNDEFINED, js.UNDEFINED)
+    match seen {
+        .Ok(text) => if text.is_string() { rt.to_utf8(text) } else { rt.describe(v) }
+        .Err(_) => rt.describe(v)
+    }
+}
+
+/// Maps and sets are empty objects to JSON; their entries say more.
+priv fn spread(mut rt: js.Runtime, v: js.Value) -> js.Value {
+    let class = rt.class_of(v)
+    if class != js.CLASS_MAP && class != js.CLASS_SET { return v }
+    try {
+        let from = rt.get_str(rt.get_str(rt.global(), "Array")?, "from")?
+        rt.call(from, js.UNDEFINED, [v])?
+    } catch { js.Throw { .. } => v }
+}
+
+/// An error for the model: the message, and where in its script it came from.
+priv fn trouble(mut rt: js.Runtime, v: js.Value) -> str {
+    let text = rt.format_uncaught(v)
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if out.len() > 0 && !line.contains("script:") { continue }
+        out.push(line.replace("(script:", "(line ").replace("at script:", "at line "))
+        if out.len() == 4 { break }
+    }
+    std.text.join(out, "\n")
+}
+
+/// `name` with `_` for whatever can't stand in a JavaScript name.
+pub fn identifier(name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9' && i > 0) || c == '_' || c == '$'
+        b.push_byte(if fine { c } else { '_' })
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn capital(name: str) -> str {
+    if name.len() == 0 { return "" }
+    let first = name[0..1].clone()
+    let out = std.text.ascii_upper_str(first)
+    out.push(name[1..])
+    out
+}
+
+/// The code without the Markdown fence some models put around it.
+priv fn unfenced(code: str) -> str {
+    let text = code.trim()
+    if !text.starts_with("```") || !text.ends_with("```") { return code.clone() }
+    let from = (try text.find("\n")).ok() ?? 0
+    let to = text.len() - 3
+    if from == 0 || from > to { code.clone() } else { "\n${text[from + 1..to]}" }
+}

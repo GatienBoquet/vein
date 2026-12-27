@@ -164,9 +164,10 @@ pub fn effort_name(thinking: str) -> str { if thinking == "off" { "none" } else 
 /// The two APIs wrap a spec differently.
 pub fn push_tools(mut b: std.bytes.Bytes, plan: bool, web: bool, extra: Vec<str>) {
     b.push_str(r#","tools":["#)
+    let scripts = extra.any({ s => s == CODE_SPEC })
     for i in 0..TOOL_SPECS.len {
         if i > 0 { b.push_byte(',') }
-        push_tool(mut b, plan, TOOL_SPECS[i])
+        push_tool(mut b, plan, if scripts { with_script_hint(TOOL_SPECS[i]) } else { TOOL_SPECS[i].clone() })
     }
     for spec in extra {
         if spec.len() > 0 {

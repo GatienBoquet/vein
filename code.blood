@@ -1,0 +1,284 @@
+/// Codemode: the model writes a script that calls the tools, and only what the script prints comes back. A script that reads 200
+/// files and keeps three lines costs the model three lines and one round trip. The script itself runs in the package `script`,
+/// which can do nothing but ask; every call it makes goes through the same questions as a call of the model.
+namespace vein
+
+pub const CODEMODE: str = "codemode"
+
+pub const CODE_SPEC: str = r#"{"name":"codemode","description":"Run a JavaScript script that makes several tool calls in one go and gives back only what it prints. It is for steps that need many calls or join their results: the same change in many files with tools.edit, commands or MCP calls side by side, reading many files and keeping a few lines. A single command is no reason for it: call bash for that. Do the whole step in one script, changes and checks included, rather than one script for each call. `code` is the body of an async function. `await tools.read({path})` gives the whole text of a file; `await tools.bash({command, timeout})` gives {output, exit_code}; `tools.edit` and `tools.write` take their usual arguments and throw when they fail; MCP tools have their own names there and give text. Start independent calls together with Promise.all, each command in a tools.bash call of its own: a loop or a Python program inside one tools.bash call gains nothing over plain bash. Print little, with console.log(...) or by returning a value. `store(key, value)` and `load(key)` keep JSON values for later scripts. It is plain JavaScript: no require, process, fetch or timers.","parameters":{"type":"object","required":["code"],"properties":{"code":{"type":"string","description":"The script. Its first line may be a comment that says what it does"}}}}"#
+
+/// The spec of a tool with a word on when a script does better. Models choose by what stands right at the tool, more than by
+/// their instructions.
+pub fn with_script_hint(spec: str) -> str {
+    spec.replace("page through the rest.\"", "page through the rest. Several similar files: look at one, then handle all of them in one codemode script.\"")
+        .replace("may not overlap another.\"", "may not overlap another. Similar changes in three files or more: one codemode script that calls tools.edit for each, not one call after the other.\"")
+}
+
+/// The start of the ids of calls that a script makes.
+pub const INNER: str = "code:"
+
+/// What the model gets of a script's output, in bytes. The middle of more is left out.
+const MOST_OUT: u64 = 24000
+
+/// Commands and MCP calls under way at once.
+const WORKERS: u64 = 16
+
+/// How a call of a script came out, with its number.
+priv struct End { id: u32, answer: script.Answer }
+
+/// Runs a script to its end. Nothing it does takes a task except commands and MCP calls that are under way together.
+fn Agent.run_script(mut a: Agent, args: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> ToolOut
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let code = try { c.field("code")?.as_str()? } catch { std.json.Bad { .. } => { return ToolOut { text: "The arguments for codemode are not valid.", is_error: true } } }
+    let now = std.sys.Clock.wall().ns
+    let m = script.Machine.start(code, a.script_tools(), a.kept, (now / 1000000).to_f64(), std.bytes.of_str("$now ${a.session.id}").view_of())
+    let why = a.drive(mut m, say, allow)
+    let printed = m.printed()
+    let kept = m.store()
+    m.close()
+    let out = ToolOut { text: "" }
+    let lines: Vec<str> = []
+    for item in printed {
+        match item {
+            .Line(s) => lines.push(s.clone())
+            .Picture { mime, data } => {
+                out.images.push(Image { mime: mime.clone(), data: data.clone() })
+                lines.push("[Picture ${out.images.len()}]")
+            }
+        }
+    }
+    out.text = shorten_output(std.text.join(lines, "\n"))
+    if why.len() > 0 {
+        out.is_error = true
+        if out.text.len() > 0 { out.text.push("\n\n") }
+        out.text.push(if why == STOPPED { "[$why]" } else { "The script failed: $why" })
+    } else {
+        a.kept = kept
+        if out.text.len() == 0 { out.text = "(no output)" }
+    }
+    out
+}
+
+/// Where a running script stands.
+priv struct Course {
+    going: bool = true
+    /// Calls that are with the workers.
+    under_way: u64 = 0
+    /// Why it failed, or nothing.
+    why: str = ""
+}
+
+/// Runs the script on and makes its calls until it is over. The answer is why it failed, or nothing. Most scripts never have
+/// two slow calls under way together, so the workers only come with the first that does.
+priv fn Agent.drive(a: Agent, mut m: script.Machine, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let ends = std.sync.Channel.unbounded<End>()
+    defer std.sync.Channel.release(ends)
+    let jobs = std.sync.Channel.unbounded<web.Call>()
+    defer std.sync.Channel.release(jobs)
+    let c = Course {}
+    while c.going && c.under_way == 0 { a.turn(mut m, mut c, jobs, ends, say, allow) }
+    if !c.going { return c.why }
+    let hub = a.hub.clone()
+    scope {
+        let work = fork { work_all(jobs, hub, ends) }
+        a.finish(mut m, mut c, jobs, ends, say, allow)
+        std.sync.Channel.close(jobs)
+        // A script that ended early leaves nothing running.
+        if c.under_way > 0 { std.tasks.Task.cancel(move work) } else { std.tasks.Task.join_ok(move work) }
+    }
+    c.why
+}
+
+priv fn Agent.finish(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.sync.Channel<web.Call>, ends: std.sync.Channel<End>, say: Event -> (), allow: (str, str, Option<str>) -> Word)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    while c.going { a.turn(mut m, mut c, jobs, ends, say, allow) }
+}
+
+/// Runs the script on to where it waits, and sees to the calls it made meanwhile, or waits for one that is under way.
+priv fn Agent.turn(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.sync.Channel<web.Call>, ends: std.sync.Channel<End>, say: Event -> (), allow: (str, str, Option<str>) -> Word)
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let waiting = false
+    match m.run() {
+        .Waiting => { waiting = true }
+        .Done => {}
+        .Failed(why) => { c.why = why.clone() }
+    }
+    let calls = m.take()
+    if c.why.len() > 0 { calls.clear() }
+    let given = false
+    for i in 0..calls.len() {
+        if a.make_call(mut m, calls[i], calls.len() == 1 && c.under_way == 0, say, allow) {
+            given = true
+        } else {
+            c.under_way += 1
+            let _ = jobs.send(calls[i].clone())
+        }
+    }
+    if std.tasks.scope_cancelled() {
+        c.why = STOPPED.clone()
+        c.going = false
+    } else if given || (waiting && calls.len() > 0) {
+        // On with the script, or with the workers for what it asked.
+    } else if waiting && c.under_way > 0 {
+        c.under_way -= hand_in(mut m, ends, say)
+    } else {
+        c.going = false
+    }
+}
+
+/// Makes a call of the script here and now. The answer is false when it is one for a worker: a command or an MCP call, unless
+/// it is `alone` and there is nothing to be done beside it.
+priv fn Agent.make_call(a: Agent, mut m: script.Machine, c: web.Call, alone: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> bool
+    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if c.name == "read" {
+        m.give(c.id, read_all(c.args))
+        return true
+    }
+    let call = ToolCall { id: "$INNER${c.id}", name: c.name.clone(), args: std.bytes.Bytes.from_vec(std.bytes.of_str(c.args)) }
+    if a.start_call(call, c.args, false, say, allow) is .Some(refused) {
+        m.give(c.id, .Failed(refused.text.clone()))
+        return true
+    }
+    if c.name == "bash" || a.hub.has(c.name) {
+        if !alone { return false }
+        m.give(c.id, run_slow(call, c.args, a.hub, say))
+        return true
+    }
+    let out = run_tool(c.name, c.args)
+    end_call(call, out, say)
+    m.give(c.id, if out.is_error { .Failed(out.text.clone()) } else { .Text(out.text.clone()) })
+    true
+}
+
+/// Waits for a call to end, and gives the script what came of it and of all others that ended too. Answers how many.
+priv fn hand_in(mut m: script.Machine, ends: std.sync.Channel<End>, say: Event -> ()) -> u64 {
+    let n: u64 = 0
+    let got = (try ends.recv()).ok()
+    while move got is .Some(e) {
+        n += 1
+        tell_end(e, say)
+        m.give(e.id, e.answer)
+        got = ends.try_recv().ok()
+    }
+    n
+}
+
+priv fn work_all(jobs: std.sync.Channel<web.Call>, hub: Hub, ends: std.sync.Channel<End>)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { tasks.push_linear(fork { work_calls(jobs, hub, ends) }) }
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Makes the calls that come in, until there will be no more.
+priv fn work_calls(jobs: std.sync.Channel<web.Call>, hub: Hub, ends: std.sync.Channel<End>)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    while (try jobs.recv()).ok() is .Some(c) {
+        if std.tasks.scope_cancelled() { return }
+        let _ = ends.send(End { id: c.id, answer: run_quiet(c.name, c.args, hub) })
+    }
+}
+
+/// What a script finds under `tools`.
+priv fn Agent.script_tools(a: Agent) -> Vec<script.Tool> {
+    let out: Vec<script.Tool> = []
+    for i in 0..TOOL_SPECS.len { out.push(script_tool(TOOL_SPECS[i])) }
+    for spec in a.hub.specs { if spec.len() > 0 { out.push(script_tool(spec)) } }
+    out
+}
+
+/// The name of a spec, and all of it as the description: a script that asks wants the arguments too.
+priv fn script_tool(spec: str) -> script.Tool {
+    let bytes = std.bytes.of_str(spec)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let name = try { c.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+    script.Tool { name, about: spec.clone() }
+}
+
+/// `read` for a script: all of the file unless it asks for a part, and no notes in between, as a program can make use of
+/// every line and is only confused by words that are not in the file.
+fn read_all(args: str) -> script.Answer needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let path = ""
+    let first: u64 = 1
+    let most: Option<u64> = .None
+    try {
+        path = c.field("path")?.as_str()?
+        if c.opt_f64("offset")? is .Some(n) { first = std.num.max(n.to_u64(), 1) }
+        if c.opt_f64("limit")? is .Some(n) { most = .Some(n.to_u64()) }
+    } catch { std.json.Bad { .. } => { return .Failed("The arguments for read are not valid: $args") } }
+    try {
+        let raw = read_plain(path, MAX_READ)?
+        if picture_of(raw.view_of(), path)? is .Some(image) { return .Picture { mime: image.mime, data: image.data } }
+        let text = std.text.from_utf8_lossy(raw.view_of())
+        if first == 1 && most.is_none() { return .Text(text) }
+        let from = lines_end(text, first - 1)
+        let to = if most is .Some(n) { from + lines_end(text[from..], n) } else { text.len() }
+        .Text(text[from..to].clone())
+    } catch {
+        ChatError { message, .. } => .Failed(message)
+    }
+}
+
+/// Runs a command or an MCP call for a script, and tells what came of it.
+priv fn run_slow(call: ToolCall, args: str, hub: Hub, say: Event -> ()) -> script.Answer
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let answer = run_quiet(call.name, args, hub)
+    let e = End { id: 0, answer }
+    say(Event.ToolEnd { id: call.id.clone(), text: answer_text(e.answer), is_error: went_wrong(e.answer) })
+    e.answer
+}
+
+priv fn run_quiet(name: str, args: str, hub: Hub) -> script.Answer
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    if name != "bash" {
+        let out = hub.call(name, args)
+        return if out.is_error { .Failed(out.text.clone()) } else if out.images.len() > 0 { .Picture { mime: out.images[0].mime.clone(), data: out.images[0].data.clone() } } else { .Text(out.text.clone()) }
+    }
+    let bytes = std.bytes.of_str(args)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        let start = std.sys.Clock.now()
+        let out = run_bash(c.field("command")?.as_str()?, c.opt_f64("timeout")?)?
+        let code: i32 = match out.status {
+            .Code(n) => n.to_i32()
+            .Signal(n) => 128 + n.to_i32()
+            .Unknown => -1
+        }
+        let whole = out.stdout.len() < KEEP
+        .Ran { output: out.stdout.clone(), code, whole, seconds: ((std.sys.Clock.now() - start) / 1000000).to_f64() / 1000.0 }
+    } catch {
+        ChatError { message, .. } => .Failed(message)
+        std.json.Bad { .. } => .Failed("The arguments for bash are not valid: $args")
+    }
+}
+
+priv fn tell_end(e: End, say: Event -> ()) {
+    say(Event.ToolEnd { id: "$INNER${e.id}", text: answer_text(e.answer), is_error: went_wrong(e.answer) })
+}
+
+/// What the screen shows of an answer.
+priv fn answer_text(a: script.Answer) -> str {
+    match a {
+        .Text(s) | .Failed(s) => keep_tail(s, 200, 20000).text.clone()
+        .Ran { output, code, .. } => "${keep_tail(output, 200, 20000).text}${if code == 0 { "" } else { "\n[Exit code $code]" }}"
+        .Picture { mime, .. } => "[Picture $mime]"
+    }
+}
+
+/// A command may well end with another code than 0 on purpose, as `grep` does when it finds nothing.
+priv fn went_wrong(a: script.Answer) -> bool { a is .Failed(_) }
+
+/// The start and the end of what a script printed, with what it can do about the rest.
+priv fn shorten_output(text: str) -> str {
+    if text.len() <= MOST_OUT { return text.clone() }
+    let head = std.text.floor_char_boundary(text, MOST_OUT / 2)
+    let tail = std.text.floor_char_boundary(text, text.len() - MOST_OUT / 2)
+    "${text[0..head]}\n\n[${tail - head} of ${text.len()} bytes left out here. Print less: filter, count, or write it to a file.]\n\n${text[tail..]}"
+}

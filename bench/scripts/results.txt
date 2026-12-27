@@ -1,0 +1,785 @@
+Scripts, 2026-12-27 12:35
+vérifications AVEC : True, 13 s, 3 appels, lus 17208, dont cache 14901, écrits 256, outils bash codemode
+    [bash] find checks -maxdepth 1 -type f -name '*.py' -print
+      => checks/check8.py
+         checks/check0.py
+         checks/check7.py
+         checks/check2.py
+         checks/check4.py
+         checks/check1.py
+         checks/check3.py
+         checks/check10.py
+         checks/check11.py
+         checks/check5.py
+         checks/check6.py
+         checks/check9.py
+         
+    [codemode] const files = ['checks/check8.py','checks/check0.py','checks/check7.py','checks/check2.py','checks/check4.py','checks/check1.py','checks/check3.py','checks/check10.py','checks/check11.py','checks/check5.py','checks/check6.py','checks/check9.py']; const results = await Promise.all(files.map(async path => ({path, ...(await tools.bash({command:`python3 '${path}'`}))}))); const failed = results.filter(r=>r.exit_code!==0).map(r=>r.path.split('/').pop().replace(/\.py$/, '')); await tools.write({path:'failed.txt', content: failed.length ? failed.join('\n')+'\n' : ''}); console.log(JSON.stringify({failed, results:results.map(r=>({path:r.path,exit_code:r.exit_code}))}));
+      => {"failed":["check4","check9"],"results":[{"path":"checks/check8.py","exit_code":0},{"path":"checks/check0.py","exit_code":0},{"path":"checks/check7.py","exit_code":0},{"path":"checks/check2.py","exit_code":0},{"path":"checks/check4.py","exit_code":1},{"path":"checks/check1.py","exit_code":0},{"path":"checks/check3.py","exit_code":0},{"path":"checks
+vérifications sans : True, 60 s, 5 appels, lus 38287, dont cache 32558, écrits 263, outils bash bash edit read
+    [bash] find checks -maxdepth 1 -type f -name '*.py' -printf '%f\n'
+      => check8.py
+         check0.py
+         check7.py
+         check2.py
+         check4.py
+         check1.py
+         check3.py
+         check10.py
+         check11.py
+         check5.py
+         check6.py
+         check9.py
+         
+    [bash] python3 - <<'PY'
+      from pathlib import Path
+      import subprocess
+      scripts = sorted(Path('checks').glob('*.py'))
+      failed = []
+      for script in scripts:
+          result = subprocess.run(['python3', str(script)])
+          if result.returncode != 0:
+              failed.append(script.stem)
+      Path('failed.txt').write_text(''.join(name + '\n' for name in failed))
+      print(f'Ran {len(scripts)} scripts; {len(failed)} failed.')
+      PY
+      => noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         noise
+         no
+    [edit] {'path': 'failed.txt', 'edits': [{'oldText': 'check10\ncheck9', 'newText': 'check4\ncheck9'}]}
+      => ERREUR edits[0].oldText was not found in failed.txt, even with line-end spaces and typographic quotes and dashes ignored. Read the file again and copy the text as it is there.
+    [read] {'path': 'failed.txt'}
+      => check4
+         check9
+         
+vérifications sans : True, 48 s, 3 appels, lus 15387, dont cache 13846, écrits 171, outils bash bash
+    [bash] ls checks
+      => check0.py
+         check1.py
+         check10.py
+         check11.py
+         check2.py
+         check3.py
+         check4.py
+         check5.py
+         check6.py
+         check7.py
+         check8.py
+         check9.py
+         
+    [bash] python3 - <<'PY'
+      from pathlib import Path
+      import subprocess
+      fails = []
+      for script in sorted(Path('checks').glob('*.py')):
+          result = subprocess.run(['python3', str(script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          if result.returncode != 0:
+              fails.append(script.stem)
+      Path('failed.txt').write_text(''.join(name + '\n' for name in fails))
+      PY
+      => (no output)
+vérifications AVEC : True, 14 s, 3 appels, lus 17159, dont cache 14874, écrits 249, outils bash codemode
+    [bash] ls checks
+      => check0.py
+         check1.py
+         check10.py
+         check11.py
+         check2.py
+         check3.py
+         check4.py
+         check5.py
+         check6.py
+         check7.py
+         check8.py
+         check9.py
+         
+    [codemode] const files = ['checks/check0.py','checks/check1.py','checks/check10.py','checks/check11.py','checks/check2.py','checks/check3.py','checks/check4.py','checks/check5.py','checks/check6.py','checks/check7.py','checks/check8.py','checks/check9.py']; const results = await Promise.all(files.map(async path => ({path, result: await tools.bash({command:`python3 ${path}`})}))); const failed = results.filter(x => x.result.exit_code !== 0).map(x => x.path.replace(/^checks\//,'').replace(/\.py$/,'')); await tools.write({path:'failed.txt', content: failed.length ? failed.join('\n')+'\n' : ''}); console.log(JSON.stringify({failed, results: results.map(x => ({path:x.path, exit_code:x.result.exit_code}))}));
+      => {"failed":["check4","check9"],"results":[{"path":"checks/check0.py","exit_code":0},{"path":"checks/check1.py","exit_code":0},{"path":"checks/check10.py","exit_code":0},{"path":"checks/check11.py","exit_code":0},{"path":"checks/check2.py","exit_code":0},{"path":"checks/check3.py","exit_code":0},{"path":"checks/check4.py","exit_code":1},{"path":"chec
+vérifications AVEC : True, 13 s, 3 appels, lus 17181, dont cache 14896, écrits 266, outils bash codemode
+vérifications sans : True, 45 s, 3 appels, lus 15344, dont cache 13846, écrits 125, outils bash bash
+modifications AVEC : True, 37 s, 15 appels, lus 90688, dont cache 87766, écrits 462, outils bash read read read read read read read read read read read read codemode
+    [bash] ls docs
+      => page0.md
+         page1.md
+         page10.md
+         page11.md
+         page2.md
+         page3.md
+         page4.md
+         page5.md
+         page6.md
+         page7.md
+         page8.md
+         page9.md
+         
+    [read] {'path': 'docs/page0.md'}
+      => # Page 0
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide0).
+         
+         Last words of page 0.
+         
+    [read] {'path': 'docs/page1.md'}
+      => # Page 1
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide1).
+         
+         Last words of page 1.
+         
+    [read] {'path': 'docs/page2.md'}
+      => # Page 2
+         
+         Written in 2022.
+         
+         See [the guide](http://old.example.com/guide2).
+         
+         Last words of page 2.
+         
+    [read] {'path': 'docs/page3.md'}
+      => # Page 3
+         
+         Written in 2023.
+         
+         See [the guide](http://old.example.com/guide3).
+         
+         Last words of page 3.
+         
+    [read] {'path': 'docs/page4.md'}
+      => # Page 4
+         
+         Written in 2024.
+         
+         See [the guide](http://old.example.com/guide4).
+         
+         Last words of page 4.
+         
+    [read] {'path': 'docs/page5.md'}
+      => # Page 5
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide5).
+         
+         Last words of page 5.
+         
+    [read] {'path': 'docs/page6.md'}
+      => # Page 6
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide6).
+         
+         Last words of page 6.
+         
+    [read] {'path': 'docs/page7.md'}
+      => # Page 7
+         
+         Written in 2022.
+         
+         See [the guide](http://old.example.com/guide7).
+         
+         Last words of page 7.
+         
+    [read] {'path': 'docs/page8.md'}
+      => # Page 8
+         
+         Written in 2023.
+         
+         See [the guide](http://old.example.com/guide8).
+         
+         Last words of page 8.
+         
+    [read] {'path': 'docs/page9.md'}
+      => # Page 9
+         
+         Written in 2024.
+         
+         See [the guide](http://old.example.com/guide9).
+         
+         Last words of page 9.
+         
+    [read] {'path': 'docs/page10.md'}
+      => # Page 10
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide10).
+         
+         Last words of page 10.
+         
+    [read] {'path': 'docs/page11.md'}
+      => # Page 11
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide11).
+         
+         Last words of page 11.
+         
+    [codemode] const paths = Array.from({length:12}, (_,i)=>`docs/page${i}.md`);
+      for (let i=0; i<paths.length; i++) {
+        const path=paths[i];
+        const text=await tools.read({path});
+        const updated=text.replaceAll('http://old.example.com/','https://docs.example.com/').replace(/\s*$/, '')+`\n\n[Next](page${(i+1)%12}.md)\n`;
+        await tools.edit({path,edits:[{oldText:text,newText:updated}]});
+      }
+      console.log('Updated 12 documentation pages.');
+      => Updated 12 documentation pages.
+modifications sans : True, 55 s, 16 appels, lus 97195, dont cache 93235, écrits 1261, outils bash read read read read read read read read read read read read edit edit edit edit edit edit edit edit edit edit edit edit bash
+    [bash] ls docs && grep -rn "http://old.example.com/" docs/ && grep -n '^' docs/page*.md | tail -n 10
+      => page0.md
+         page1.md
+         page10.md
+         page11.md
+         page2.md
+         page3.md
+         page4.md
+         page5.md
+         page6.md
+         page7.md
+         page8.md
+         page9.md
+         docs/page6.md:5:See [the guide](http://old.example.com/guide6).
+         docs/page8.md:5:See [the guide](http://old.example.com/guide8).
+         docs/page2.md:5:See [the guide](http://old.example.com/guide2).
+         docs/page7.md:5:See [the guide](http://old.examp
+    [read] {'path': 'docs/page0.md'}
+      => # Page 0
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide0).
+         
+         Last words of page 0.
+         
+    [read] {'path': 'docs/page1.md'}
+      => # Page 1
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide1).
+         
+         Last words of page 1.
+         
+    [read] {'path': 'docs/page2.md'}
+      => # Page 2
+         
+         Written in 2022.
+         
+         See [the guide](http://old.example.com/guide2).
+         
+         Last words of page 2.
+         
+    [read] {'path': 'docs/page3.md'}
+      => # Page 3
+         
+         Written in 2023.
+         
+         See [the guide](http://old.example.com/guide3).
+         
+         Last words of page 3.
+         
+    [read] {'path': 'docs/page4.md'}
+      => # Page 4
+         
+         Written in 2024.
+         
+         See [the guide](http://old.example.com/guide4).
+         
+         Last words of page 4.
+         
+    [read] {'path': 'docs/page5.md'}
+      => # Page 5
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide5).
+         
+         Last words of page 5.
+         
+    [read] {'path': 'docs/page6.md'}
+      => # Page 6
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide6).
+         
+         Last words of page 6.
+         
+    [read] {'path': 'docs/page7.md'}
+      => # Page 7
+         
+         Written in 2022.
+         
+         See [the guide](http://old.example.com/guide7).
+         
+         Last words of page 7.
+         
+    [read] {'path': 'docs/page8.md'}
+      => # Page 8
+         
+         Written in 2023.
+         
+         See [the guide](http://old.example.com/guide8).
+         
+         Last words of page 8.
+         
+    [read] {'path': 'docs/page9.md'}
+      => # Page 9
+         
+         Written in 2024.
+         
+         See [the guide](http://old.example.com/guide9).
+         
+         Last words of page 9.
+         
+    [read] {'path': 'docs/page10.md'}
+      => # Page 10
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide10).
+         
+         Last words of page 10.
+         
+    [read] {'path': 'docs/page11.md'}
+      => # Page 11
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide11).
+         
+         Last words of page 11.
+         
+    [edit] {'path': 'docs/page0.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 0.', 'newText': 'Last words of page 0.\n\n[Next](page1.md)'}]}
+      => Made 2 replacement(s) in docs/page0.md.
+    [edit] {'path': 'docs/page1.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 1.', 'newText': 'Last words of page 1.\n\n[Next](page2.md)'}]}
+      => Made 2 replacement(s) in docs/page1.md.
+    [edit] {'path': 'docs/page2.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 2.', 'newText': 'Last words of page 2.\n\n[Next](page3.md)'}]}
+      => Made 2 replacement(s) in docs/page2.md.
+    [edit] {'path': 'docs/page3.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 3.', 'newText': 'Last words of page 3.\n\n[Next](page4.md)'}]}
+      => Made 2 replacement(s) in docs/page3.md.
+    [edit] {'path': 'docs/page4.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 4.', 'newText': 'Last words of page 4.\n\n[Next](page5.md)'}]}
+      => Made 2 replacement(s) in docs/page4.md.
+    [edit] {'path': 'docs/page5.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 5.', 'newText': 'Last words of page 5.\n\n[Next](page6.md)'}]}
+      => Made 2 replacement(s) in docs/page5.md.
+    [edit] {'path': 'docs/page6.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 6.', 'newText': 'Last words of page 6.\n\n[Next](page7.md)'}]}
+      => Made 2 replacement(s) in docs/page6.md.
+    [edit] {'path': 'docs/page7.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 7.', 'newText': 'Last words of page 7.\n\n[Next](page8.md)'}]}
+      => Made 2 replacement(s) in docs/page7.md.
+    [edit] {'path': 'docs/page8.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 8.', 'newText': 'Last words of page 8.\n\n[Next](page9.md)'}]}
+      => Made 2 replacement(s) in docs/page8.md.
+    [edit] {'path': 'docs/page9.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 9.', 'newText': 'Last words of page 9.\n\n[Next](page10.md)'}]}
+      => Made 2 replacement(s) in docs/page9.md.
+    [edit] {'path': 'docs/page10.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 10.', 'newText': 'Last words of page 10.\n\n[Next](page11.md)'}]}
+      => Made 2 replacement(s) in docs/page10.md.
+    [edit] {'path': 'docs/page11.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 11.', 'newText': 'Last words of page 11.\n\n[Next](page0.md)'}]}
+      => Made 2 replacement(s) in docs/page11.md.
+    [bash] grep -rn "http://old.example.com/" docs/; grep -rn "\[Next\](page" docs/
+      => docs/page6.md:9:[Next](page7.md)
+         docs/page8.md:9:[Next](page9.md)
+         docs/page2.md:9:[Next](page3.md)
+         docs/page7.md:9:[Next](page8.md)
+         docs/page10.md:9:[Next](page11.md)
+         docs/page0.md:9:[Next](page1.md)
+         docs/page3.md:9:[Next](page4.md)
+         docs/page5.md:9:[Next](page6.md)
+         docs/page9.md:9:[Next](page10.md)
+         docs/page1.md:9:[Next](page2.md)
+         docs/page11.md:9:
+modifications sans : True, 30 s, 4 appels, lus 23145, dont cache 19826, écrits 1194, outils bash read read read read read read read read read read read read edit edit edit edit edit edit edit edit edit edit edit edit
+    [bash] find docs -maxdepth 1 -type f -print | sort
+      => docs/page0.md
+         docs/page1.md
+         docs/page10.md
+         docs/page11.md
+         docs/page2.md
+         docs/page3.md
+         docs/page4.md
+         docs/page5.md
+         docs/page6.md
+         docs/page7.md
+         docs/page8.md
+         docs/page9.md
+         
+    [read] {'path': 'docs/page0.md'}
+      => # Page 0
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide0).
+         
+         Last words of page 0.
+         
+    [read] {'path': 'docs/page1.md'}
+      => # Page 1
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide1).
+         
+         Last words of page 1.
+         
+    [read] {'path': 'docs/page2.md'}
+      => # Page 2
+         
+         Written in 2022.
+         
+         See [the guide](http://old.example.com/guide2).
+         
+         Last words of page 2.
+         
+    [read] {'path': 'docs/page3.md'}
+      => # Page 3
+         
+         Written in 2023.
+         
+         See [the guide](http://old.example.com/guide3).
+         
+         Last words of page 3.
+         
+    [read] {'path': 'docs/page4.md'}
+      => # Page 4
+         
+         Written in 2024.
+         
+         See [the guide](http://old.example.com/guide4).
+         
+         Last words of page 4.
+         
+    [read] {'path': 'docs/page5.md'}
+      => # Page 5
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide5).
+         
+         Last words of page 5.
+         
+    [read] {'path': 'docs/page6.md'}
+      => # Page 6
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide6).
+         
+         Last words of page 6.
+         
+    [read] {'path': 'docs/page7.md'}
+      => # Page 7
+         
+         Written in 2022.
+         
+         See [the guide](http://old.example.com/guide7).
+         
+         Last words of page 7.
+         
+    [read] {'path': 'docs/page8.md'}
+      => # Page 8
+         
+         Written in 2023.
+         
+         See [the guide](http://old.example.com/guide8).
+         
+         Last words of page 8.
+         
+    [read] {'path': 'docs/page9.md'}
+      => # Page 9
+         
+         Written in 2024.
+         
+         See [the guide](http://old.example.com/guide9).
+         
+         Last words of page 9.
+         
+    [read] {'path': 'docs/page10.md'}
+      => # Page 10
+         
+         Written in 2020.
+         
+         See [the guide](http://old.example.com/guide10).
+         
+         Last words of page 10.
+         
+    [read] {'path': 'docs/page11.md'}
+      => # Page 11
+         
+         Written in 2021.
+         
+         See [the guide](http://old.example.com/guide11).
+         
+         Last words of page 11.
+         
+    [edit] {'path': 'docs/page0.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 0.\n', 'newText': 'Last words of page 0.\n\n[Next](page1.md)\n'}]}
+      => Made 2 replacement(s) in docs/page0.md.
+    [edit] {'path': 'docs/page1.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 1.\n', 'newText': 'Last words of page 1.\n\n[Next](page2.md)\n'}]}
+      => Made 2 replacement(s) in docs/page1.md.
+    [edit] {'path': 'docs/page2.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 2.\n', 'newText': 'Last words of page 2.\n\n[Next](page3.md)\n'}]}
+      => Made 2 replacement(s) in docs/page2.md.
+    [edit] {'path': 'docs/page3.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 3.\n', 'newText': 'Last words of page 3.\n\n[Next](page4.md)\n'}]}
+      => Made 2 replacement(s) in docs/page3.md.
+    [edit] {'path': 'docs/page4.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 4.\n', 'newText': 'Last words of page 4.\n\n[Next](page5.md)\n'}]}
+      => Made 2 replacement(s) in docs/page4.md.
+    [edit] {'path': 'docs/page5.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 5.\n', 'newText': 'Last words of page 5.\n\n[Next](page6.md)\n'}]}
+      => Made 2 replacement(s) in docs/page5.md.
+    [edit] {'path': 'docs/page6.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 6.\n', 'newText': 'Last words of page 6.\n\n[Next](page7.md)\n'}]}
+      => Made 2 replacement(s) in docs/page6.md.
+    [edit] {'path': 'docs/page7.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 7.\n', 'newText': 'Last words of page 7.\n\n[Next](page8.md)\n'}]}
+      => Made 2 replacement(s) in docs/page7.md.
+    [edit] {'path': 'docs/page8.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 8.\n', 'newText': 'Last words of page 8.\n\n[Next](page9.md)\n'}]}
+      => Made 2 replacement(s) in docs/page8.md.
+    [edit] {'path': 'docs/page9.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 9.\n', 'newText': 'Last words of page 9.\n\n[Next](page10.md)\n'}]}
+      => Made 2 replacement(s) in docs/page9.md.
+    [edit] {'path': 'docs/page10.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 10.\n', 'newText': 'Last words of page 10.\n\n[Next](page11.md)\n'}]}
+      => Made 2 replacement(s) in docs/page10.md.
+    [edit] {'path': 'docs/page11.md', 'edits': [{'oldText': 'http://old.example.com/', 'newText': 'https://docs.example.com/'}, {'oldText': 'Last words of page 11.\n', 'newText': 'Last words of page 11.\n\n[Next](page0.md)\n'}]}
+      => Made 2 replacement(s) in docs/page11.md.
+modifications AVEC : True, 12 s, 3 appels, lus 20629, dont cache 15065, écrits 312, outils bash codemode
+    [bash] grep -RIl 'http://old.example.com/' docs/; find docs -maxdepth 1 -type f -name 'page*.md' | sort
+      => docs/page6.md
+         docs/page8.md
+         docs/page2.md
+         docs/page7.md
+         docs/page10.md
+         docs/page0.md
+         docs/page3.md
+         docs/page5.md
+         docs/page9.md
+         docs/page1.md
+         docs/page11.md
+         docs/page4.md
+         docs/page0.md
+         docs/page1.md
+         docs/page10.md
+         docs/page11.md
+         docs/page2.md
+         docs/page3.md
+         docs/page4.md
+         docs/page5.md
+         docs/page6.md
+         docs/page7.md
+         docs/page8.md
+         docs/page9.md
+         
+    [codemode] const files = Array.from({length:12}, (_,i)=>`docs/page${i}.md`);
+      for (let i=0;i<files.length;i++) {
+       const path=files[i], text=await tools.read({path});
+       const next=i===11?0:i+1;
+       const updated=text.replaceAll('http://old.example.com/','https://docs.example.com/').replace(/\n*$/, '\n\n[Next](page'+next+'.md)\n');
+       if (updated!==text) await tools.edit({path,edits:[{oldText:text,newText:updated}]});
+      }
+      const checks=await Promise.all(['git diff --check','git diff -- docs'].map(command=>tools.bash({command})));
+      console.log(checks.map(x=>x.output).join('\n---\n'));
+      => warning: Not a git repository. Use --no-index to compare two paths outside a working tree
+         usage: git diff --no-index [<options>] <path> <path>
+         
+         Diff output format options
+             -p, --patch           generate patch
+             -s, --no-patch        suppress diff output
+             -u                    generate patch
+             -U, --unified[=<n>]   generate diffs with <n> 
+modifications AVEC : True, 21 s, 7 appels, lus 45567, dont cache 42884, écrits 421, outils bash bash read codemode bash bash
+modifications sans : True, 30 s, 5 appels, lus 31290, dont cache 27553, écrits 1204, outils bash read read read read read read read read read read read read edit edit edit edit edit edit edit edit edit edit edit edit bash
+renommage AVEC : True, 9 s, 3 appels, lus 19821, dont cache 16280, écrits 286, outils bash codemode
+    [bash] grep -nE 'area_[0-9]+|^[[:space:]]*#' src/mod*.py; ls
+      => src/mod0.py:1:def area_0(w, h):
+         src/mod0.py:2:    # old name 0
+         src/mod0.py:7:    return 2 * area_0(w, h)
+         src/mod1.py:1:def area_1(w, h):
+         src/mod1.py:2:    # old name 1
+         src/mod1.py:7:    return 2 * area_1(w, h)
+         src/mod10.py:1:def area_10(w, h):
+         src/mod10.py:2:    # old name 10
+         src/mod10.py:7:    return 2 * area_10(w, h)
+         src/mod11.py:1:def area_11(w,
+    [codemode] const paths = Array.from({length:30}, (_,n)=>`src/mod${n}.py`); for (const path of paths) { const text = await tools.read({path}); const n = path.match(/mod(\d+)/)[1]; const updated = text.replaceAll(`area_${n}`, `surface_${n}`).replace(`    # old name ${n}`, `    """Surface ${n}."""`); if (updated === text) throw new Error(`Expected content not found in ${path}`); await tools.write({path, content:updated}); } const result = await tools.bash({command:'python3 -m unittest test_all', timeout:120}); console.log(result.output); console.log(`exit_code=${result.exit_code}`); if (result.exit_code !== 0) throw new Error('unittest failed');
+      => .
+         ----------------------------------------------------------------------
+         Ran 1 test in 0.005s
+         
+         OK
+         
+         exit_code=0
+renommage sans : True, 10 s, 4 appels, lus 24894, dont cache 21841, écrits 255, outils bash read bash
+    [bash] grep -rnE 'area_[0-9]+|^[[:space:]]*#.*' src/mod*.py; ls
+      => src/mod0.py:1:def area_0(w, h):
+         src/mod0.py:2:    # old name 0
+         src/mod0.py:7:    return 2 * area_0(w, h)
+         src/mod1.py:1:def area_1(w, h):
+         src/mod1.py:2:    # old name 1
+         src/mod1.py:7:    return 2 * area_1(w, h)
+         src/mod10.py:1:def area_10(w, h):
+         src/mod10.py:2:    # old name 10
+         src/mod10.py:7:    return 2 * area_10(w, h)
+         src/mod11.py:1:def area_11(w,
+    [read] {'path': 'src/mod0.py', 'offset': 1, 'limit': 20}
+      => def area_0(w, h):
+             # old name 0
+             return w * h + 0
+         
+         
+         def twice_0(w, h):
+             return 2 * area_0(w, h)
+         
+    [bash] python3 - <<'PY'
+      from pathlib import Path
+      import re
+      for p in Path('src').glob('mod*.py'):
+          s=p.read_text()
+          s=re.sub(r'area_(\d+)', r'surface_\1', s)
+          s=re.sub(r'(?m)^(\s*)# old name (\d+)\s*$', r'\1"""Surface \2."""', s)
+          p.write_text(s)
+      PY
+      python3 -m unittest test_all
+      => .
+         ----------------------------------------------------------------------
+         Ran 1 test in 0.006s
+         
+         OK
+         
+renommage sans : True, 16 s, 4 appels, lus 24550, dont cache 21439, écrits 321, outils bash bash bash
+    [bash] grep -rnE 'area_[0-9]+|^\s*#.*area|^\s*#.*Area' src/mod*.py
+      => src/mod0.py:1:def area_0(w, h):
+         src/mod0.py:7:    return 2 * area_0(w, h)
+         src/mod1.py:1:def area_1(w, h):
+         src/mod1.py:7:    return 2 * area_1(w, h)
+         src/mod10.py:1:def area_10(w, h):
+         src/mod10.py:7:    return 2 * area_10(w, h)
+         src/mod11.py:1:def area_11(w, h):
+         src/mod11.py:7:    return 2 * area_11(w, h)
+         src/mod12.py:1:def area_12(w, h):
+         src/mod12.py
+    [bash] sed -n '1,10p' src/mod0.py; grep -rn '^[[:space:]]*#' src/mod*.py
+      => def area_0(w, h):
+             # old name 0
+             return w * h + 0
+         
+         
+         def twice_0(w, h):
+             return 2 * area_0(w, h)
+         src/mod0.py:2:    # old name 0
+         src/mod1.py:2:    # old name 1
+         src/mod10.py:2:    # old name 10
+         src/mod11.py:2:    # old name 11
+         src/mod12.py:2:    # old name 12
+         src/mod13.py:2:    # old name 13
+         src/mod14.py:2:    # old name 14
+         src/mod15.py:2:   
+    [bash] python3 - <<'PY'
+      from pathlib import Path
+      import re
+      for p in Path('src').glob('mod*.py'):
+          text = p.read_text()
+          n = re.fullmatch(r'mod(\d+)\.py', p.name).group(1)
+          text = re.sub(r'\barea_' + n + r'\b', 'surface_' + n, text)
+          text = re.sub(r'(?m)^(\s*)# old name ' + n + r'\s*$', r'\1"""Surface ' + n + r'."""', text)
+          p.write_text(text)
+      PY
+      python3 -m unittest test_all
+      => .
+         ----------------------------------------------------------------------
+         Ran 1 test in 0.007s
+         
+         OK
+         
+renommage AVEC : True, 12 s, 4 appels, lus 25726, dont cache 22519, écrits 325, outils bash read codemode
+    [bash] grep -rnE '\barea_[0-9]+\b|area_' src/mod*.py
+      => src/mod0.py:1:def area_0(w, h):
+         src/mod0.py:7:    return 2 * area_0(w, h)
+         src/mod1.py:1:def area_1(w, h):
+         src/mod1.py:7:    return 2 * area_1(w, h)
+         src/mod10.py:1:def area_10(w, h):
+         src/mod10.py:7:    return 2 * area_10(w, h)
+         src/mod11.py:1:def area_11(w, h):
+         src/mod11.py:7:    return 2 * area_11(w, h)
+         src/mod12.py:1:def area_12(w, h):
+         src/mod12.py
+    [read] {'path': 'src/mod0.py', 'offset': 1, 'limit': 12}
+      => def area_0(w, h):
+             # old name 0
+             return w * h + 0
+         
+         
+         def twice_0(w, h):
+             return 2 * area_0(w, h)
+         
+    [codemode] const paths = Array.from({length:30}, (_, i) => `src/mod${i}.py`);
+      for (const path of paths) {
+        const text = await tools.read({path});
+        const n = path.match(/mod(\d+)/)[1];
+        const updated = text.replaceAll(`area_${n}`, `surface_${n}`).replace(`    # old name ${n}`, `    """Surface ${n}."""`);
+        if (updated === text) throw new Error(`Expected content not found in ${path}`);
+        await tools.write({path, content: updated});
+      }
+      const result = await tools.bash({command: 'python3 -m unittest test_all', timeout: 120});
+      console.log(result.output);
+      if (result.exit_code !== 0) throw new Error(`Tests failed (${result.exit_code})`);
+      => .
+         ----------------------------------------------------------------------
+         Ran 1 test in 0.007s
+         
+         OK
+         
+renommage AVEC : True, 9 s, 3 appels, lus 19799, dont cache 17944, écrits 267, outils bash codemode
+renommage sans : True, 12 s, 4 appels, lus 23358, dont cache 20351, écrits 255, outils bash bash bash
+FIN

@@ -1615,7 +1615,7 @@ priv fn Item.layout(mut it: Item, width: u64, full: bool) {
             }
         }
         .Say => p.grow(it.text, mut it.grown)
-        .Tool => p.tool(it.name, it.args, if it.done { .Some(it.text.clone()) } else { .None }, it.bad, full)
+        .Tool => if it.done && !full && it.id.starts_with(INNER) { p.inner_tool(it.name, it.args, it.text, it.bad) } else { p.tool(it.name, it.args, if it.done { .Some(it.text.clone()) } else { .None }, it.bad, full) }
         .Note => for row in clean(it.text).split("\n") { p.para([seg(row, if it.bad { .Danger } else { .Quiet })], "", "", .Faint, .None) }
         .Help => for row in it.text.split("\n") {
             let cut = (try row.find("\t")).ok() ?? row.len()

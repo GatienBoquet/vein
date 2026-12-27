@@ -32,7 +32,8 @@ const TICK: u64 = 100000000
 /// Whether a call needs the user's word: any command, and changes that `leaves_work` tells of.
 pub fn needs_word(name: str, args: str, cwd: str) -> bool needs { std.sys.Fs } {
     match name {
-        "read" => false
+        // A script does nothing by itself: each call it makes is asked about.
+        "read" | "codemode" => false
         "write" | "edit" => {
             let path = call_view(name, args).path
             if path.starts_with("$cwd/") { path = path[cwd.len() + 1..].clone() }

@@ -609,6 +609,13 @@ pub fn call_view(name: str, args: str) -> CallView {
                 let path = c.str_or("path", "")?
                 CallView { title: path.clone(), path, edits: read_edits(c)? }
             }
+            "codemode" => {
+                // A first line that says what the script does is its title.
+                let code = c.str_or("code", "")?.trim().clone()
+                let first = first_lines(code, 1).trim().clone()
+                let named = first.starts_with("//")
+                CallView { title: if named { first[2..].trim().clone() } else { "" }, path: "script.js", body: if named { code[first.len()..].trim().clone() } else { code }, edits: [] }
+            }
             "web_search" => CallView { title: search_title(c)?, edits: [] }
             _ => CallView { title: args.clone(), edits: [] }
         }
@@ -653,6 +660,15 @@ priv fn first_lines(s: str, most: u64) -> str {
     s[0..end].clone()
 }
 
+/// A call that a script made, once it is over: a line, unless all is asked for or it went wrong.
+pub fn Page.inner_tool(mut p: Page, name: str, args: str, text: str, is_error: bool) {
+    let c = call_view(name, args)
+    let title = first_lines(visible(c.title), 1).trim().clone()
+    if c.edits.len() > 1 { title.push(" (${c.edits.len()} places)") }
+    p.para([seg("↳ ${visible(name)} ", .Quiet), seg(title, .Quiet)], "  ", "    ", .Faint, .None)
+    if is_error { p.para([seg(first_lines(clean(text), 3).trim(), .Danger)], "    ", "    ", .Faint, .None) }
+}
+
 /// A tool call and what came of it. `out` is absent while it runs or waits for the user's word, and
 /// then all it will do is shown; `full` shows everything.
 pub fn Page.tool(mut p: Page, name: str, args: str, out: Option<str>, is_error: bool, full: bool) {
@@ -678,7 +694,7 @@ pub fn Page.tool(mut p: Page, name: str, args: str, out: Option<str>, is_error: 
         p.change(c.edits[i].old, c.edits[i].new)
     }
     let .Some(text) = out else { return }
-    if name == "bash" || is_error {
+    if name == "bash" || name == "codemode" || is_error {
         let shown = clean(text).trim_end().clone()
         let total = count_lines(shown)
         let skip = if total > most { total - most } else { 0 }

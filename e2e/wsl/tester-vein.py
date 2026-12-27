@@ -237,6 +237,53 @@ def _():
     return ", ".join(notes)
 
 
+def many(d):
+    """150 small files; the answer is the sum of the open amounts per customer, highest first."""
+    sums = {}
+    for i in range(150):
+        who, amount, state = f"client-{i * 7 % 11}", (i * 37) % 500, ("open", "paid", "late")[i % 3]
+        (d / "invoices" / f"{i % 10}").mkdir(parents=True, exist_ok=True)
+        (d / "invoices" / f"{i % 10}" / f"inv-{i}.md").write_text(f"# Invoice {i}\n\nCustomer: {who}\n" + "Some text that does not matter.\n" * 40 + f"\nAmount: {amount}\nStatus: {state}\n")
+        if state == "open":
+            sums[who] = sums.get(who, 0) + amount
+    return sorted(sums.items(), key=lambda x: -x[1])
+
+
+@test("codemode : une tâche à beaucoup d'appels, avec et sans")
+def _():
+    notes, used = [], False
+    for more in ([], ["--no-codemode"]):
+        d = folder("codemode")
+        want = many(d)
+        t = time.time()
+        got = events(d, *more, "Each file under invoices/ is an invoice. Write open.csv with the header customer,total and one line per customer: the sum of the amounts of the invoices whose status is open, highest total first. Then tell me the top customer.")
+        took = time.time() - t
+        names = [e["name"] for _, e in got if e["type"] == "tool_start"]
+        ends = [e for _, e in got if e["type"] == "message_end"]
+        rows = [l.split(",") for l in (d / "open.csv").read_text().split()][1:]
+        need([(a, int(b)) for a, b in rows] == want or sorted((a, int(b)) for a, b in rows) == sorted(want), f"faux : {rows} au lieu de {want}")
+        if not more:
+            used = "codemode" in names
+        notes.append(f"{'sans' if more else 'avec'} : {len(ends)} appels au modèle, {took:.0f} s, {sum(e['input'] for e in ends)} tokens lus, outils {' '.join(names[:14])}")
+    return "\n".join(notes + ["codemode choisi par le modèle : " + ("oui" if used else "NON")])
+
+
+@test("codemode : modifier 40 fichiers, avec leurs tests")
+def _():
+    d = folder("codemode2")
+    for i in range(40):
+        (d / f"mod{i}.py").write_text(f"def area_{i}(w, h):\n    # old name\n    return w * h + {i}\n")
+    (d / "test_all.py").write_text("import unittest, importlib\nclass T(unittest.TestCase):\n    def test(self):\n        for i in range(40):\n            m = importlib.import_module(f'mod{i}')\n            self.assertEqual(getattr(m, f'surface_{i}')(2, 3), 6 + i)\n            self.assertTrue(getattr(m, f'surface_{i}').__doc__)\n")
+    t = time.time()
+    got = events(d, "Use codemode: in every mod*.py rename the function area_N to surface_N, and replace the comment line with the docstring \"\"\"Surface N.\"\"\". Use tools.edit for the changes. Then run python3 -m unittest test_all.")
+    names = [e["name"] for _, e in got if e["type"] == "tool_start"]
+    r = subprocess.run([sys.executable, "-m", "unittest", "test_all"], cwd=d, capture_output=True, text=True)
+    need(r.returncode == 0, r.stderr[-500:])
+    ends = [e for _, e in got if e["type"] == "message_end"]
+    failed = [e["result"][:200] for _, e in got if e["type"] == "tool_end" and e.get("isError")]
+    return f"{len(ends)} appels au modèle, {time.time() - t:.0f} s, {names.count('codemode')} script(s), {names.count('edit')} modifications, ratés : {failed}"
+
+
 @test("cache d'OpenAI retrouvé à chaque appel")
 def _():
     d, got = folder("cache"), []

@@ -31,3 +31,27 @@ Results of 26 December 2026, GPT-6 Luna, medium thinking:
 ## `cache/`: a smaller job
 
 The same with a small Python project in four steps and 21 checks, six runs each: Vein 318k input tokens and 2.2 minutes, pi 384k and 2.7.
+
+## `duel/`: Vein, pi-blood and pi
+
+`theirs.py` is [pi-blood's own comparison](https://github.com/arhen/pi-blood/blob/main/bench/compare.py) ([its license](duel/LICENSE-pi-blood)), moved from macOS to Linux: memory and wakeups come from `/proc`, the model speaks chat completions, all three get a window of a million tokens, and the HTTPS job makes eleven requests to a local TLS 1.3 server instead of one to the network. `ours.py` is `seven/bench5.py` with pi-blood added. `theirs.json` and `ours.json` hold the last run, 27 December 2026, 2 cores. pi-blood was built from commit 951dddf with Blood 0.0.23 as its README says.
+
+The paths in them are those of the machine they ran on.
+
+| Everyday actions, ms | Vein 0.3.0 | pi-blood | pi |
+|---|---|---|---|
+| `--help` | **1.2** | 1.8 | 210 |
+| Ready to type | **3.8** | 11.5 | 231 |
+| One answer | **2.6** | 8.2 | 249 |
+| Read a file | **3.0** | 9.3 | 302 |
+| Edit a file | **3.7** | 10.0 | 308 |
+| Write a file | **4.1** | 10.3 | 301 |
+| Search 300 files | **6.3** | 13.2 | 312 |
+| Run a script | **15.6** | 22.3 | 321 |
+| Search, read, edit, write, run | **22.0** | 30.7 | 341 |
+| 100 tool calls | **98.1** | 232 | 905 |
+| Carry on a session of 100 calls | **3.3** | 12.3 | 272 |
+
+## `scripts/`: what codemode does for a real model
+
+`scripts.py` gives GPT-6 Luna three jobs, three times each, with codemode and with `--no-codemode`, and checks the files afterwards. `results.txt` is the last run.

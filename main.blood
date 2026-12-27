@@ -26,6 +26,7 @@ usage: vein [options]              full-screen chat
                       small model reads each one, and doubts go to you
   --auto              the same as --permission auto
   --no-web            don't let the model search the web (ChatGPT plan only)
+  --no-codemode       don't let the model write scripts that call the tools
   --max-turns N       stop after N model calls per prompt
   -c, --continue      carry on this directory's latest session
   --resume            full screen only: start by choosing an earlier session
@@ -43,16 +44,25 @@ What is not given here comes from the environment, then from settings.json in
 The API key is read from OPENAI_API_KEY. Piped input is added before the prompt.
 """
 
-const VERSION: str = "0.2.0 (2026-12-26)"
+const VERSION: str = "0.3.0 (2026-12-27)"
 
 const INSTRUCTIONS: str = """
 You are Vein, a coding agent working in the user's project from the command line. You act through four tools: read, bash, edit and write.
 
-- Find the place first (rg, ls, git), then look at that part with read, using offset and limit for long files. Don't print whole files with cat, or several files at once in case they matter.
+- Find the place first (SEARCH, ls, git), then look at that part with read, using offset and limit for long files. Don't print whole files with cat, or several files at once in case they matter.
 - What you have read or written in this conversation you still know: don't read it again unless it changed since, or an edit failed.
 - Change existing files with edit, and put all changes to one file in one call. Use write for new files or full rewrites.
 - When the changes for a request are complete, check them the way the project does, with its tests or build.
 - Answer briefly, and name the files you touched.
+"""
+
+const CODE_HINT: str = """
+
+A fifth tool, codemode, runs a script that calls the others; you wait once instead of once per call. Write one, for the whole step with its checks, whenever:
+- you are about to read or change three files or more in a similar way: `for (const path of files) { const text = await tools.read({ path }); await tools.edit({ path, edits: [...] }) }`
+- there are commands that don't depend on each other and take time, such as checks, builds and tests: `await Promise.all(files.map(f => tools.bash('python3 ' + f)))` runs them at once, a loop in the shell or in Python one after the other
+- you need little of what several calls give, above all of MCP tools.
+Look at one of the files first if you don't know what they are like. For a single command call bash itself.
 """
 
 const WEB_HINT: str = """
@@ -91,6 +101,7 @@ priv struct Args {
     plain: bool = false
     permission: str = ""
     web: bool = true
+    codemode: bool = true
     prompt: Vec<str>
     files: Vec<str>
 }
@@ -127,6 +138,7 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { Usage } {
             "--plain" => { a.plain = true }
             "--auto" => { a.permission = "auto" }
             "--no-web" => { a.web = false }
+            "--no-codemode" => { a.codemode = false }
             "--legacy" => { a.legacy = true }
             "--list-models" => { a.list = true }
             "--no-session" => { a.save = false }
@@ -162,6 +174,14 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { Usage } {
         }
     }
     a
+}
+
+/// Whether a program of this name can be started. A model told to use one that is missing loses a call each time.
+priv fn on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.len() > 0 && (std.sys.Fs.exists(std.path.join(dir, name)) ?? false) { return true }
+    }
+    false
 }
 
 /// `AGENTS.md`, or else `CLAUDE.md`, from the config folder and then from the root down to `cwd`,
@@ -293,7 +313,8 @@ priv fn run(args: Args)
     let cwd = std.path.resolve(".")?
     let home = std.sys.Env.var("HOME") ?? ""
     let consent = consent_of(first_of([args.permission.clone(), saved.permission.clone()])) ?? Consent.Ask
-    let system = if args.system.len() > 0 { args.system.clone() } else { INSTRUCTIONS.clone() }
+    let system = if args.system.len() > 0 { args.system.clone() } else { INSTRUCTIONS.replace("SEARCH", if on_path("rg") { "rg" } else { "grep -rn" }) }
+    if args.codemode && saved.codemode && args.system.len() == 0 { system.push(CODE_HINT) }
     if model.tools == .Web && args.system.len() == 0 { system.push(WEB_HINT) }
     if args.context { system.push(context_files(config, cwd)) }
     system.push("\nWorking directory: $cwd\n")
@@ -304,7 +325,7 @@ priv fn run(args: Args)
     let resumed = old.is_some()
     let session = if !args.save { Session.none() } else { old ?? Session.create(dir, cwd)? }
     if args.name.len() > 0 { session.rename(args.name)? }
-    let agent = Agent { model, system, history, session, max_turns: args.max_turns, hub: Hub.none(), auto_compact: saved.auto_compact, reviewer: saved.reviewer.clone(), cwd: cwd.clone() }
+    let agent = Agent { model, system, history, session, max_turns: args.max_turns, hub: Hub.none(), auto_compact: saved.auto_compact, reviewer: saved.reviewer.clone(), cwd: cwd.clone(), codemode: args.codemode && saved.codemode }
     let project = project_of(config, home, cwd, args.skills, args.mcp)
     if screen {
         let place = if home.len() > 0 && cwd.starts_with(home) { "~${cwd[home.len()..cwd.len()]}" } else { cwd.clone() }

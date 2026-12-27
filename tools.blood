@@ -38,6 +38,11 @@ pub fn run_tool(name: str, args: str) -> ToolOut needs { std.sys.Fs, std.sys.Pro
 
 priv fn read_edits(c: std.json.Cursor) -> Vec<Edit> fails { std.json.Bad } {
     let out: Vec<Edit> = []
+    // Scripts like to write a single replacement without the list.
+    if c.opt_field("edits")?.is_none() && c.opt_field("oldText")?.is_some() {
+        out.push(Edit { old: c.field("oldText")?.as_str()?, new: c.field("newText")?.as_str()? })
+        return out
+    }
     let list = c.field("edits")?
     while list.next_elem()? is .Some(e) {
         out.push(Edit { old: e.field("oldText")?.as_str()?, new: e.field("newText")?.as_str()? })
@@ -237,12 +242,20 @@ priv fn after_code(text: str, i: u64) -> u64 {
 }
 
 priv fn tool_bash(command: str, timeout: Option<f64>) -> ToolOut needs { std.sys.Process, std.sys.Clock } {
+    match move try run_bash(command, timeout) {
+        .Ok(out) => finish_bash(out)
+        .Err(e) => failed(e.message)
+    }
+}
+
+/// Runs a command to its end. The failure says why there was none, with what it printed until then.
+pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { std.sys.Process, std.sys.Clock } fails { ChatError } {
     let secs = timeout ?? 0.0
-    if timeout.is_some() && (!(secs > 0.0) || secs > 2147483.0) { return failed("timeout must be between 0 and 2147483 seconds.") }
+    if timeout.is_some() && (!(secs > 0.0) || secs > 2147483.0) { fail ChatError { message: "timeout must be between 0 and 2147483 seconds." } }
     let cmd = std.sys.command("bash")
     cmd.args = ["-c", command.clone()]
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
-    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => { return failed(io_message(e)) } }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => { fail ChatError { message: io_message(e) } } }
     let start = std.sys.Clock.now()
     let out = std.bytes.Bytes.new()
     let open = true
@@ -272,7 +285,7 @@ priv fn tool_bash(command: str, timeout: Option<f64>) -> ToolOut needs { std.sys
     let text = plain_output(std.text.from_utf8_lossy(out.view_of()))
     let .Some(exit) = status else {
         std.sys.IoChild.abort(move child)
-        return failed("${keep_tail(text, MAX_LINES, MAX_BYTES).text.trim_end()}\n\n[$why]")
+        fail ChatError { message: "${keep_tail(text, MAX_LINES, MAX_BYTES).text.trim_end()}\n\n[$why]" }
     }
     let left = std.sys.IoChild.detach(move child)
     match move left {
@@ -282,7 +295,7 @@ priv fn tool_bash(command: str, timeout: Option<f64>) -> ToolOut needs { std.sys
             std.sys.IoChild.abort(move child)
         }
     }
-    finish_bash(std.sys.Output { status: exit, stdout: text, stderr: "" })
+    std.sys.Output { status: exit, stdout: text, stderr: "" }
 }
 
 priv fn finish_bash(out: std.sys.Output) -> ToolOut {

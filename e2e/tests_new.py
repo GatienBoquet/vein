@@ -6,6 +6,7 @@ import re
 import shutil
 import signal
 import subprocess
+import time
 
 from bench import (
     HERE, MARK, bash, call, calls, check, images_of, fail, png, roles, say, test, text_of, tool_names, whole,
@@ -1043,3 +1044,158 @@ def review_without_screen(t):
     check("left it" in r.stdout, r.stdout)
     check(len([q for q in t.requests() if q["model"] == "judge"]) == 1, "reviews")
     check("Not run" in whole(t.requests()[-1]), "the model was not told")
+
+
+# --- codemode
+
+
+def script(code):
+    return call("codemode", code=code)
+
+
+def answer_to_script(t, n=2):
+    """What the model gets back of the script it wrote."""
+    return text_of([m for m in t.request(n)["messages"] if m["role"] == "tool"][-1])
+
+
+@test(new=True)
+def codemode_calls(t):
+    """A script reads, edits, writes and runs commands, and only what it prints comes back."""
+    for i in range(30):
+        (t.project / f"n{i}.txt").write_text(f"value {i}\nsecret noise\n" * 2000 if i == 7 else f"value {i}\n")
+    t.model({"count": [script("""// Adds up the numbers
+const { output } = await tools.bash({ command: "ls n*.txt" });
+const texts = await Promise.all(output.trim().split("\\n").map(path => tools.read({ path })));
+const sum = texts.reduce((n, s) => n + Number(/value (\\d+)/.exec(s)[1]), 0);
+console.log("lines", texts.reduce((n, s) => n + s.split("\\n").length - 1, 0));
+await tools.edit({ path: "n1.txt", edits: [{ oldText: "value 1", newText: "value one" }] });
+await tools.write({ path: "sum.txt", content: String(sum) });
+return sum;"""), say("done")]})
+    r = t.run("-p", "count")
+    check(r.stdout == "done\n", f"stdout: {r.stdout!r} {r.stderr!r}")
+    check(answer_to_script(t) == "lines 4029\n435", f"result: {answer_to_script(t)!r}")
+    check((t.project / "sum.txt").read_text() == "435", "write did not happen")
+    check((t.project / "n1.txt").read_text() == "value one\n", "edit did not happen")
+
+
+@test(new=True)
+def codemode_side_by_side(t):
+    """Commands started together run together, and results reach the script as they come."""
+    t.model({"many": [script("""const order = [];
+await Promise.all([5, 1, 3, 2, 4, 1, 1, 1, 1, 1].map(async n => { const r = await tools.bash({ command: `sleep 0.${n}; echo ${n}` }); order.push(r.output.trim()); }));
+return order.join("");"""), say("done")]})
+    start = time.monotonic()
+    t.run("-p", "many")
+    took = time.monotonic() - start
+    check(took < 1.2, f"took {took:.2f} s, one after the other would be 2 s")
+    check(answer_to_script(t) == "1111112345", f"result: {answer_to_script(t)!r}")
+
+
+@test(new=True)
+def codemode_failures(t):
+    """A failed script says what is wrong and where, keeps what it printed, and has no other way out."""
+    t.model({
+        "one": [script("console.log('so far')\nconst x = null\nx.y()"), say("ok")],
+        "two": [script("try { await tools.read({ path: 'nope.txt' }) } catch (e) { return e.message }"), say("ok")],
+        "three": [script("return [typeof require, typeof process, typeof fetch, typeof Deno].join()"), say("ok")],
+        "four": [script("const r = await tools.bash('echo out; exit 3'); return r.exit_code + r.output"), say("ok")],
+        "five": [script("console.log('x'.repeat(100000)); console.log('END')"), say("ok")],
+    })
+    seen = {}
+    for n, word in enumerate(("one", "two", "three", "four", "five")):
+        t.run("--no-session", "-p", word)
+        seen[word] = answer_to_script(t, 2 * n + 2)
+    check(seen["one"].startswith("so far\n\nThe script failed: TypeError") and "line 3" in seen["one"], f"{seen['one']!r}")
+    check(seen["two"] == "nope.txt: no such file or directory", f"{seen['two']!r}")
+    check(seen["three"] == "undefined,undefined,undefined,undefined", f"{seen['three']!r}")
+    check(seen["four"] == "3out\n", f"{seen['four']!r}")
+    check(len(seen["five"]) < 25000 and seen["five"].endswith("END") and "left out" in seen["five"], f"{len(seen['five'])}")
+
+
+@test(new=True)
+def codemode_asks(t):
+    """Every command of a script is asked about like one of the model, and a no reaches the script."""
+    t.model({"go": [script("""const a = await tools.bash("echo yes > a.txt").then(() => "ran", e => "refused");
+const b = await tools.bash("echo no > b.txt").then(() => "ran", e => "refused");
+return a + " " + b;"""), say("all done")]})
+    v = t.start()
+    v.send("go")
+    v.wait("a.txt")
+    check(not (t.project / "a.txt").exists(), "ran before it was allowed")
+    v.key("y")
+    t.until(lambda: (t.project / "a.txt").exists(), "the first command")
+    v.wait("echo no")
+    time.sleep(0.5)
+    v.key("n")
+    v.wait("all done")
+    check(answer_to_script(t) == "ran refused", f"{answer_to_script(t)!r}")
+    check(not (t.project / "b.txt").exists(), "ran although refused")
+
+
+@test(new=True)
+def codemode_stop(t):
+    """Esc ends a script that computes for ever, and one whose commands are under way."""
+    t.model({"spin": [script("for (;;) {}"), say("wrong")], "wait": [script("await Promise.all([1,2,3].map(n => tools.bash(`sleep 73.${n}`)))"), say("wrong")], "after": [say("still here")]})
+    v = t.start("--auto")
+    v.send("spin")
+    t.request(1)
+    time.sleep(0.5)
+    v.key("Escape")
+    v.wait("Interrupted")
+    v.idle()
+    v.send("wait")
+    t.until(lambda: t.alive("sleep 73.3"), "the commands to run")
+    v.key("Escape")
+    t.until(lambda: not t.alive("sleep 73"), "the commands to end", 3)
+    v.idle()
+    v.send("after")
+    v.wait("still here")
+
+
+@test(new=True)
+def codemode_store_and_off(t):
+    """Values stay for the next script; --no-codemode takes the tool away."""
+    t.model({"keep": [script("store('n', { a: [1, 2] })"), script("return load('n').a.length"), say("ok")], "plain": [say("ok")]})
+    t.run("-p", "keep")
+    check(answer_to_script(t, 3) == "2", f"{answer_to_script(t, 3)!r}")
+    check("codemode" in tool_names(t.request(1)), "not offered")
+    t.run("--no-codemode", "-p", "plain")
+    check("codemode" not in tool_names(t.request(4)), "offered although turned off")
+    check("codemode" not in whole(t.request(4)), "told of although turned off")
+
+
+@test(new=True)
+def quit_after_a_question(t):
+    """/quit leaves at once: after a call was refused and the task stopped, while a question is open, and in the middle of a task."""
+    t.model({
+        "one": [bash("echo 1 > one.txt"), bash("echo 2 > two.txt"), say("fine")],
+        "two": [bash("echo 3 > three.txt"), say("fine")],
+    })
+    v = t.start()
+    v.send("one")
+    v.wait("Run this?")
+    v.key("n")
+    v.wait("two.txt")
+    v.key("Escape")
+    v.idle()
+    v.send("two")
+    v.wait("three.txt")
+    v.send("/quit")
+    check(v.code(4) == 0, "vein did not end well")
+
+
+@test(new=True)
+def quit_while_reviewed(t):
+    """/quit and Esc don't wait for a reviewer that takes its time, nor for a model that does."""
+    settings(t, permission="review", reviewer="judge")
+    t.model({"tidy": [bash("git clean -fdx"), say("fine")], "<call tool": [say("{}", delay=20000)], "think": [say("late", delay=20000)]})
+    v = t.start()
+    v.send("tidy")
+    v.wait("reviews this call")
+    v.key("Escape")
+    v.wait("Interrupted", 3)
+    v.idle(3)
+    v.send("think")
+    time.sleep(0.5)
+    v.send("/quit")
+    check(v.code(4) == 0, "vein did not end well")

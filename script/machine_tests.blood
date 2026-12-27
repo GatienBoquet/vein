@@ -1,0 +1,76 @@
+namespace script
+
+priv fn over(state: State) -> str { match state { .Done => "done", .Waiting => "waiting", .Failed(why) => why.clone() } }
+
+/// Runs a script whose calls are answered with what `reply` makes of them. The answer is what it printed, then how it ended
+/// unless that was well.
+priv fn play(code: str, reply: web.Call -> Answer) -> str {
+    let m = Machine.start(code, [Tool { name: "read", about: "Reads" }, Tool { name: "bash", about: "Runs" }, Tool { name: "mcp__x-y__go", about: "Goes" }], Map.new(), 1000.0, [7u8])
+    defer m.close()
+    let out: Vec<str> = []
+    loop {
+        let state = m.run()
+        let calls = m.take()
+        for c in calls { m.give(c.id, reply(c)) }
+        if state is .Waiting && calls.len() > 0 { continue }
+        for i in m.printed() { out.push(match i { .Line(s) => s.clone(), .Picture { mime, data } => "<$mime $data>" }) }
+        let end = over(state)
+        if end != "done" { out.push("! $end") }
+        return std.text.join(out, "\n")
+    }
+}
+
+priv fn echo(c: web.Call) -> Answer {
+    if c.name == "bash" { .Ran { output: c.args.clone(), code: 3, whole: true, seconds: 0.5 } } else { .Text("${c.name} ${c.args}") }
+}
+
+test "a script prints, returns and calls tools" {
+    assert play("console.log('a', 1, {b: [2]}); return {ok: true}", { c => echo(c) }) == "a 1 {\"b\":[2]}\n{\"ok\":true}"
+    assert play("return await tools.read({path: 'x'})", { c => echo(c) }) == "read {\"path\":\"x\"}"
+    assert play("const r = await tools.bash('ls'); return r", { c => echo(c) }) == "{\"output\":\"{\\\"command\\\":\\\"ls\\\"}\",\"exit_code\":3,\"wall_time_seconds\":0.5}"
+    assert play("const r = await tools.Bash({command:'ls'}); return r.stdout + r.exitCode", { c => echo(c) }) == "{\"command\":\"ls\"}3"
+    assert play("return [await tools.mcp__x_y__go({}), await tools['mcp__x-y__go']()]", { c => echo(c) }) == "[\"mcp__x-y__go {}\",\"mcp__x-y__go {}\"]"
+    assert play("return (await Promise.all([1,2,3].map(n => tools.read({n})))).length", { c => echo(c) }) == "3"
+    assert play("```js\nreturn 1\n```", { c => echo(c) }) == "1"
+    assert play("return new Map([['a', 1]])", { c => echo(c) }) == "[[\"a\",1]]"
+    assert play("return ALL_TOOLS.map(t => t.name).join() + describeTool('read').description", { c => echo(c) }) == "read,bash,mcp__x-y__goReads"
+}
+
+test "what goes wrong is said with its place" {
+    assert play("console.log('before')\nnope()", { c => echo(c) }).starts_with("before\n! ReferenceError: nope is not defined\n")
+    assert play("console.log(1)\nnope()", { c => echo(c) }).contains("line 2:")
+    assert play("let = = 3", { c => echo(c) }).starts_with("! SyntaxError")
+    assert play("await new Promise(() => {})", { c => echo(c) }).contains("never comes")
+    assert play("await tools.read({path: 'x'})", { c => .Failed("no such file") }).starts_with("! Error: no such file")
+    assert play("try { await tools.read({path: 'x'}) } catch (e) { return e.message }", { c => .Failed("no such file") }) == "no such file"
+    assert play("tools.read({path: 'x'})", { c => .Failed("no such file") }).contains("not awaited")
+    assert play("setTimeout(() => {}, 1)", { c => echo(c) }).contains("sleep")
+    assert play("return typeof require + typeof process + typeof fetch", { c => echo(c) }) == "undefinedundefinedundefined"
+}
+
+test "exit ends it well, and forgotten calls still happen" {
+    assert play("console.log(1); exit(); console.log(2)", { c => echo(c) }) == "1"
+    assert play("tools.read({path: 'x'}).then(t => console.log(t)); return 1", { c => echo(c) }) == "read {\"path\":\"x\"}\n1"
+}
+
+test "pictures" {
+    assert play("image(await tools.read({path: 'x'}))", { c => .Picture { mime: "image/png", data: "QUJD" } }) == "<image/png QUJD>"
+    assert play("image('data:image/png;base64,QQ==')", { c => echo(c) }) == "<image/png QQ==>"
+}
+
+test "values are kept for the next script" {
+    let m = Machine.start("store('a', {n: 1}); store('b', 2); store('b')", [], Map.new(), 0.0, [1u8])
+    assert over(m.run()) == "done"
+    let kept = m.store()
+    m.close()
+    let next = Machine.start("return [load('a').n, typeof load('b')]", [], kept, 0.0, [1u8])
+    assert over(next.run()) == "done"
+    assert next.printed().len() == 1
+    next.close()
+}
+
+test "sorting by name is quick and in the usual order" {
+    assert play("return ['b','B','a','_x','file10','file2','é','f','Z','a b'].sort((x, y) => x.localeCompare(y)).join()", { c => echo(c) }) == "_x,a,a b,b,B,é,f,file10,file2,Z"
+    assert play("return ['f10','f2'].sort((x, y) => x.localeCompare(y, undefined, {numeric: true})).join()", { c => echo(c) }) == "f2,f10"
+    assert play("return 'aB1é'.toUpperCase() + 'aB1'.toLowerCase() + 'ab'.toLowerCase()", { c => echo(c) }) == "AB1Éab1ab"
+}

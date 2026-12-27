@@ -42,6 +42,25 @@ Vein names each conversation to OpenAI (`session-id`), so that all its calls rea
 
 On a ChatGPT plan the model can search the web, on OpenAI's side, and links its sources. `--no-web` or `/settings` turns that off.
 
+## Codemode
+
+For a step that takes many calls, the model can write a script instead of making them one by one: it reads 200 files, keeps three lines, and only those come back. You see the script, and a line for each command and change it makes; Ctrl-O shows them in full.
+
+```js
+// Which files still use the old name?
+const { output } = await tools.bash("git ls-files 'src/*.ts'");
+const files = await Promise.all(output.trim().split("\n").map(async path => ({ path, text: await tools.read({ path }) })));
+return files.filter(f => f.text.includes("oldName")).map(f => f.path);
+```
+
+- `tools.read({ path })` gives the whole file, `tools.bash({ command })` gives `{ output, exit_code }`, `tools.edit` and `tools.write` throw when they fail, and MCP tools are there under their names. Up to 16 commands and MCP calls run side by side.
+- `console.log` and `return` print; more than 24 KB loses its middle. `image(await tools.read({ path: "shot.png" }))` shows the model a picture. `store(key, value)` and `load(key)` keep JSON values between scripts until Vein closes.
+- A script has no files, network, programs, environment or timers of its own. That is not a check while it runs: the package it runs in is compiled without any of those rights.
+- **Every call a script makes asks like any other**, or goes to the reviewer. With `ask`, that can mean many questions for one script; `a` answers the rest.
+- A script that computes for a minute without a call is stopped, and so is one that needs more than 256 MB. Esc stops it at any time, with the commands it started. What it did before that stays done.
+
+`--no-codemode`, or `"codemode": false` in `settings.json`, takes it away.
+
 ## The screen
 
 | Key | Does |
@@ -86,7 +105,7 @@ All of this is a check on the agent, not a sandbox: a command you allow has all 
 
 They are in `~/.vein`, or the folder in `VEIN_DIR`.
 
-- `settings.json`: `model`, `base_url`, `chatgpt`, `thinking`, `window` (tokens the model takes, when the server doesn't say), `auto_compact`, `web_search`, `permission` (`ask`, `review` or `auto`) and `reviewer`. Options come first, then the environment, then this file.
+- `settings.json`: `model`, `base_url`, `chatgpt`, `thinking`, `window` (tokens the model takes, when the server doesn't say), `auto_compact`, `web_search`, `codemode`, `permission` (`ask`, `review` or `auto`) and `reviewer`. Options come first, then the environment, then this file.
 - `AGENTS.md`, or else `CLAUDE.md`: instructions for every project. Those of the project and the folders above it are read too, without asking; `--no-context-files` leaves all of them out.
 - `skills/NAME/SKILL.md`: skills in the [Agent Skills](https://agentskills.io) format, also read from `~/.agents/skills`. The model reads one when it needs it, or you call it with `/skill:NAME`.
 - `prompts/NAME.md`: prompt templates, called with `/NAME arguments`. `$1`, `$2` and `$@` stand for the arguments.

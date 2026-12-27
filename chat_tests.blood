@@ -276,3 +276,13 @@ test "errors are told in the server's sentence, not its JSON" {
     assert with_advice(m, chat_error(401, refused)).message.starts_with("The server wants an API key: set OPENAI_API_KEY.")
     assert no_answer(http.RequestError.Connect { detail: "h:1: Connection refused" }).starts_with("No connection to h:1: Connection refused. Check")
 }
+
+test "read and edit point to codemode only where it is offered" {
+    let with = std.bytes.Bytes.new()
+    push_tools(mut with, false, false, [CODE_SPEC.clone()])
+    let text = std.text.from_utf8_lossy(with.view_of())
+    assert text.contains("one codemode script that calls tools.edit") && text.contains("in one codemode script.\"")
+    let without = std.bytes.Bytes.new()
+    push_tools(mut without, false, false, [])
+    assert !std.text.from_utf8_lossy(without.view_of()).contains("codemode")
+}

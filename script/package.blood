@@ -1,0 +1,5 @@
+/// Runs the JavaScript of codemode. `js`, `base` and `unorm` are the engine of Blood Browser (MIT) without its web platform, and
+/// `web` and `html` stand in for what it asks of a page: see THIRD-PARTY.md. The empty `caps` are the sandbox. The compiler
+/// refuses any use of files, the network, programs or the environment in this package, so no script can reach them but through
+/// the calls Vein makes for it.
+Package { name: "script", caps: [] }

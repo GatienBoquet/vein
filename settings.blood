@@ -14,6 +14,8 @@ pub struct Settings {
     pub auto_compact: bool = true
     /// Let the model search the web, which only a ChatGPT plan's server can do.
     pub web_search: bool = true
+    /// Let the model write scripts that call the tools.
+    pub codemode: bool = true
     /// One of `CONSENTS`.
     pub permission: str = "ask"
     /// The model that reviews calls, empty for Vein's choice.
@@ -43,6 +45,7 @@ priv fn Settings.set(mut s: Settings, path: str, key: str, value: str) fails { C
         "window" => { s.window = c.as_u64() ?? fail setting_wrong(path, key, "a whole number of tokens, or 0") }
         "auto_compact" => { s.auto_compact = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
         "web_search" => { s.web_search = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
+        "codemode" => { s.codemode = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
         "permission" => {
             s.permission = c.as_str() ?? ""
             if consent_of(s.permission).is_none() { fail setting_wrong(path, key, "one of \"ask\", \"review\", \"auto\"") }
@@ -107,6 +110,7 @@ pub fn Settings.save(s: Settings, config: str) needs { std.sys.Fs } fails { Chat
     put_setting(mut fields, "window", "${s.window}", "${plain.window}")
     put_setting(mut fields, "auto_compact", "${s.auto_compact}", "${plain.auto_compact}")
     put_setting(mut fields, "web_search", "${s.web_search}", "${plain.web_search}")
+    put_setting(mut fields, "codemode", "${s.codemode}", "${plain.codemode}")
     put_setting(mut fields, "permission", setting_text(s.permission), setting_text(plain.permission))
     put_setting(mut fields, "reviewer", setting_text(s.reviewer), setting_text(plain.reviewer))
     let b = std.bytes.Bytes.new()

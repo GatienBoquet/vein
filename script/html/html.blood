@@ -1,0 +1,11 @@
+/// The names of the encodings `TextDecoder` knows here: the Unicode ones.
+namespace html
+
+pub fn encoding_name(label: str) -> Option<str> {
+    match std.text.ascii_lower_str(label.trim()) {
+        "utf-8" | "utf8" | "unicode-1-1-utf-8" => .Some("utf-8")
+        "utf-16" | "utf-16le" => .Some("utf-16le")
+        "utf-16be" => .Some("utf-16be")
+        _ => .None
+    }
+}

@@ -40,6 +40,17 @@ pub struct Agent {
     /// The model that reviews calls, empty for Vein's choice, and the folder the work is in.
     pub reviewer: str = ""
     pub cwd: str = ""
+    /// Whether the model may write scripts, and the values those keep for one another, as JSON.
+    pub codemode: bool = true
+    pub kept: Map<str, str> = Map.new()
+}
+
+/// The specs of the tools beside `TOOL_SPECS`.
+pub fn Agent.extra(a: Agent) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.codemode { out.push(CODE_SPEC.clone()) }
+    out.append_cloned(a.hub.specs)
+    out
 }
 
 pub const RETRIES: u64 = 3
@@ -66,7 +77,7 @@ priv fn Agent.remember(mut a: Agent, message: std.bytes.Bytes) needs { std.sys.F
 }
 
 /// Estimated tokens of the next request.
-pub fn Agent.context(a: Agent) -> u64 { a.history.tokens(overhead(a.system, a.hub.specs)) }
+pub fn Agent.context(a: Agent) -> u64 { a.history.tokens(overhead(a.system, a.extra())) }
 
 /// Lets the model know about a command the user ran on their own and what it printed.
 pub fn Agent.note_command(mut a: Agent, command: str, output: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
@@ -96,7 +107,7 @@ priv fn Agent.shorten(mut a: Agent, focus: str, sizes: Sizes, say: Event -> ()) 
     let before = a.context()
     let summary = a.summarise(cut, focus, sizes, say)?
     let next = a.history.shortened(cut, summary)
-    let after = next.tokens(overhead(a.system, a.hub.specs))
+    let after = next.tokens(overhead(a.system, a.extra()))
     a.session.save_compaction(summary, a.history.id_at(cut), before, after)?
     a.history = next
     say(Event.Compacted { summary, before, after })
@@ -161,7 +172,7 @@ pub fn Agent.prompt(mut a: Agent, input: Input, say: Event -> (), allow: (str, s
     let plan = a.model.in_items()
     a.name_thread()
     a.remember(user_message(plan, input))?
-    let used = overhead(a.system, a.hub.specs)
+    let used = overhead(a.system, a.extra())
     let turn: u64 = 0
     let compact = a.auto_compact
     while true {
@@ -238,7 +249,8 @@ priv fn Agent.run_calls(mut a: Agent, calls: Vec<ToolCall>, say: Event -> (), al
             match move a.start_call(calls[from], args, wrong.is_some(), say, allow) {
                 .Some(refused) => outs.push(refused)
                 .None => {
-                    outs.push(if a.hub.has(calls[from].name) { a.hub.call(calls[from].name, args) } else { run_tool(calls[from].name, args) })
+                    let name = calls[from].name.clone()
+                    outs.push(if name == CODEMODE && a.codemode { a.run_script(args, say, allow) } else if a.hub.has(name) { a.hub.call(name, args) } else { run_tool(name, args) })
                     end_call(calls[from], outs[0], say)
                 }
             }
@@ -256,7 +268,7 @@ priv fn Agent.run_calls(mut a: Agent, calls: Vec<ToolCall>, say: Event -> (), al
 
 /// Announces a call and asks whether it may run. When it may not, it ends here, and the answer
 /// is its result.
-priv fn Agent.start_call(a: Agent, call: ToolCall, args: str, unsaved: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Option<ToolOut>
+fn Agent.start_call(a: Agent, call: ToolCall, args: str, unsaved: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Option<ToolOut>
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     say(Event.ToolStart { id: call.id.clone(), name: call.name.clone(), args: args.clone() })
     let why: str = if std.tasks.scope_cancelled() {
@@ -282,7 +294,7 @@ priv fn Agent.start_call(a: Agent, call: ToolCall, args: str, unsaved: bool, say
     .Some(move refused)
 }
 
-priv fn end_call(call: ToolCall, out: ToolOut, say: Event -> ()) {
+fn end_call(call: ToolCall, out: ToolOut, say: Event -> ()) {
     say(Event.ToolEnd { id: call.id.clone(), text: out.text.clone(), is_error: out.is_error })
 }
 
@@ -400,7 +412,7 @@ priv fn Agent.make_room(mut a: Agent, say: Event -> ()) -> bool
 priv fn Agent.answer(mut a: Agent, say: Event -> (), mut partial: str) -> Reply
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
     fails { ChatError, std.sys.IoError } {
-    let got = try call_model(a.model, a.system, a.history, a.hub.specs, say, mut partial)
+    let got = try call_model(a.model, a.system, a.history, a.extra(), say, mut partial)
     let e = match move got {
         .Ok(r) => { return r }
         .Err(e) => e
@@ -417,7 +429,7 @@ priv fn Agent.answer(mut a: Agent, say: Event -> (), mut partial: str) -> Reply
         _ => ?
     }
     if !done { fail ChatError { message: "$FULL There is nothing older to summarise; use /new to start over, with a shorter message.", overflow: true } }
-    try { call_model(a.model, a.system, a.history, a.hub.specs, say, mut partial)? } catch {
+    try { call_model(a.model, a.system, a.history, a.extra(), say, mut partial)? } catch {
         ChatError { message, retry, overflow } => fail ChatError { message: if overflow { "$FULL Summarising it was not enough; use /new to start over." } else { message }, retry, overflow }
     }
 }
