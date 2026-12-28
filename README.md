@@ -18,6 +18,12 @@ It opens in a few milliseconds, is one 8 MB program, and works with your ChatGPT
 curl -fsSL https://raw.githubusercontent.com/GatienBoquet/vein/main/install.sh | sh
 ```
 
+or, if you have Node:
+
+```sh
+npm install -g vein-agent
+```
+
 **2. Sign in** with your ChatGPT plan:
 
 ```sh
@@ -58,7 +64,7 @@ export OPENAI_BASE_URL=http://localhost:11434/v1
 | Windows | Yes, in WSL2 |
 | macOS, ARM | Not yet |
 
-The installer checks the download, puts `vein` in `~/.local/bin` and changes nothing else. To update, run it again. To remove Vein, delete `~/.local/bin/vein` and `~/.vein`.
+The installer checks the download, puts `vein` in `~/.local/bin` and changes nothing else. To update, run it again. To remove Vein, delete `~/.local/bin/vein` and `~/.vein`. With npm, that is `npm install -g vein-agent@latest` and `npm uninstall -g vein-agent`, then `~/.vein`.
 
 </details>
 

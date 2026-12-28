@@ -11,3 +11,7 @@ tmp/
 /bench/run-static
 /bench/tmp2/
 vein.new
+npm/bin/
+npm/LICENSE
+npm/THIRD-PARTY.md
+npm/*.tgz
