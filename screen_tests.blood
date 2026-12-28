@@ -668,7 +668,7 @@ test "a paste keeps its lines, whatever ends them, and is never dropped" {
 test "a failed request says so once while it is tried again" {
     let s = fresh()
     let _ = typed(mut s, "go")
-    for _ in 0..3 { let _ = s.update(Msg.Agent { event: Event.Retry { message: "No connection." } }) }
+    for _ in 0..3 { let _ = s.update(Msg.Agent { event: Event.Retry { message: "No connection.", shown: false } }) }
     assert seen(mut s).split("No connection. Trying again.").len() == 2
 }
 
@@ -882,4 +882,20 @@ test "an answer drawn as it comes looks like one that came at once" {
     let want = seen_at(mut whole, 60, 40)
     assert want.contains("one x (/there)")
     assert seen_at(mut s, 60, 40) == want
+}
+
+test "a new try takes away its own half answer, never an earlier one" {
+    let s = fresh()
+    let _ = typed(mut s, "hi")
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "whole answer" } })
+    let _ = s.update(Msg.Done { error: "" })
+    let _ = typed(mut s, "/compact")
+    let _ = s.update(Msg.Agent { event: Event.Retry { message: "No connection.", shown: false } })
+    assert seen(mut s).contains("whole answer")
+    let _ = s.update(Msg.Done { error: "" })
+    let _ = typed(mut s, "more")
+    let _ = s.update(Msg.Agent { event: Event.Text { delta: "half" } })
+    let _ = s.update(Msg.Agent { event: Event.Retry { message: "No connection.", shown: true } })
+    let after = seen(mut s)
+    assert after.contains("whole answer") && !after.contains("half")
 }

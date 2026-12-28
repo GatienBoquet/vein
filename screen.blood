@@ -748,11 +748,11 @@ priv fn Screen.event(mut s: Screen, e: Event) {
                 s.open -= 1
             }
         }
-        .Retry(message) => {
+        .Retry { message, shown } => {
             // The answer comes again from its first word.
             let last = s.items.len()
             while last > 0 && s.items[last - 1].kind == .Note { last -= 1 }
-            if s.busy && last > 0 && s.items[last - 1].kind == .Say { let _ = s.items.try_remove(last - 1) }
+            if shown && last > 0 && s.items[last - 1].kind == .Say { let _ = s.items.try_remove(last - 1) }
             // Each try fails the same way as a rule, and once is enough to read that.
             let text = "$message Trying again."
             let n = s.items.len()

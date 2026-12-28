@@ -18,7 +18,8 @@ pub enum Event {
     Asking { id: str, name: str, args: str }
     /// What a reply cost a subagent. `id` is the call that started it.
     Spent { id: str, input: u64, cached: u64, output: u64 }
-    Retry { message: str }
+    /// The model is asked again. `shown` when some of the answer was told of; it comes again in full.
+    Retry { message: str, shown: bool }
     /// Something the user should know that stops nothing.
     Note { message: str }
     /// The older part of the conversation is being summarised.
@@ -146,7 +147,7 @@ priv fn Agent.summarise(a: Agent, cut: u64, focus: str, sizes: Sizes, say: Event
         let partial = ""
         let quiet = a.model.clone()
         if quiet.tools == .Web { quiet.tools = .Own }
-        let got = try call_model(quiet, SUMMARISER, ask, [], { e => if e is .Retry { .. } { say(e) } }, mut partial)
+        let got = try call_model(quiet, SUMMARISER, ask, [], { e => if e is .Retry { message, .. } { say(Event.Retry { message: message.clone(), shown: false }) } }, mut partial)
         if std.tasks.scope_cancelled() { fail ChatError { message: STOPPED.clone() } }
         match move got {
             .Ok(r) => {
@@ -503,7 +504,7 @@ priv fn call_model(m: Model, system: str, h: History, extra: Vec<str>, say: Even
                     let when = if long && e.retry { "\nThe server asks to try again in ${(e.wait_ms + 59999) / 60000} min." } else { "" }
                     fail ChatError { message: "${e.message}$when", retry: e.retry, overflow: e.overflow }
                 }
-                say(Event.Retry { message: e.message.clone() })
+                say(Event.Retry { message: e.message.clone(), shown: partial.len() > 0 })
                 partial = ""
                 for _ in 0..std.num.max(10 << tries, (e.wait_ms + 99) / 100) {
                     if std.tasks.scope_cancelled() { break }

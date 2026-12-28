@@ -111,7 +111,7 @@ priv fn name_of(e: Event) -> str {
         .Reply { .. } => "reply"
         .ToolStart { .. } => "call"
         .ToolEnd { .. } => "result"
-        .Retry(_) => "retry"
+        .Retry { .. } => "retry"
         .Compacting => "compacting"
         .Compacted { .. } => "compacted"
         .Note(message) => "note:$message"

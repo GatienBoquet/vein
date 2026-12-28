@@ -124,3 +124,17 @@ def cut_and_paste_keys(t):
     s.wait(r"two three\| one")
     s.key("C-c")
     s.quit()
+
+
+@test(new=True)
+def broken_off_plain(t):
+    """Without the full screen, the whole answer starts on a line of its own, and JSON says that it starts over."""
+    t.model({"shaky": [{"text": "half an ans", "drop": "during"}, say("the whole answer")]})
+    events = [json.loads(l) for l in t.run("-p", "--mode", "json", "shaky").stdout.splitlines()]
+    check([e["startsOver"] for e in events if e["type"] == "retry"] == [True], f"{events}")
+    s = t.start("--plain", ready=False)
+    s.wait("Ctrl-D")
+    s.type("shaky")
+    s.key("Enter")
+    s.wait(r"half.*\n(.*\n)*\s*the whole answer")
+    s.key("C-d")
