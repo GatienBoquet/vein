@@ -67,6 +67,7 @@ pub fn Reply.take_plan(mut r: Reply, data: str) -> Option<Piece> fails { std.jso
         }
         "response.output_item.added" => {
             let kind = c.field("item")?.str_or("type", "")?
+            if kind == "function_call" { r.begun += 1 }
             if kind == "web_search_call" { return .Some(Piece.Searching) }
             // What the model says around a search comes as messages of their own.
             if kind == "message" && r.text.len() > 0 {
@@ -92,27 +93,41 @@ pub fn Reply.take_plan(mut r: Reply, data: str) -> Option<Piece> fails { std.jso
             if kind != "reasoning" || item.opt_str("encrypted_content")?.is_some() { r.items.add(item.raw()?) }
         }
         "response.completed" => {
+            if r.begun > r.calls.len() { fail ChatError { message: "The reply ended in the middle of a tool call.", retry: true } }
             r.finish = "stop"
-            if c.field("response")?.opt_field("usage")? is .Some(u) {
-                r.input = u.u64_or("input_tokens", 0)?
-                r.cached = cached_of(u, "input_tokens_details")
-                r.output = u.u64_or("output_tokens", 0)?
-            }
+            r.count(c.field("response")?)?
         }
         "response.incomplete" => {
             // Keep the text only: a call or reasoning cut short can't be continued from.
+            // Only the first reason means that there is more to say.
+            let why = ""
+            if c.opt_field("response")? is .Some(x) {
+                if x.opt_field("incomplete_details")? is .Some(d) { why = opt_text(d, "reason") }
+                r.count(x)?
+            }
+            if why.len() > 0 && why != "max_output_tokens" && why != "max_tokens" {
+                fail ChatError { message: if why == "content_filter" { "The server's content filter stopped the reply." } else { "The server broke off the reply: $why." } }
+            }
             r.finish = "length"
             r.items = History.new()
             if r.text.len() > 0 { r.items.add(text_message("assistant", std.text.from_utf8_lossy(r.text.view_of())).view_of()) }
         }
         "response.failed" => {
-            let raw = std.text.from_utf8_lossy(c.field("response")?.field("error")?.raw()?)
+            let raw = if c.field("response")?.opt_field("error")? is .Some(e) { std.text.from_utf8_lossy(e.raw()?) } else { "the reply failed, without a reason" }
             fail plan_error(0, raw)
         }
         "error" => fail plan_error(0, data)
         _ => {}
     }
     .None
+}
+
+/// Notes the tokens a reply took.
+priv fn Reply.count(mut r: Reply, response: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(u) = response.opt_field("usage")? else { return }
+    r.input = opt_number(u, "input_tokens")
+    r.cached = cached_of(u, "input_tokens_details")
+    r.output = opt_number(u, "output_tokens")
 }
 
 /// What a `web_search_call` item did, as JSON.
@@ -141,8 +156,6 @@ pub fn plan_error(status: u16, body: str) -> ChatError {
     if status == 401 || body.contains("subscription_sharing_invalid_user") {
         return ChatError { message: "ChatGPT refused the sign-in. If it keeps happening, run vein --login again.\n$detail" }
     }
-    let busy = body.contains("subscription_sharing_usage_unavailable") || body.contains("subscription_sharing_user_unavailable")
-        || body.contains("\"server_error\"") || body.contains("\"rate_limit_exceeded\"")
     let overflow = is_overflow(status, body)
-    ChatError { message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }, retry: !overflow && (busy || status == 429 || status >= 500), overflow }
+    ChatError { message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }, retry: !overflow && passes(status, body), overflow }
 }

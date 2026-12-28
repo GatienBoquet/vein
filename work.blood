@@ -33,12 +33,14 @@ const FRAME: u64 = 16000000
 const TICK: u64 = 100000000
 
 /// Whether a call needs the user's word: any command, and changes that `leaves_work` tells of.
-pub fn needs_word(name: str, args: str, cwd: str) -> bool needs { std.sys.Fs } {
+pub fn needs_word(name: str, args: str, cwd: str, home: str = "") -> bool needs { std.sys.Fs } {
     match name {
         // A script or a subagent does nothing by itself: each call it makes is asked about.
         "read" | "codemode" | "agent" => false
         "write" | "edit" => {
+            // What the tool will open, however the model wrote it.
             let path = call_view(name, args).path
+            path = if name == "edit" { known_path(path, home) } else { plain_path(path, home) }
             if path.starts_with("$cwd/") { path = path[cwd.len() + 1..].clone() }
             path.len() == 0 || path.starts_with("/") || path.starts_with("~") || leaves_work(path, cwd)
         }
@@ -274,7 +276,7 @@ priv fn work(crew: std.sync.Mutex<Crew>, desk: Desk, jobs: std.sync.Channel<Job>
         match job {
             .Prompt { .. } | .Compact { .. } | .Shell { .. } => {
                 let error = race {
-                    run_job(crew, job, desk.cwd, steers, answers, mode, kits, pace, inbox, waker),
+                    run_job(crew, job, desk, steers, answers, mode, kits, pace, inbox, waker),
                     {
                         let next = std.sys.Clock.now()
                         while !stop.load(.SeqCst) && !std.tasks.scope_cancelled() {
@@ -372,7 +374,7 @@ priv fn Pace.keep(p: Pace, ns: u64, waker: terminal.Waker) needs { std.sys.Clock
 }
 
 /// Runs one job that can be stopped. The answer is what went wrong, or nothing.
-priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, cwd: str, steers: std.sync.Channel<Input>, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, kits: std.sync.Channel<Kit>, pace: Pace, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> str
+priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, desk: Desk, steers: std.sync.Channel<Input>, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, kits: std.sync.Channel<Kit>, pace: Pace, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> str
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys } {
     crew.with { mut c =>
         try {
@@ -383,7 +385,7 @@ priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, cwd: str, steers: std.sync
                     let typed = c.agent.plug_command(
                         first.text,
                         { e => tell(inbox, waker, Msg.Agent { event: e.clone() }) },
-                        { name, args, doubt => ask(name, args, doubt, cwd, answers, mode, inbox, waker) },
+                        { name, args, doubt => ask(name, args, doubt, desk, answers, mode, inbox, waker) },
                     )?
                     if typed is .Some(.Shown(text)) {
                         if text.len() > 0 { tell(inbox, waker, Msg.Note { text: text.clone(), bad: false }) }
@@ -393,7 +395,7 @@ priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, cwd: str, steers: std.sync
                     c.agent.prompt(
                         first,
                         { e => if e is .Text { .. } { pace.tell(inbox, waker, e) } else { tell(inbox, waker, Msg.Agent { event: e.clone() }) } },
-                        { name, args, doubt => ask(name, args, doubt, cwd, answers, mode, inbox, waker) },
+                        { name, args, doubt => ask(name, args, doubt, desk, answers, mode, inbox, waker) },
                         { => taken(library, steers, inbox, waker) },
                     )?
                 }
@@ -493,10 +495,10 @@ priv fn mode_number(c: Consent) -> u64 {
 
 /// Whether the call may run. When it needs the user's word, the reviewer looks first if it is to,
 /// and the user is asked about what it does not pass.
-priv fn ask(name: str, args: str, doubt: Option<str>, cwd: str, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Word
+priv fn ask(name: str, args: str, doubt: Option<str>, desk: Desk, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Word
     needs { std.sys.Fs, terminal.TermWakeSys } {
     if doubt.is_none() {
-        if !needs_word(name, args, cwd) { return .Yes }
+        if !needs_word(name, args, desk.cwd, desk.home) { return .Yes }
         if mode.load(.SeqCst) == 1 { return .Review }
     }
     // An answer that came too late for an earlier question is not one to this.

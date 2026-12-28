@@ -203,7 +203,7 @@ test "errors that a shorter conversation would not cure" {
     ] {
         assert !is_overflow(status, body)
         assert !chat_error(status, body).overflow && !plan_error(status, body).overflow
-        assert chat_error(status, body).retry == (status == 429 || status >= 500)
+        assert chat_error(status, body).retry == ((status == 429 && !body.contains("usage_limit")) || status >= 500 || status == 0)
     }
 }
 

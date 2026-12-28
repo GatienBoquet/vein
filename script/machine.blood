@@ -471,11 +471,17 @@ priv fn spread(mut rt: js.Runtime, v: js.Value) -> js.Value {
 /// An error for the model: the message, and where in its script it came from.
 priv fn trouble(mut rt: js.Runtime, v: js.Value) -> str {
     let text = rt.format_uncaught(v)
+    if text == "[object Object]" { return shown(mut rt, v) }
     let out: Vec<str> = []
     for line in text.lines() {
         if out.len() > 0 && !line.contains("script:") { continue }
         out.push(line.replace("(script:", "(line ").replace("at script:", "at line "))
         if out.len() == 4 { break }
+    }
+    if text.starts_with("TypeError: tools.") && (out[0].ends_with("is not a function") || out[0].ends_with("is not defined")) {
+        let names: Vec<str> = []
+        for n in rt.host.names { if names.len() < 40 { names.push(identifier(n)) } }
+        out.push("The tools are: ${std.text.join(names, ", ")}")
     }
     std.text.join(out, "\n")
 }

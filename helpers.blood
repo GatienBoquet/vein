@@ -52,7 +52,7 @@ pub fn Agent.helper(a: Agent) -> Agent {
     model.line = 0
     Agent {
         model, system: "${a.system}$HELPER_HINT", history: History.new(), session: Session.none(), max_turns: a.max_turns, hub: a.hub.clone()
-        reviewer: a.reviewer.clone(), cwd: a.cwd.clone(), codemode: a.codemode, agents: false, plugs: a.plugs.clone(), said: .Some(a.words())
+        reviewer: a.reviewer.clone(), cwd: a.cwd.clone(), home: a.home.clone(), codemode: a.codemode, agents: false, plugs: a.plugs.clone(), said: .Some(a.words())
     }
 }
 

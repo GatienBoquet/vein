@@ -59,10 +59,11 @@ pub fn keep_tail(s: str, max_lines: u64, max_bytes: u64) -> Cut {
             start = i + 1
         }
     }
-    if lines == 0 {
+    // Empty lines alone say nothing of the huge one before them.
+    if lines < max_lines && s[start..s.len()].trim().len() == 0 {
         start = floor
         while start < s.len() && !s.is_char_boundary(start) { start += 1 }
-        lines = 1
+        lines += 1
     }
     Cut { text: s[start..s.len()].clone(), kept_lines: lines, total_lines: total, truncated: true }
 }
@@ -190,6 +191,8 @@ priv fn plain_char(s: str, i: u64) -> u8 {
     if c >= 0x2018 && c <= 0x201b { return '\'' }
     if c >= 0x201c && c <= 0x201f { return '"' }
     if (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { return '-' }
+    // The wide forms of Chinese and Japanese typing.
+    if c >= 0xff01 && c <= 0xff5e { return (c - 0xfee0).to_u8() }
     if c == 0xa0 || (c >= 0x2002 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 { return ' ' }
     0
 }

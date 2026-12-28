@@ -144,7 +144,7 @@ priv fn Agent.turn(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.syn
 priv fn Agent.make_call(a: Agent, mut m: script.Machine, mut c: web.Call, mut o: Course, alone: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> bool
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if c.name == "read" && (o.by.len() > 0 || !(a.plugs.watches_calls() || a.plugs.watches_results())) {
-        m.give(c.id, read_all(c.args))
+        m.give(c.id, read_all(c.args, a.home))
         return true
     }
     let call = ToolCall { id: "${o.ids}${c.id}", name: c.name.clone(), args: std.bytes.Bytes.from_vec(std.bytes.of_str(c.args)) }
@@ -154,7 +154,7 @@ priv fn Agent.make_call(a: Agent, mut m: script.Machine, mut c: web.Call, mut o:
     }
     let watched = o.by.len() == 0 && a.plugs.watches_results()
     if c.name == "read" {
-        let answer = read_all(c.args)
+        let answer = read_all(c.args, a.home)
         say(Event.ToolEnd { id: call.id.clone(), text: answer_text(answer), is_error: went_wrong(answer) })
         m.give(c.id, if watched { a.seen_answer(c.name, c.args, answer, say, allow) } else { answer })
         return true
@@ -167,7 +167,7 @@ priv fn Agent.make_call(a: Agent, mut m: script.Machine, mut c: web.Call, mut o:
         m.give(c.id, if watched { a.seen_answer(c.name, c.args, answer, say, allow) } else { answer })
         return true
     }
-    let out = if a.plugs.has(c.name) { a.plug_tool(c.name, c.args, say, allow) } else { run_tool(c.name, c.args) }
+    let out = if a.plugs.has(c.name) { a.plug_tool(c.name, c.args, say, allow) } else { run_tool(c.name, c.args, a.home) }
     end_call(call, out, say)
     let answer: script.Answer = if out.is_error { .Failed(out.text.clone()) } else if out.images.len() > 0 { .Picture { mime: out.images[0].mime.clone(), data: out.images[0].data.clone() } } else { .Text(out.text.clone()) }
     m.give(c.id, if watched { a.seen_answer(c.name, c.args, answer, say, allow) } else { answer })
@@ -242,17 +242,17 @@ priv fn script_tool(spec: str) -> script.Tool {
 
 /// `read` for a script: all of the file unless it asks for a part, and no notes in between, as a program can make use of
 /// every line and is only confused by words that are not in the file.
-fn read_all(args: str) -> script.Answer needs { std.sys.Fs } {
+fn read_all(args: str, home: str) -> script.Answer needs { std.sys.Fs } {
     let bytes = std.bytes.of_str(args)
     let c = std.json.Cursor.new(bytes.view_of())
     let path = ""
     let first: u64 = 1
     let most: Option<u64> = .None
     try {
-        path = c.field("path")?.as_str()?
-        if c.opt_f64("offset")? is .Some(n) { first = std.num.max(n.to_u64(), 1) }
-        if c.opt_f64("limit")? is .Some(n) { most = .Some(n.to_u64()) }
-    } catch { std.json.Bad { .. } => { return .Failed("The arguments for read are not valid: $args") } }
+        path = known_path(c.field("path")?.as_str()?, home)
+        if loose_number(c, "offset")? is .Some(n) { first = std.num.max(n.to_u64(), 1) }
+        if loose_number(c, "limit")? is .Some(n) { most = .Some(n.to_u64()) }
+    } catch { std.json.Bad { .. } => { return .Failed(bad_arguments("read", args)) } }
     try {
         let raw = read_plain(path, MAX_READ)?
         if picture_of(raw.view_of(), path)? is .Some(image) { return .Picture { mime: image.mime, data: image.data } }
@@ -284,7 +284,7 @@ priv fn run_quiet(name: str, args: str, hub: Hub) -> script.Answer
     let c = std.json.Cursor.new(bytes.view_of())
     try {
         let start = std.sys.Clock.now()
-        let out = run_bash(c.field("command")?.as_str()?, c.opt_f64("timeout")?)?
+        let out = run_bash(c.field("command")?.as_str()?, loose_number(c, "timeout")?)?
         let code: i32 = match out.status {
             .Code(n) => n.to_i32()
             .Signal(n) => 128 + n.to_i32()
@@ -294,7 +294,7 @@ priv fn run_quiet(name: str, args: str, hub: Hub) -> script.Answer
         .Ran { output: out.stdout.clone(), code, whole, seconds: ((std.sys.Clock.now() - start) / 1000000).to_f64() / 1000.0 }
     } catch {
         ChatError { message, .. } => .Failed(message)
-        std.json.Bad { .. } => .Failed("The arguments for bash are not valid: $args")
+        std.json.Bad { .. } => .Failed(bad_arguments("bash", args))
     }
 }
 

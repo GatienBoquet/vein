@@ -119,6 +119,9 @@ vein.on("done", async ({ text }) => {});
 | Esc | stops the agent and what it started, or closes a menu |
 | Ctrl-C | stops the agent, or clears the input; twice to leave |
 | Up, Down | move in the input, then through earlier prompts |
+| Ctrl-A, Ctrl-E, Ctrl-Left, Ctrl-Right | to the start or end of the line, a word back or on; also Alt-B, Alt-F, Ctrl-Home and Ctrl-End |
+| Ctrl-W, Alt-D, Ctrl-U, Ctrl-K, then Ctrl-Y | cut a word back or on, or to the start or end of the line, and put it back |
+| Ctrl-Z | undoes the last change |
 | `@`, Tab | find a file |
 | Alt-V, Ctrl-V | attach the picture on the clipboard; Backspace in an empty input removes it |
 | Ctrl-L, Shift-Tab | the model; how hard it thinks |

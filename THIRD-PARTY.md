@@ -2,7 +2,7 @@
 
 ## pi
 
-Vein follows the design of the core of pi, <https://github.com/earendil-works/pi>. MIT License, Copyright (c) 2025 Mario Zechner. The terms are those in [LICENSE](LICENSE).
+Vein follows the design of the core of pi, <https://github.com/earendil-works/pi>. MIT License, Copyright (c) 2025 Mario Zechner. The terms are those in [LICENSE](LICENSE). The cases in `pi_*_tests.blood`, `script/pi_sandbox_tests.blood` and `e2e/tests_pi.py` come from its tests, by way of their port to Blood in pi-blood, <https://github.com/arhen/pi-blood>, MIT License, Copyright (c) 2026 Earendil Inc.
 
 ## Blood Browser
 

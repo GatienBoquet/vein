@@ -70,6 +70,8 @@ pub struct Reply {
     pub finish: str = ""
     /// The output items of a Responses reply, as they came.
     pub items: History
+    /// Tool calls the server has begun to send; those that are whole are in `calls`.
+    pub begun: u64 = 0
     pub input: u64 = 0
     /// The part of `input` the server had kept from an earlier request, which costs a tenth or less.
     pub cached: u64 = 0
@@ -148,13 +150,20 @@ pub fn reply_message(r: Reply) -> std.bytes.Bytes {
             b.push_str(r#","function":{"name":"#)
             std.json.push_str(mut b, r.calls[i].name)
             b.push_str(r#","arguments":"#)
-            if r.calls[i].args.len() == 0 { b.push_str("\"{}\"") } else { std.json.push_str_bytes(mut b, r.calls[i].args.view_of()) }
+            // Servers that read them again refuse the whole conversation for arguments that are not JSON.
+            // The result of the call shows the model what it had written.
+            if !is_object(r.calls[i].args.view_of()) { b.push_str("\"{}\"") } else { std.json.push_str_bytes(mut b, r.calls[i].args.view_of()) }
             b.push_str("}}")
         }
         b.push_byte(']')
     }
     b.push_byte('}')
     b
+}
+
+/// Whether this is one whole JSON object.
+priv fn is_object(raw: [u8]) -> bool {
+    try { std.json.Value.parse(std.text.from_utf8_lossy(raw))? .kind() is .Object } catch { std.json.Bad { .. } => false }
 }
 
 /// The name the APIs use for a thinking level: theirs for no thinking is "none".
@@ -380,18 +389,18 @@ pub fn Reply.take(mut r: Reply, data: str) -> str fails { std.json.Bad } {
     let c = std.json.Cursor.new(bytes.view_of())
     let added = ""
     if c.opt_field("usage")? is .Some(u) {
-        r.input = u.u64_or("prompt_tokens", 0)?
+        r.input = opt_number(u, "prompt_tokens")
         r.cached = cached_of(u, "prompt_tokens_details")
-        r.output = u.u64_or("completion_tokens", 0)?
+        r.output = opt_number(u, "completion_tokens")
     }
     let .Some(choices) = c.opt_field("choices")? else { return added }
     let .Some(choice) = choices.next_elem()? else { return added }
     if choice.opt_str("finish_reason")? is .Some(f) { r.finish = f }
     let .Some(delta) = choice.opt_field("delta")? else { return added }
-    if delta.opt_str("content")? is .Some(t) {
-        r.text.push_str(t)
-        added = t
+    for key in ["content", "refusal"] {
+        if delta.opt_field(key)? is .Some(found) { added.push(said_in(found)?) }
     }
+    r.text.push_str(added)
     if delta.opt_field("tool_calls")? is .Some(found) {
         let list = found
         while list.next_elem()? is .Some(tc) {
@@ -405,15 +414,32 @@ pub fn Reply.take(mut r: Reply, data: str) -> str fails { std.json.Bad } {
             if id.len() > 0 { r.calls[index].id = id }
             if tc.opt_field("function")? is .Some(f) {
                 if f.opt_str("name")? is .Some(n) { if n.len() > 0 { r.calls[index].name = n } }
-                if f.opt_str("arguments")? is .Some(a) { r.calls[index].args.push_str(a) }
+                if f.opt_field("arguments")? is .Some(a) {
+                    // A few servers send an object rather than its text.
+                    if a.kind()? is .Str { r.calls[index].args.push_str(a.as_str()?) } else { r.calls[index].args.push_bytes(a.raw()?) }
+                }
             }
         }
     }
     added
 }
 
-/// `overflow` means the conversation no longer fits the model's context.
-pub struct ChatError { pub message: str, pub retry: bool = false, pub overflow: bool = false }
+/// The text in a piece of an answer, which some servers send in parts of several kinds.
+priv fn said_in(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if content.kind()? is .Str { return content.as_str()? }
+    let out = ""
+    if content.kind()? is .Array {
+        let parts = content.clone()
+        while parts.next_elem()? is .Some(p) {
+            if p.kind()? is .Object && opt_text(p, "type") == "text" { out.push(opt_text(p, "text")) }
+        }
+    }
+    out
+}
+
+/// `overflow` means the conversation no longer fits the model's context. `wait_ms` is how long the
+/// server wants to be left alone, 0 when it does not say.
+pub struct ChatError { pub message: str, pub retry: bool = false, pub overflow: bool = false, pub wait_ms: u64 = 0 }
 
 /// The sentence meant for people in an error body, or else its beginning.
 pub fn server_words(body: str) -> str {
@@ -456,7 +482,7 @@ pub fn chat_error(status: u16, body: str) -> ChatError {
     let overflow = is_overflow(status, body)
     ChatError {
         message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }
-        retry: !overflow && (status == 429 || status >= 500)
+        retry: !overflow && passes(status, body)
         overflow
     }
 }
@@ -465,11 +491,11 @@ pub fn chat_error(status: u16, body: str) -> ChatError {
 const OVERFLOW_CODES: [str; 4] = ["context_length_exceeded", "exceed_context_size", "context_window_exceeded", "contextwindowexceeded"]
 const RATE_WORDS: [str; 9] = ["rate limit", "rate_limit", "ratelimit", "tokens per min", "per minute", "too many requests", "throttl", "quota", "usage_limit"]
 /// Phrases about the input alone.
-const INPUT_PHRASES: [str; 14] = [
+const INPUT_PHRASES: [str; 16] = [
     "prompt is too long", "prompt too long", "prompt exceeds max", "input is too long", "input tokens exceed",
     "input token count", "prompt token count", "maximum prompt length", "maximum allowed input length",
     "range of input length", "exceeded model token limit", "reduce the length of the messages",
-    "request_too_large", "`inputs` tokens + `max_new_tokens`"
+    "request_too_large", "`inputs` tokens + `max_new_tokens`", "configured context size is", "body exceeds"
 ]
 /// One of each of these two together.
 const CONTEXT_WORDS: [str; 6] = ["context length", "context window", "context size", "context limit", "context overflow", "context the overflows"]
@@ -478,6 +504,26 @@ const EXCESS_WORDS: [str; 9] = ["exceed", "overflow", "longer than", "greater th
 priv fn has_any(text: str, words: [str]) -> bool {
     for w in words { if text.contains(w) { return true } }
     false
+}
+
+/// A limit that waiting a little does not lift: the money or the plan's share is gone.
+const SPENT_WORDS: [str; 8] = ["insufficient_quota", "usage_limit", "usage limit", "credit", "monthly", "weekly", "quota exceeded", "exceeded your current quota"]
+/// What servers say about trouble that is over soon, in a stream that had begun well.
+const PASSING_WORDS: [str; 21] = [
+    "overloaded", "server_error", "server error", "unavailable", "try again", "retry", "rate limit", "rate_limit", "too many requests", "throttl",
+    "timeout", "timed out", "gateway", "connection reset", "connection closed", "upstream", "high demand", "slow_down", "increased too quickly", "at capacity", "unexpected error"
+]
+
+/// Whether the same request may well succeed in a moment. `status` is 0 for an error in the stream.
+pub fn passes(status: u16, body: str) -> bool {
+    let text = std.text.ascii_lower_str(body)
+    // Limits per minute speak of quotas too.
+    if status < 500 && has_any(text, SPENT_WORDS) && !has_any(text, ["per minute", "per min", "per second"]) { return false }
+    if status == 408 || status == 429 || status >= 500 { return true }
+    if status != 0 { return false }
+    // Servers that pass on another's error keep its status as the code.
+    for code in ["429", "500", "502", "503", "504", "529"] { if text.contains("\"code\":$code") || text.contains("\"code\": $code") { return true } }
+    has_any(text, PASSING_WORDS) && !has_any(text, ["not found", "in your region", "for this model", "invalid_request"])
 }
 
 /// Whether an error says the conversation no longer fits. Servers share no code for this, so it
@@ -511,7 +557,14 @@ pub fn with_advice(m: Model, e: ChatError) -> ChatError {
     } else if m.plan.len() == 0 && m.key == NO_KEY && e.message.starts_with("HTTP 401") {
         "The server wants an API key: set OPENAI_API_KEY. To use a ChatGPT plan instead, run vein --login, then vein --chatgpt."
     } else { "" }
-    ChatError { message: if advice.len() > 0 { "$advice\n${e.message}" } else { e.message.clone() }, retry: e.retry, overflow: e.overflow }
+    ChatError { message: if advice.len() > 0 { "$advice\n${e.message}" } else { e.message.clone() }, retry: e.retry, overflow: e.overflow, wait_ms: e.wait_ms }
+}
+
+/// How long a server that refused asks to be left alone, in milliseconds.
+fn asked_wait(s: Exchange) -> u64 {
+    if s.header("retry-after-ms") is .Some(ms) { if (try std.num.parse_f64(ms.trim())) is .Ok(n) { return std.num.max(n, 0.0).to_u64() } }
+    if s.header("retry-after") is .Some(raw) { return (http.parse_retry_after_secs(raw) ?? 0) * 1000 }
+    0
 }
 
 /// Sends the conversation and streams the reply, calling `on_piece` with each piece as it comes. `extra`
@@ -538,12 +591,15 @@ pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece 
         if !s.is_ok() {
             let status = s.status()
             let body = s.read_all_text() ?? ""
-            if plan { fail plan_error(status, body) }
-            fail chat_error(status, body)
+            let e = if plan { plan_error(status, body) } else { chat_error(status, body) }
+            e.wait_ms = asked_wait(s)
+            fail e
         }
         let parser = http.SseParser.new()
         let done = false
         while s.next_sse(mut parser)? is .Some(ev) {
+            // A sign of life, from servers that send those without a colon.
+            if ev.data.trim().len() == 0 { continue }
             if items {
                 if r.take_plan(ev.data)? is .Some(piece) { on_piece(piece) }
                 if r.finish.len() > 0 {
@@ -557,13 +613,14 @@ pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece 
                 s.enough()
                 break
             }
-            if stream_error(ev.data)? is .Some(e) { fail ChatError { message: "The server reported: $e", overflow: is_overflow(0, ev.data) } }
+            if stream_error(ev.data)? is .Some(e) { { let full = is_overflow(0, ev.data); fail ChatError { message: "The server reported: $e", overflow: full, retry: !full && passes(0, ev.data) } } }
             let added = r.take(ev.data)?
             if added.len() > 0 { on_piece(Piece.Text { delta: added }) }
         }
         if !done && r.finish.len() == 0 { fail ChatError { message: "The stream ended before the reply did.", retry: true } }
+        r.check_end(m.window)?
     } catch {
-        ChatError { message, retry, overflow } => fail with_advice(m, ChatError { message, retry, overflow })
+        ChatError { message, retry, overflow, wait_ms } => fail with_advice(m, ChatError { message, retry, overflow, wait_ms })
         std.json.Bad { .. } => fail ChatError { message: "The server sent an event that is not valid JSON." }
         http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind), retry: true }
         http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind.", retry: true }
@@ -573,6 +630,24 @@ pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece 
         if r.calls[i].id.len() == 0 { r.calls[i].id = "call_${h.wire.len()}_$i" }
     }
     r
+}
+
+/// Looks at how a reply ended. One that the server broke off is a failure, though it came with a
+/// proper end; and calls nobody can answer would spoil the conversation.
+pub fn Reply.check_end(mut r: Reply, window: u64) fails { ChatError } {
+    // Servers that count from one, or skip a number, leave a gap.
+    r.calls.retain({ c => c.name.len() > 0 || c.id.len() > 0 || c.args.len() > 0 })
+    match r.finish {
+        "error" | "network_error" | "abort" => fail ChatError { message: "The server broke off the reply.", retry: true }
+        "content_filter" | "safety" => fail ChatError { message: "The server's content filter stopped the reply." }
+        "length" => {
+            // Some servers let a conversation that fills the context through and have no room left to answer.
+            if r.text.len() == 0 && r.calls.len() == 0 && window > 0 && r.input >= window - window / 50 {
+                fail ChatError { message: "The conversation fills the model's context.", overflow: true }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The error a server put in the stream after it had already answered 200.
@@ -606,7 +681,7 @@ pub fn list_models(m: Model) -> Vec<ModelInfo>
         if !s.is_ok() { fail with_advice(m, chat_error(s.status(), body)) }
         read_models(body, plan)?
     } catch {
-        ChatError { message, retry, overflow } => fail ChatError { message, retry, overflow }
+        ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
         std.json.Bad { .. } => fail ChatError { message: "The model list is not in the OpenAI format." }
         http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind) }
         http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind." }

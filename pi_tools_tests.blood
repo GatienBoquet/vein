@@ -1,0 +1,432 @@
+/// Cases from the tests of pi (MIT, see THIRD-PARTY.md) for its file tools and its shell, as they
+/// come out in Vein: `tools`, `path-utils`, `paths`, `edit-tool-legacy-input`, `edit-diff-window`,
+/// `file-mutation-queue`, `truncate-*`, `bash-*` and `coerce`.
+namespace vein
+
+priv fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn run_read(path: str, more: str = "") -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { run_tool("read", "{\"path\":${quote(path)}$more}", "/home/me") }
+
+priv fn run_write(path: str, content: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { run_tool("write", "{\"path\":${quote(path)},\"content\":${quote(content)}}", "/home/me") }
+
+priv fn run_edit(path: str, edits: Vec<(str, str)>) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let list: Vec<str> = []
+    for (old, new) in edits { list.push("{\"oldText\":${quote(old)},\"newText\":${quote(new)}}") }
+    run_tool("edit", "{\"path\":${quote(path)},\"edits\":[${std.text.join(list, ",")}]}", "/home/me")
+}
+
+priv fn run_sh(command: str, more: str = "") -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { run_tool("bash", "{\"command\":${quote(command)}$more}") }
+
+priv fn keep_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+priv fn numbered(from: u64, to: u64, word: str = "Line ") -> str {
+    let out: Vec<str> = []
+    for i in from..to + 1 { out.push("$word$i") }
+    std.text.join(out, "\n")
+}
+
+/// Whether one edit of `before` gives `after`, both through the tool and byte for byte.
+priv fn turns(before: str, edits: Vec<(str, str)>, after: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.write_text("turn.txt", before)
+    let out = run_edit("turn.txt", edits)
+    let got = on_disk("turn.txt")
+    if out.is_error || got != after { dbg("${out.text} got ${quote(got)}, want ${quote(after)}") }
+    !out.is_error && got == after
+}
+
+/// What an edit that must fail says; the file has to stay as it was.
+priv fn refused(before: str, edits: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.write_text("turn.txt", before)
+    let out = run_edit("turn.txt", edits)
+    if !out.is_error || on_disk("turn.txt") != before { return "" }
+    out.text.clone()
+}
+
+test "pi: read pages through a file by lines" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        keep_file("a", "Hello, world!\nLine 2\nLine 3")?
+        assert run_read("a").text == "Hello, world!\nLine 2\nLine 3"
+        keep_file("big", numbered(1, 2500))?
+        let cut = run_read("big").text
+        assert cut.starts_with("Line 1\n") && cut.contains("Line 2000\n") && !cut.contains("Line 2001")
+        assert cut.ends_with("[Lines 1-2000 of 2500. Continue with offset=2001.]")
+        keep_file("hundred", numbered(1, 100))?
+        assert run_read("hundred", ",\"offset\":51").text == numbered(51, 100)
+        assert run_read("hundred", ",\"limit\":10").text == "${numbered(1, 10)}\n\n\n[Lines 1-10 of 100. Continue with offset=11.]"
+        let part = run_read("hundred", ",\"offset\":41,\"limit\":20").text
+        assert part.starts_with(numbered(41, 60)) && !part.contains("Line 61") && part.ends_with("offset=61.]")
+        // The last page has nothing after it to go on with.
+        assert run_read("hundred", ",\"offset\":91,\"limit\":10").text == numbered(91, 100)
+        assert run_read("hundred", ",\"offset\":91,\"limit\":50").text == numbered(91, 100)
+        let past = run_read("hundred", ",\"offset\":101")
+        assert past.is_error && past.text.contains("has 100 lines")
+    }
+}
+
+test "pi: read stops at the byte limit between two lines, and says where to go on" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let x = "x".repeat(200)
+        let rows: Vec<str> = []
+        for i in 1..501 { rows.push("Line $i: $x") }
+        keep_file("wide", std.text.join(rows, "\n"))?
+        let at: u64 = 1
+        let seen: Vec<str> = []
+        // Following the notes gives every line once.
+        for _ in 0..10 {
+            let out = run_read("wide", ",\"offset\":$at").text
+            let note = (try out.find("\n\n\n[Lines ")).ok() ?? (try out.find("\n\n[Lines ")).ok() ?? out.len()
+            assert note <= MAX_BYTES + 1
+            let shown = out[..note].clone()
+            for row in shown.split("\n") { if row.len() > 0 { seen.push(row.clone()) } }
+            let .Some(next) = (try out.find("offset=")).ok() else { break }
+            at = std.num.parse_u64(out[next + 7..out.len() - 2])?
+        }
+        assert seen == rows
+    }
+}
+
+test "pi: what a file is goes by its bytes, not by its name" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.write("image.txt", png())?
+        assert run_read("image.txt").images.len() == 1
+        keep_file("text.png", "definitely not a png")?
+        assert run_read("text.png").text == "definitely not a png" && run_read("text.png").images.len() == 0
+        keep_file("empty", "")?
+        assert !run_read("empty").is_error
+        assert run_read("none").is_error && run_read("none").text.contains("no such file")
+    }
+}
+
+test "pi: write makes the folders it needs" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert run_write("new.txt", "Test content").text == "Wrote 12 bytes to new.txt."
+        assert !run_write("nested/dir/test.txt", "Nested").is_error
+        assert on_disk("new.txt") == "Test content" && on_disk("nested/dir/test.txt") == "Nested"
+        assert !run_write("new.txt", "").is_error && on_disk("new.txt") == ""
+    }
+}
+
+test "pi: edits are matched against the file as it was" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert turns("Hello, world!", [("world", "testing")], "Hello, testing!")
+        assert turns("alpha\nbeta\ngamma\ndelta\n", [("alpha\n", "ALPHA\n"), ("gamma\n", "GAMMA\n")], "ALPHA\nbeta\nGAMMA\ndelta\n")
+        assert turns("foo\nbar\nbaz\n", [("foo\n", "foo bar\n"), ("bar\n", "BAR\n")], "foo bar\nBAR\nbaz\n")
+        // In any order, side by side, and down to nothing.
+        assert turns("abc", [("c", "3"), ("a", "1"), ("b", "2")], "123")
+        assert turns("gone", [("gone", "")], "")
+        assert turns("a\n3\nb\n", [("3\n", "")], "a\nb\n")
+        // What a replacement engine would take for a code of its own.
+        assert turns("price", [("price", "$$& $$1 \\1 $$$$")], "$$& $$1 \\1 $$$$")
+    }
+}
+
+test "pi: an edit that cannot be made changes nothing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert refused("Hello, world!", [("nonexistent", "x")]).contains("was not found")
+        assert refused("foo foo foo", [("foo", "bar")]).contains("matches 3 places")
+        assert refused("hello\nworld\n", []).contains("No edits")
+        assert refused("one\ntwo\nthree\n", [("one\ntwo\n", "ONE\nTWO\n"), ("two\nthree\n", "TWO\nTHREE\n")]).contains("overlaps")
+        assert refused("alpha\nbeta\ngamma\n", [("alpha\n", "ALPHA\n"), ("missing\n", "MISSING\n")]).contains("edits[1]")
+        assert refused("same", [("same", "same")]).contains("unchanged")
+        let gone = run_edit("missing.txt", [("hello", "world")])
+        assert gone.is_error && gone.text == "missing.txt: no such file or directory"
+    }
+}
+
+test "pi: an edit forgives what looks the same" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert turns("line one   \nline two  \nline three\n", [("line one\nline two\n", "replaced\n")], "replaced\nline three\n")
+        assert turns("你好，世界\n你好（世界）\n", [("你好,世界\n你好(世界)\n", "你好，pi\n你好(pi)\n")], "你好，pi\n你好(pi)\n")
+        assert turns("ＡＢＣ１２３\n", [("ABC123\n", "XYZ789\n")], "XYZ789\n")
+        assert turns("console.log(\u{2018}hello\u{2019});\n", [("console.log('hello');", "console.log('world');")], "console.log('world');\n")
+        assert turns("const msg = \u{201c}Hello World\u{201d};\n", [("const msg = \"Hello World\";", "const msg = \"Goodbye\";")], "const msg = \"Goodbye\";\n")
+        assert turns("range: 1\u{2013}5\nbreak\u{2014}here\n", [("range: 1-5\nbreak-here", "range: 10-50\nbreak--here")], "range: 10-50\nbreak--here\n")
+        assert turns("hello\u{a0}world\n", [("hello world", "hello universe")], "hello universe\n")
+        assert turns("const x = 'exact';\nconst y = 'other';\n", [("const x = 'exact';", "const x = 'changed';")], "const x = 'changed';\nconst y = 'other';\n")
+        assert turns("console.log(\u{2018}hello\u{2019});\nhello\u{a0}world\n", [("console.log('hello');\n", "console.log('world');\n"), ("hello world\n", "hello universe\n")], "console.log('world');\nhello universe\n")
+        assert refused("completely different content\n", [("this does not exist", "replacement")]).contains("was not found")
+        assert refused("hello world   \nhello world\n", [("hello  world", "replaced")]).contains("was not found")
+        assert refused("hello\u{a0}world\nhello\u{2009}world\n", [("hello world", "replaced")]).contains("matches 2 places")
+    }
+}
+
+test "pi: a forgiving edit leaves the lines around it alone" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert turns("replace me   \nafter   \n", [("replace me\n", "after\n")], "after\nafter   \n")
+        assert turns(
+            "keep before  \nfirst target  \nfirst after\nkeep middle   \nsecond target  \nsecond after\nkeep after  \n",
+            [("first target\nfirst after", "FIRST\nFIRST2"), ("second target\nsecond after", "SECOND\nSECOND2")],
+            "keep before  \nFIRST\nFIRST2\nkeep middle   \nSECOND\nSECOND2\nkeep after  \n"
+        )
+        assert turns("a\r\nfoo   \r\nb\n", [("foo\n", "FOO\n")], "a\r\nFOO\r\nb\n")
+        assert turns("“a” x\n“b” y\n", [("\"b\" y", "z")], "“a” x\nz\n")
+    }
+}
+
+test "pi: an edit keeps line endings and the mark at the start" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert turns("first\r\nsecond\r\nthird\r\n", [("second\n", "REPLACED\n")], "first\r\nREPLACED\r\nthird\r\n")
+        assert turns("first\nsecond\nthird\n", [("second\n", "REPLACED\n")], "first\nREPLACED\nthird\n")
+        assert refused("hello\r\nworld\r\n---\r\nhello\nworld\n", [("hello\nworld\n", "replaced\n")]).contains("matches 2 places")
+        assert turns("\u{feff}first\r\nsecond\r\nthird\r\n", [("second\n", "REPLACED\n")], "\u{feff}first\r\nREPLACED\r\nthird\r\n")
+        assert turns("\u{feff}first\r\nsecond\r\nthird\r\nfourth\r\n", [("second\n", "SECOND\n"), ("fourth\n", "FOURTH\n")], "\u{feff}first\r\nSECOND\r\nthird\r\nFOURTH\r\n")
+        assert turns("first\r\nsecond\r\nthird", [("second\nthird", "2a\r\n2b\nthird!")], "first\r\n2a\r\n2b\r\nthird!")
+        assert turns("first\nsecond\nthird", [("second\nthird", "2a\r\n2b\nthird!")], "first\n2a\n2b\nthird!")
+        assert turns("a\nb\r\nX = 1\r\n", [("X = 1", "X = 2")], "a\nb\r\nX = 2\r\n")
+        assert turns("a\r\nb\nc", [("c", "C")], "a\r\nb\nC")
+        assert turns("a\rb\nX = 1\n", [("X = 1", "X = 2")], "a\rb\nX = 2\n")
+        assert turns("lf1\nlf2\ncr1\r\ncr2\r\n", [("lf1\n", "A\nB\n"), ("cr1\n", "C\nD\n")], "A\nB\nlf2\nC\r\nD\r\ncr2\r\n")
+    }
+}
+
+priv fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed * n / 2147483648
+}
+
+test "pi: random edits of mixed line endings change what they name and nothing else" {
+    let seed: u64 = 1
+    let endings: Vec<str> = ["\n", "\r\n", "\rz", ""]
+    let news: Vec<str> = ["", "\n", "X\n", "\nY", "Z"]
+    let applied: u64 = 0
+    for _ in 0..3000 {
+        let original = ""
+        let count = roll(mut seed, 12) + 1
+        for _ in 0..count {
+            let word = roll(mut seed, 100)
+            let pad = if roll(mut seed, 5) == 0 { "  " } else { "" }
+            original.push("w$word$pad${endings[roll(mut seed, 4)]}")
+        }
+        let plain = original.replace("\r\n", "\n")
+        let start = roll(mut seed, plain.len())
+        let end = std.num.min(start + 1 + roll(mut seed, 12), plain.len())
+        let new = news[roll(mut seed, 5)].clone()
+        // A lone CR and a line feed after it become one line end, which is what those bytes say.
+        if plain[..start].ends_with("\r") && "$new${plain[end..]}".starts_with("\n") { continue }
+        let done = try { apply_edits(original, [Edit { old: plain[start..end].clone(), new: new.clone() }])? } catch { _ => continue }
+        applied += 1
+        assert done.replace("\r\n", "\n") == "${plain[..start]}$new${plain[end..]}".replace("\r\n", "\n")
+    }
+    assert applied > 1000
+}
+
+test "pi: a small edit in a file of 20 MB" {
+    let half = "${"x".repeat(99)}\n".repeat(100000)
+    assert apply_edits("${half}TARGET = 1\n$half", [Edit { old: "TARGET = 1", new: "TARGET = 2" }])? == "${half}TARGET = 2\n$half"
+}
+
+priv fn raw_edit(args: str, after: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = try std.sys.write_text("file.txt", "a b c")
+    let out = run_tool("edit", args)
+    !out.is_error && on_disk("file.txt") == after
+}
+
+test "pi: arguments are taken as they were meant" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert raw_edit(r#"{"path":"file.txt","oldText":"a","newText":"1"}"#, "1 b c")
+        assert raw_edit(r#"{"path":"file.txt","edits":[{"oldText":"a","newText":"1"}],"oldText":"c","newText":"3"}"#, "1 b 3")
+        assert raw_edit(r#"{"path":"file.txt","edits":[],"oldText":"c","newText":"3"}"#, "a b 3")
+        assert raw_edit(r#"{"path":"file.txt","edits":null,"oldText":"c","newText":"3"}"#, "a b 3")
+        assert raw_edit(r#"{"path":"file.txt","edits":"[{\"oldText\":\"a\",\"newText\":\"1\"}]"}"#, "1 b c")
+        assert raw_edit(r#"{"path":"file.txt","edits":{"oldText":"a","newText":"1"}}"#, "1 b c")
+        for bad in [r#"{"path":"file.txt","edits":"not json"}"#, r#"{"path":"file.txt"}"#, r#"{"path":"file.txt","edits":[{"oldText":"a"}]}"#, r#"{"edits":[]}"#, "null", "\"garbage\"", "[]", ""] {
+            let out = run_tool("edit", bad)
+            assert out.is_error && out.text.contains("not valid")
+        }
+        keep_file("ten", numbered(1, 10))?
+        assert run_tool("read", r#"{"path":"ten","offset":"3","limit":" 2 "}"#).text.starts_with("Line 3\nLine 4\n")
+        assert run_tool("read", r#"{"path":"ten","offset":null,"limit":null}"#).text == numbered(1, 10)
+        assert run_tool("read", r#"{"path":"ten","offset":"","limit":""}"#).text == numbered(1, 10)
+        assert run_tool("read", r#"{"path":"ten","offset":2.7,"limit":0}"#).text.starts_with("Line 2\n")
+        assert run_tool("read", r#"{"path":"ten","offset":-5}"#).text == numbered(1, 10)
+        assert run_tool("read", r#"{"path":"ten","offset":"many"}"#).is_error
+        assert run_tool("read", r#"{"path":"ten","unknown":[1,{}]}"#).text == numbered(1, 10)
+        // A call that went wrong costs little, however long it was.
+        assert run_tool("write", "{\"content\":${quote("x".repeat(100000))}}").text.len() < 1000
+    }
+}
+
+test "pi: ~ is the home folder, only where it stands alone" {
+    for (given, meant) in [
+        ("~", "/home/me"), ("~/Documents/file.txt", "/home/me/Documents/file.txt"), ("~draft.md", "~draft.md"), ("a/~/b", "a/~/b"),
+        ("@types/global.d.ts", "@types/global.d.ts"), ("file\u{a0}name.txt", "file\u{a0}name.txt"), ("会議\u{3000}メモ.md", "会議\u{3000}メモ.md"), ("/tmp/x", "/tmp/x"),
+        ("/tmp/p/report%2026.md", "/tmp/p/report%2026.md"), ("/tmp/p/foo%2Fbar", "/tmp/p/foo%2Fbar"),
+    ] { assert plain_path(given, "/home/me") == meant }
+    // Without a home there is nothing it could stand for.
+    assert plain_path("~/x", "") == "~/x"
+}
+
+test "pi: file addresses are paths" {
+    for (given, meant) in [
+        ("file:///tmp/file%20with%20spaces.txt", "/tmp/file with spaces.txt"), ("file:///tmp/a b", "/tmp/a b"), ("file://localhost/etc/x", "/etc/x"),
+        ("file:///caf%C3%A9", "/café"), ("file:///100%25.md", "/100%.md"), ("file:///100%.md", "/100%.md"), ("file:///%E0%A4%A", "/%E0%A4%A"),
+        ("file:///a%00b", "/a%00b"), ("file:///Q%5CA", "/Q\\A"), ("file://host/x", "file://host/x"), ("file:x", "file:x"), ("https://x.dev/a", "https://x.dev/a"),
+    ] { assert plain_path(given, "/home/me") == meant }
+}
+
+const SHOT: str = "Screenshot 2024-01-01 at 10.00.00\u{202f}AM.txt"
+
+test "pi: names that only look alike are found, exact ones first" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("d")?
+        for (name, typed) in [
+            (SHOT, "Screenshot 2024-01-01 at 10.00.00 AM.txt"), ("Capture d\u{2019}cran.txt", "Capture d'cran.txt"), ("file\u{65}\u{301}.txt", "file\u{e9}.txt"),
+            ("caf\u{e9}.txt", "cafe\u{301}.txt"), ("Capture d\u{2019}\u{65}\u{301}cran.png", "Capture d'\u{e9}cran.png"), ("my notes.md", "my\u{a0}notes.md"), ("会議 メモ.md", "会議\u{3000}メモ.md"),
+        ] {
+            keep_file("d/$name", "before: $name")?
+            assert run_read("d/$typed").text == "before: $name"
+            assert run_edit("d/$typed", [("before", "after")]).text.contains(name)
+            assert on_disk("d/$name") == "after: $name" && on_disk("d/$typed") == "<missing>"
+        }
+        // Once the plain name is there as well, each is itself.
+        keep_file("d/Screenshot 2024-01-01 at 10.00.00 AM.txt", "plain")?
+        assert run_read("d/Screenshot 2024-01-01 at 10.00.00 AM.txt").text == "plain"
+        assert run_read("d/$SHOT").text == "after: $SHOT"
+        // With two that look the same, neither is meant for sure.
+        keep_file("two\u{a0}x", "1")?
+        keep_file("two\u{3000}x", "2")?
+        assert run_read("two x").is_error
+        assert run_read("nothing\u{a0}like it").text == "nothing\u{a0}like it: no such file or directory"
+    }
+}
+
+test "pi: folders on the way are found the same way" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("my\u{a0}dir/sub")?
+        keep_file("my\u{a0}dir/sub/a\u{202f}b.txt", "found")?
+        assert run_read("my dir/sub/a b.txt").text == "found"
+        keep_file("plain", "a file")?
+        assert run_read("plain/x").is_error
+    }
+}
+
+test "pi: write makes the name it was given" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        keep_file(SHOT, "shot")?
+        for name in ["会議\u{3000}メモ.md", "my\u{a0}notes.md", "Screenshot 2024-01-01 at 10.00.00 AM.txt", "@notes.md"] {
+            assert !run_write(name, "written").is_error
+            assert on_disk(name) == "written"
+        }
+        assert on_disk(SHOT) == "shot" && on_disk("my notes.md") == "<missing>" && on_disk("notes.md") == "<missing>"
+    }
+}
+
+test "a path with an @ before it is the file, unless one has that name" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        keep_file("a.txt", "plain")?
+        assert run_read("@a.txt").text == "plain"
+        keep_file("@a.txt", "at")?
+        assert run_read("@a.txt").text == "at"
+        assert run_read("@none").text.starts_with("@none:") && run_read("@").is_error
+    }
+}
+
+test "who is asked about a change goes by the file it reaches" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/etc")?
+        keep_file("/w/a.txt", "")?
+        keep_file("/etc/x", "")?
+        for path in ["file:///etc/x", "~/x", "~", "@/etc/x", "file:///w/../etc/x"] {
+            assert needs_word("edit", "{\"path\":\"$path\",\"edits\":[]}", "/w", "/home/me")
+        }
+        for path in ["file:///etc/x", "~/x", "file:///w/.git/config"] { assert needs_word("write", "{\"path\":\"$path\",\"content\":\"\"}", "/w", "/home/me") }
+        assert !needs_word("write", r#"{"path":"file:///w/a.txt","content":""}"#, "/w", "/home/me")
+        assert !needs_word("write", r#"{"path":"~/w/a.txt","content":""}"#, "/home/me/w", "/home/me")
+    }
+}
+
+test "a change goes through links and leaves the rest of the file's nature" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        assert !run_sh("cd '$d' && echo old > t && ln -s t link && echo old > hard && ln hard other && echo old > x && chmod 750 x && ln -s made dangling && mkfifo pipe && mkdir folder && umask").is_error
+        assert !run_write("$d/link", "one\n").is_error
+        assert !run_edit("$d/link", [("one", "two")]).is_error
+        assert !run_edit("$d/hard", [("old", "new")]).is_error
+        assert !run_write("$d/x", "new\n").is_error
+        assert !run_write("$d/dangling", "new\n").is_error
+        assert !run_write("$d/fresh", "new\n").is_error
+        assert run_write("$d/pipe", "x").is_error && run_write("$d/folder", "x").is_error
+        assert run_sh("cd '$d' && cat t other made && readlink link && stat -c %a x && [ $$(stat -c %a fresh) = $$(touch y; stat -c %a y) ] && echo same").text == "two\nnew\nnew\nt\n750\nsame\n"
+    }
+}
+
+test "pi: a file nobody may write stops a change" {
+    provide { std.sys.Host } {
+        // The system lets root write anything.
+        if run_sh("id -u").text == "0\n" { return }
+        let dir = std.r#test.TempDir.with_prefix("ro")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/ro.txt"
+        keep_file(file, "hello\n")?
+        assert !run_sh("chmod 444 '$file'").is_error
+        for out in [run_edit(file, [("hello", "world")]), run_write(file, "x")] { assert out.is_error && out.text.contains("permission denied") }
+        assert on_disk(file) == "hello\n"
+        assert !run_sh("chmod 200 '$file'").is_error
+        assert run_read(file).text.contains("permission denied")
+    }
+}
+
+test "pi: bash tells how a command ended, with all it printed" {
+    provide { std.sys.Host } {
+        assert run_sh("echo 'test output'").text == "test output\n" && !run_sh("echo x").is_error
+        assert run_sh("true").text == "(no output)"
+        let bad = run_sh("echo out; exit 3")
+        assert bad.is_error && bad.text == "out\n\n\n[Exit code 3]"
+        for (signal, number) in [("KILL", "9"), ("TERM", "15")] {
+            let out = run_sh("printf 'before-kill\\n'; kill -$signal $$$$")
+            assert out.is_error && out.text == "before-kill\n\n\n[Killed by signal $number]"
+        }
+        let late = run_sh("echo started; sleep 30", ",\"timeout\":\"0.3\"")
+        assert late.is_error && late.text == "started\n\n[Killed after 0.3 seconds.]"
+        for bad in ["0", "-1", "1e12"] { assert run_sh("echo x", ",\"timeout\":$bad").is_error }
+        assert run_sh("printf '\\342'; sleep 0.1; printf '\\202\\254\\n'").text == "€\n"
+        assert run_sh("printf '\\033[31mred\\033[0m\\r\\n'").text == "red\n"
+        assert run_sh("cat; echo done").text == "done\n"
+    }
+}
+
+test "pi: long output keeps its end and counts its lines right" {
+    provide { std.sys.Host } {
+        let out = run_sh("for i in $$(seq 1 4000); do printf 'line-%04d\\n' $$i; done").text
+        assert out.starts_with("line-2001\n") && out.contains("line-4000\n") && out.ends_with("[Last 2000 of 4000 lines.]")
+        let timed = run_sh("seq 1 3000; sleep 10", ",\"timeout\":0.5")
+        assert timed.is_error && timed.text.starts_with("1001\n") && timed.text.contains("\n3000\n") && timed.text.contains("Killed after")
+        // One huge line shows its end, also with an empty one after it.
+        for tail in ["", "\\n", "\\n\\n", "\\r\\n\\r\\n"] {
+            let one = run_sh("echo first; head -c 219000 /dev/zero | tr '\\0' y; printf 'END$tail'").text
+            assert one.starts_with("yyy") && one.contains("yEND") && one.len() < MAX_BYTES + 100
+        }
+        assert keep_tail("a😀", 10, 3).text == "" || keep_tail("a😀", 10, 3).text == "😀"
+        for n in 1..20 { assert "a😀b😀".ends_with(keep_tail("a😀b😀", 5, n).text) }
+    }
+}
+
+test "pi: what a command leaves running does not hold it" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        assert run_sh("echo DONE; sleep 20 &").text == "DONE\n"
+        assert std.sys.Clock.now() - start < 5000000000
+        // It goes on writing without a pause, and there is no timeout to end it.
+        let chatty = run_sh("(for i in $$(seq 1000); do echo tick; sleep 0.01; done) & sleep 0.1; echo boom >&2; exit 3")
+        assert chatty.is_error && chatty.text.contains("boom\n") && chatty.text.ends_with("[Exit code 3]")
+        assert std.sys.Clock.now() - start < 8000000000
+        let after = run_sh("echo HEAD; (for i in 1 2 3 4 5; do sleep 0.01; echo TICK$$i; done) &").text
+        assert after.contains("HEAD") && after.contains("TICK5")
+    }
+}
+
+test "the last words of a command are never lost" {
+    provide { std.sys.Host } {
+        for _ in 0..15 { assert run_sh("sleep 0.05; echo end").text == "end\n" }
+        for _ in 0..15 { assert run_sh("sleep 3 & sleep 0.05; echo end").text == "end\n" }
+    }
+}

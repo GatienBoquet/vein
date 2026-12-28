@@ -141,7 +141,7 @@ pub fn Plan.accept(mut p: Plan, body: str, now: i64, nonce: str) fails { ChatErr
         if refresh.len() > 0 { p.refresh = refresh }
         p.expires = now + c.u64_or("expires_in", 0)?.to_i64()
     } catch {
-        ChatError { message, retry, overflow } => fail ChatError { message, retry, overflow }
+        ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
         std.json.Bad { .. } => fail ChatError { message: "The sign-in answer is not in the expected format." }
     }
 }
@@ -184,7 +184,7 @@ priv fn renew_locked(path: str) -> str
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
     fails { ChatError } {
     try { std.sys.Fs.with_lock("$path.lock", std.os.FlockMode.Exclusive, { => renew(path)? })? } catch {
-        ChatError { message, retry, overflow } => fail ChatError { message, retry, overflow }
+        ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
         std.sys.IoError { path, kind } => fail ChatError { message: io_message(std.sys.IoError { path, kind }) }
     }
 }

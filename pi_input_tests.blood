@@ -1,0 +1,89 @@
+/// Cases from the tests of pi (MIT, see THIRD-PARTY.md) for the input: `editor`, `input`, `keys`,
+/// `stdin-buffer` and `word-navigation`.
+namespace vein
+
+/// `text` holds the caret as `|`; the keys go to the screen one by one.
+priv fn keyed(text: str, keys: str) -> str {
+    let s = fresh()
+    s.input_width = 40
+    let at = (try text.find("|")).ok() ?? text.len()
+    s.input.set_text(text.replace("|", ""))
+    while s.input.caret() > at { let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT }) }
+    for k in keys.split(" ") {
+        let mods: u8 = 0
+        let name = k.clone()
+        loop {
+            if name.starts_with("C-") { mods = mods | terminal.MOD_CTRL; name = name[2..].clone() }
+            else if name.starts_with("A-") { mods = mods | terminal.MOD_ALT; name = name[2..].clone() }
+            else if name.starts_with("S-") { mods = mods | terminal.MOD_SHIFT; name = name[2..].clone() }
+            else { break }
+        }
+        let code: u32 = match name { "left" => terminal.KEY_LEFT, "right" => terminal.KEY_RIGHT, "up" => terminal.KEY_UP, "down" => terminal.KEY_DOWN, "home" => terminal.KEY_HOME, "end" => terminal.KEY_END,
+            "back" => terminal.KEY_BACKSPACE, "del" => terminal.KEY_DELETE, "enter" => terminal.KEY_ENTER, "space" => ' ', _ => std.text.decode_char(name, 0).c }
+        let _ = pressed(mut s, code, mods)
+    }
+    let out = s.input.text()
+    let c = s.input.caret()
+    "${out[..c]}|${out[c..]}"
+}
+test "pi: keys edit the input as shells and editors do" {
+    for (text, keys, want) in [
+        ("äöü|", "back", "äö|"), ("a😀👍🏽|", "back", "a😀|"), ("👨‍👩‍👧x|", "left left", "|👨‍👩‍👧x"), ("äö|", "left x", "äx|ö"), ("a\nb|c", "C-a x", "a\nx|bc"), ("a|b\nc", "C-e x", "abx|\nc"),
+        ("foo bar baz|", "C-w", "foo bar |"), ("foo bar   |", "C-w", "foo |"), ("foo.bar|", "C-w", "foo.|"), ("foo bar...|", "C-w", "foo bar|"), ("foo bar|", "A-back", "foo |"), ("foo bar|", "C-back", "foo |"),
+        ("foo bar baz|", "C-left", "foo bar |baz"), ("|foo bar", "C-right", "foo| bar"), ("foo bar|", "A-b", "foo |bar"), ("|foo bar", "A-f", "foo| bar"), ("foo bar|", "A-left", "foo |bar"),("|foo bar", "A-right", "foo| bar"),
+        ("|foo bar", "A-d", "| bar"), ("foo| bar baz", "A-d", "foo| baz"), 
+        ("foo bar|", "C-w C-y", "foo bar|"), ("foo bar|baz", "C-u", "|baz"), ("foo bar|baz", "C-u C-y", "foo bar|baz"), ("a\nfoo|bar", "C-u", "a\n|bar"), ("foo|bar\nx", "C-k", "foo|\nx"), ("foo|\nx", "C-k", "foo|x"), ("foo|bar", "C-k C-y", "foobar|"),
+        ("one two three|", "C-w C-w C-y", "one two three|"), ("ab|", "C-y", "ab|"), 
+        ("|", "a b space c C-_", "ab |"), ("hello|", "back C-_", "hello|"), ("foo bar|", "C-w C-_", "foo bar|"), ("foo bar|", "C-w C-z", "foo bar|"), 
+        ("ab|", "S-back", "a|"), ("|ab", "S-del", "|b"), ("|ab", "C-d", "|b"), ("a|b", "C-b", "|ab"), ("|ab", "C-f", "a|b"), ("ab|", "S-space", "ab |"),
+        ("aaaa\nb\ncccc|", "up up", "aaaa|\nb\ncccc"), ("aaaa\nb\ncccc|", "up up down down", "aaaa\nb\ncccc|"), ("aaaa|\nb\ncccc", "down down", "aaaa\nb\ncccc|"), ("aaaa\nb\ncccc|", "up left up", "|aaaa\nb\ncccc"),
+        ("a\nb|", "C-home", "|a\nb"), ("|a\nb", "C-end", "a\nb|"), ("a\nb|c", "home", "a\n|bc"), ("ab|", "C-del", "ab|"), ("|ab cd", "C-del", "| cd"),
+        ("aé|", "back", "a|"), ("ae\u{301}|", "back", "a|"), ("a|", "S-enter", "a\n|"), ("a|", "C-j", "a\n|"),
+    ] {
+        let got = keyed(text, keys)
+        if got != want { dbg("$text  [$keys]  got $got") }
+        assert got == want
+    }
+}
+
+/// What the input holds after a terminal sent `bytes`, cut into pieces of `size`.
+priv fn received(bytes: str, size: u64) -> str {
+    let s = fresh()
+    let d = terminal.decoder()
+    let raw = std.bytes.of_str(bytes)
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + size, raw.len())
+        buf.push_bytes(raw.view_of()[at..end])
+        at = end
+        loop {
+            let ev = terminal.next_event(buf.view_of(), mut d, at == raw.len())
+            if ev is .None { break }
+            let _ = s.on(ev, buf.view_of())
+        }
+        terminal.decoder_compact(mut d, mut buf)
+    }
+    s.input.text()
+}
+
+test "pi: keys arrive whole however the terminal cuts them" {
+    for (bytes, want) in [
+        ("hello 世界", "hello 世界"), ("ab\x1b[D\x1b[Dx", "xab"), ("ab\x1bODx", "axb"), ("ab\x1b[Hx\x1b[Fy", "xaby"), ("a\x1b[97ub", "aab"), ("\x1b[97;1:1u\x1b[97;1:3u", "a"),
+        ("\x1b[224;1u", "à"), ("\x1b[200~two\nlines\x1b[201~!", "two\nlines!"), ("a\x1b[200~\x1b[31mred\x1b[201~b", "aredb"), ("x\x1b[<35;20;5m\x1b[<0;1;1My", "xy"),
+        ("ab\x7f", "a"), ("ab\x1b[127;2u", "a"), ("ab\x1b[3~c", "abc"), ("one two\x17", "one "), ("one two\x1b\x7f", "one "), ("one two\x1bb-", "one -two"), ("a\x1b[I\x1b[Ob", "ab"),
+        ("\x1b]11;rgb:0000/0000/0000\x07ok", "ok"), ("ab\x15c", "c"), ("a\x1b[13;2ub", "a\nb"),
+    ] {
+        for size in 1..std.bytes.of_str(bytes).len() + 1 {
+            let got = received(bytes, size)
+            if got != want { dbg("${quote(bytes)} by $size: ${quote(got)}") }
+            assert got == want
+        }
+    }
+}
+
+test "pi: Ctrl keys work on keyboards that type other letters" {
+    // Ctrl-W and Ctrl-U on a Russian one, where they are the keys of ц and г.
+    assert received("one two\x1b[1094::119;5u", 100) == "one "
+    assert received("one two\x1b[1075::117;5u", 100) == ""
+}

@@ -20,34 +20,67 @@ pub const TOOL_SPECS: [str; 4] = [
 
 /// Runs tool `name` with the JSON text the model sent. Anything that goes wrong comes back as an
 /// error result, so the model can react to it.
-pub fn run_tool(name: str, args: str) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// `home` is what `~` in a path stands for.
+pub fn run_tool(name: str, args: str, home: str = "") -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let bytes = std.bytes.of_str(if args.len() == 0 { "{}" } else { args })
     let c = std.json.Cursor.new(bytes.view_of())
     try {
         match name {
-            "read" => tool_read(c.field("path")?.as_str()?, c.opt_f64("offset")?, c.opt_f64("limit")?)
-            "bash" => tool_bash(c.field("command")?.as_str()?, c.opt_f64("timeout")?)
-            "edit" => tool_edit(c.field("path")?.as_str()?, read_edits(c)?)
-            "write" => tool_write(c.field("path")?.as_str()?, c.field("content")?.as_str()?)
+            "read" => tool_read(known_path(c.field("path")?.as_str()?, home), loose_number(c, "offset")?, loose_number(c, "limit")?)
+            "bash" => tool_bash(c.field("command")?.as_str()?, loose_number(c, "timeout")?)
+            "edit" => tool_edit(known_path(c.field("path")?.as_str()?, home), read_edits(c)?)
+            "write" => tool_write(plain_path(c.field("path")?.as_str()?, home), c.field("content")?.as_str()?)
             _ => failed("There is no tool named $name.")
         }
     } catch {
-        std.json.Bad { .. } => failed("The arguments for $name are not valid: $args")
+        std.json.Bad { .. } => failed(bad_arguments(name, args))
     }
 }
 
+/// The model wrote the arguments and knows them; a whole file of them would only cost.
+fn bad_arguments(name: str, args: str) -> str { "The arguments for $name are not valid: ${squeeze(args, 400)}" }
+
+/// An optional number, also one in quotes, as some models write them.
+fn loose_number(c: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    if !(v.kind()? is .Str) { return .Some(v.as_f64()?) }
+    let text = v.as_str()?.trim().clone()
+    if text.len() == 0 { return .None }
+    match move try std.num.parse_f64(text) {
+        .Ok(n) => .Some(n)
+        // Says what is wrong with it.
+        .Err(_) => .Some(v.as_f64()?)
+    }
+}
+
+/// The replacements asked for. Models also write a single one without the list, one beside the list,
+/// or the list as a text; each of those is meant.
 priv fn read_edits(c: std.json.Cursor) -> Vec<Edit> fails { std.json.Bad } {
     let out: Vec<Edit> = []
-    // Scripts like to write a single replacement without the list.
-    if c.opt_field("edits")?.is_none() && c.opt_field("oldText")?.is_some() {
-        out.push(Edit { old: c.field("oldText")?.as_str()?, new: c.field("newText")?.as_str()? })
-        return out
+    let alone = c.opt_field("oldText")?.is_some()
+    if c.opt_field("edits")? is .Some(list) {
+        match list.kind()? {
+            .Str => {
+                let bytes = std.bytes.of_str(list.as_str()?)
+                add_edits(std.json.Cursor.new(bytes.view_of()), mut out)?
+            }
+            _ => add_edits(list, mut out)?
+        }
+    } else if !alone {
+        let _ = c.field("edits")?
     }
-    let list = c.field("edits")?
-    while list.next_elem()? is .Some(e) {
-        out.push(Edit { old: e.field("oldText")?.as_str()?, new: e.field("newText")?.as_str()? })
-    }
+    if alone { out.push(read_edit(c)?) }
     out
+}
+
+priv fn add_edits(given: std.json.Cursor, mut out: Vec<Edit>) fails { std.json.Bad } {
+    let list = given.clone()
+    if list.kind()? is .Object { out.push(read_edit(list)?); return }
+    while list.next_elem()? is .Some(e) { out.push(read_edit(e)?) }
+}
+
+priv fn read_edit(c: std.json.Cursor) -> Edit fails { std.json.Bad } {
+    Edit { old: c.field("oldText")?.as_str()?, new: c.field("newText")?.as_str()? }
 }
 
 pub fn io_message(e: std.sys.IoError) -> str {
@@ -159,9 +192,12 @@ priv fn tool_write(path: str, content: str) -> ToolOut needs { std.sys.Fs } {
     try {
         let dir = std.path.parent(path) ?? ""
         if dir.len() > 0 && !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
-        std.sys.write_text(path, content)?
+        save_text(path, content, .None)?
         ToolOut { text: "Wrote ${content.len()} bytes to $path." }
-    } catch { e => failed(io_message(e)) }
+    } catch {
+        std.sys.IoError { kind, path } => failed(io_message(std.sys.IoError { kind, path }))
+        ChatError { message, .. } => failed(message)
+    }
 }
 
 /// The largest file `edit` opens; it keeps several copies in memory.
@@ -170,7 +206,7 @@ const MAX_EDIT: u64 = 33554432
 priv fn tool_edit(path: str, edits: Vec<Edit>) -> ToolOut needs { std.sys.Fs } {
     try {
         let old = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(read_plain(path, MAX_EDIT)?))?
-        std.sys.write_text(path, apply_edits(old, edits)?)?
+        save_text(path, apply_edits(old, edits)?, .Some(old))?
         ToolOut { text: "Made ${edits.len()} replacement(s) in $path." }
     } catch {
         std.sys.IoError { kind, path } => failed(io_message(std.sys.IoError { kind, path }))
@@ -188,9 +224,6 @@ priv fn tool_edit(path: str, edits: Vec<Edit>) -> ToolOut needs { std.sys.Fs } {
 /// Output kept while a command runs; only its end is ever returned.
 const KEEP: u64 = 4194304
 
-/// Runs a command in a session of its own: it can't read the user's keys, and stopping it stops
-/// everything it started. What it wrote until then is kept, as that is what the model needs to
-/// see. A process it left in the background goes on.
 /// Output as it stands on a terminal in the end: without colours and other codes for it, and without
 /// what a progress line showed before it was written over. The model would read all of that again
 /// with every later call, and can make nothing of it.
@@ -248,7 +281,13 @@ priv fn tool_bash(command: str, timeout: Option<f64>) -> ToolOut needs { std.sys
     }
 }
 
-/// Runs a command to its end. The failure says why there was none, with what it printed until then.
+/// How long what a command left in the background is listened to once it has ended, in nanoseconds.
+const AFTERWORDS: u64 = 1000000000
+
+/// Runs a command in a session of its own: it can't read the user's keys, and stopping it stops
+/// everything it started. What it wrote until then is kept, as that is what the model needs to
+/// see. A process it left in the background goes on.
+/// The failure says why there was none, with what it printed until then.
 pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { std.sys.Process, std.sys.Clock } fails { ChatError } {
     let secs = timeout ?? 0.0
     if timeout.is_some() && (!(secs > 0.0) || secs > 2147483.0) { fail ChatError { message: "timeout must be between 0 and 2147483 seconds." } }
@@ -261,7 +300,8 @@ pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { st
     let open = true
     let why = ""
     let status: Option<std.sys.Exit> = .None
-    while status.is_none() {
+    let looked = start
+    loop {
         let quiet = true
         if open {
             match try child.read_stdout_within(mut out, 50000000) {
@@ -277,10 +317,21 @@ pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { st
                 out = end
             }
         }
+        let now = std.sys.Clock.now()
+        // What the command wrote last may come after the news of its end, so there is one more look
+        // for it. Something left in the background may write without a pause, for as long as it likes.
+        if status.is_some() {
+            if quiet || !open || now - looked > AFTERWORDS { break }
+            continue
+        }
         if std.tasks.scope_cancelled() { why = "Interrupted by the user." }
-        if secs > 0.0 && std.sys.Clock.now() - start > (secs * 1000000000.0).to_u64() { why = "Killed after $secs seconds." }
+        if secs > 0.0 && now - start > (secs * 1000000000.0).to_u64() { why = "Killed after $secs seconds." }
         if why.len() > 0 { break }
-        if quiet { status = child.wait_within(if open { 0 } else { 50000000 }) ?? .None }
+        if quiet || now - looked > 50000000 {
+            looked = now
+            status = child.wait_within(if open { 0 } else { 50000000 }) ?? .None
+            if status.is_some() && !open { break }
+        }
     }
     let text = plain_output(std.text.from_utf8_lossy(out.view_of()))
     let .Some(exit) = status else {

@@ -44,6 +44,8 @@ pub struct Agent {
     /// The model that reviews calls, empty for Vein's choice, and the folder the work is in.
     pub reviewer: str = ""
     pub cwd: str = ""
+    /// What `~` stands for in the paths the model gives.
+    pub home: str = ""
     /// Whether the model may write scripts, and the values those keep for one another, as JSON.
     pub codemode: bool = true
     pub kept: Map<str, str> = Map.new()
@@ -197,7 +199,7 @@ pub fn Agent.prompt(mut a: Agent, input: Input, say: Event -> (), allow: (str, s
         say(Event.Turn)
         let partial = ""
         let got: Result<Reply, ChatError> = try { .Ok(a.answer(say, mut partial)?) } catch {
-            ChatError { message, retry, overflow } => .Err(ChatError { message, retry, overflow })
+            ChatError { message, retry, overflow, .. } => .Err(ChatError { message, retry, overflow })
             _ => ?
         }
         let r = match move got {
@@ -272,7 +274,7 @@ priv fn Agent.run_calls(mut a: Agent, calls: Vec<ToolCall>, say: Event -> (), al
                 .Some(refused) => outs.push(refused)
                 .None => {
                     let name = calls[from].name.clone()
-                    outs.push(if name == CODEMODE && a.codemode { a.run_script(args, say, allow) } else if a.plugs.has(name) { a.plug_tool(name, args, say, allow) } else if a.hub.has(name) { a.hub.call(name, args) } else { run_tool(name, args) })
+                    outs.push(if name == CODEMODE && a.codemode { a.run_script(args, say, allow) } else if a.plugs.has(name) { a.plug_tool(name, args, say, allow) } else if a.hub.has(name) { a.hub.call(name, args) } else { run_tool(name, args, a.home) })
                     end_call(calls[from], outs[0], say)
                 }
             }
@@ -462,12 +464,16 @@ priv fn Agent.answer(mut a: Agent, say: Event -> (), mut partial: str) -> Reply
     }
     if !done { fail ChatError { message: "$FULL There is nothing older to summarise; use /new to start over, with a shorter message.", overflow: true } }
     try { call_model(a.model, a.system, a.history, a.extra(), say, mut partial)? } catch {
-        ChatError { message, retry, overflow } => fail ChatError { message: if overflow { "$FULL Summarising it was not enough; use /new to start over." } else { message }, retry, overflow }
+        ChatError { message, retry, overflow, .. } => fail ChatError { message: if overflow { "$FULL Summarising it was not enough; use /new to start over." } else { message }, retry, overflow }
     }
 }
 
-/// One model call. A failure worth retrying is retried with a doubling pause, but only while none
-/// of the reply has been shown. `partial` collects the text as it arrives.
+/// How long a server may ask Vein to wait before the user is told instead, in milliseconds.
+const LONGEST_WAIT: u64 = 60000
+
+/// One model call. A failure worth retrying is retried with a doubling pause, or after the one the
+/// server asks for; whoever listens then forgets the text that came. `partial` collects the text as
+/// it arrives.
 priv fn call_model(m: Model, system: str, h: History, extra: Vec<str>, say: Event -> (), mut partial: str) -> Reply
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
     fails { ChatError } {
@@ -492,11 +498,14 @@ priv fn call_model(m: Model, system: str, h: History, extra: Vec<str>, say: Even
         match move got {
             .Ok(r) => { return r }
             .Err(e) => {
-                if !e.retry || searched || partial.len() > 0 || tries >= RETRIES || std.tasks.scope_cancelled() {
-                    fail ChatError { message: e.message.clone(), retry: e.retry, overflow: e.overflow }
+                let long = e.wait_ms > LONGEST_WAIT
+                if !e.retry || searched || long || tries >= RETRIES || std.tasks.scope_cancelled() {
+                    let when = if long && e.retry { "\nThe server asks to try again in ${(e.wait_ms + 59999) / 60000} min." } else { "" }
+                    fail ChatError { message: "${e.message}$when", retry: e.retry, overflow: e.overflow }
                 }
                 say(Event.Retry { message: e.message.clone() })
-                for _ in 0..(10 << tries) {
+                partial = ""
+                for _ in 0..std.num.max(10 << tries, (e.wait_ms + 99) / 100) {
                     if std.tasks.scope_cancelled() { break }
                     std.sys.Clock.sleep(std.time.millis(100))
                 }

@@ -1,0 +1,133 @@
+/// Cases from the tests of pi (MIT, see THIRD-PARTY.md) for Markdown on the screen, `markdown.test.ts`,
+/// with the look they have in Vein.
+namespace vein
+
+priv fn laid(src: str, width: u64 = 80) -> str {
+    let p = Page { lines: [], width }
+    p.markdown(src)
+    let out = ""
+    for l in p.lines {
+        let row = ""
+        for s in l.segs { row.push(s.text) }
+        if cells(row) > width { return "too wide: $row" }
+        out.push("${row.trim_end()}\n")
+    }
+    out
+}
+
+/// The parts of `src` with their inks, without those of plain text.
+priv fn inked(src: str) -> str {
+    let p = Page { lines: [], width: 80 }
+    p.markdown(src)
+    let out = ""
+    for l in p.lines { for s in l.segs { out.push(if s.ink is .Text { s.text } else { "<${"${s.ink}"[4..]} ${s.text}>" }) } }
+    out
+}
+
+test "pi: lists keep their depth and count on" {
+    assert laid("- Item 1\n  - Nested 1.1\n  - Nested 1.2\n- Item 2") == "• Item 1\n  • Nested 1.1\n  • Nested 1.2\n• Item 2\n"
+    assert laid("- Level 1\n  - Level 2\n    - Level 3\n      - Level 4") == "• Level 1\n  • Level 2\n    • Level 3\n      • Level 4\n"
+    assert laid("1. First\n   1. Nested first\n   2. Nested second\n2. Second") == "1. First\n   1. Nested first\n   2. Nested second\n2. Second\n"
+    assert laid("1. alpha\n1. beta\n1. gamma") == "1. alpha\n2. beta\n3. gamma\n"
+    assert laid("1. Ordered\n   - Unordered\n2. Second\n   - More") == "1. Ordered\n   • Unordered\n2. Second\n   • More\n"
+    assert laid("- [ ] beep\n- [x] boop") == "☐ beep\n☑ boop\n"
+    assert laid("1. First item\n\n```ts\n// code\n```\n\n2. Second item\n\n```ts\n// more\n```\n\n3. Third item") == "1. First item\n\n  // code\n\n2. Second item\n\n  // more\n\n3. Third item\n"
+}
+
+test "pi: wrapped lines stay under their text" {
+    assert laid("- alpha beta gamma delta epsilon", 20) == "• alpha beta gamma\n  delta epsilon\n"
+    assert laid("1. alpha beta gamma delta epsilon", 20) == "1. alpha beta gamma\n   delta epsilon\n"
+    assert laid("10. alpha beta gamma delta epsilon", 21) == "10. alpha beta gamma\n    delta epsilon\n"
+    assert laid("- parent\n  - alpha beta gamma delta epsilon", 24) == "• parent\n  • alpha beta gamma\n    delta epsilon\n"
+    assert laid("> alpha beta gamma delta epsilon zeta", 24) == "▌ alpha beta gamma delta\n▌ epsilon zeta\n"
+    assert laid("中文中文中文中文中文", 9) == "中文中文\n中文中文\n中文\n"
+}
+
+test "code in a list has the marker once" {
+    assert laid("- ```ts\n  one\n  two\n  ```") == "•   one\n    two\n"
+    assert laid("1. a\n   ```sh\n   ls\n   pwd\n   ```\n2. b") == "1. a\n     ls\n     pwd\n2. b\n"
+    for t in ["- ```ts\n  one\n  two\n  ```\n- x\n", "-\n\n```\none\ntwo\nthree\n```\n", "> ```\n> a\n> b\n> ```\n"] {
+        for width in [5u64, 24, 80] { assert first_difference(t, width, 1) == "" }
+    }
+}
+
+test "pi: one empty line between blocks, none at the end" {
+    let want = "hello this is text\n\n  code block\n\nmore text\n"
+    assert laid("hello this is text\n```\ncode block\n```\nmore text") == want
+    assert laid("hello this is text\n\n```\ncode block\n```\n\nmore text") == want
+    assert laid("# Title\nfoo") == "Title\n\nfoo\n" && laid("# Hello\n\nThis") == "Hello\n\nThis\n"
+    assert laid("a\n\n---\n\nb") == "a\n\n────────\n\nb\n" && laid("---") == "────────\n"
+    assert laid("a\n\n> q\n\nb") == "a\n\n▌ q\n\nb\n" && laid("> q") == "▌ q\n"
+    assert laid("# H\n\n- a\n  - b\n\n| x |\n|---|\n| 1 |") == "H\n\n• a\n  • b\n\nx\n1\n"
+}
+
+test "pi: what stands in a quote keeps its bar" {
+    assert laid(">Foo\nbar") == "▌ Foo bar\n"
+    assert laid("> a\n>\n> ---\n>\n> b").split("\n").view_of()[2] == "▌ ────────"
+    assert laid("> | L | P |\n> |---|---|\n> | a | b |") == "▌ L │ P\n▌ a │ b\n"
+    assert laid("- a\n\n  | L | P |\n  |---|---|\n  | a | b |") == "• a\n  L │ P\n  a │ b\n"
+    assert laid("> 1. bla bla\n> - nested") == "▌ 1. bla bla\n\n▌ • nested\n"
+}
+
+test "pi: nesting deeper than the page still leaves room to read" {
+    assert laid("${">".repeat(60)}hello world").contains("hello world")
+    assert laid("${">".repeat(60)}hello world", 20).contains("hello world")
+    let deep = ""
+    for i in 0..40 { deep.push("${spaces(2 * i)}- level $i\n") }
+    let out = laid(deep, 40)
+    for i in 0..40 { assert out.contains("level $i\n") }
+}
+
+test "pi: tables that fit line up" {
+    assert laid("| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |") == "Name  │ Age\nAlice │ 30\nBob   │ 25\n"
+    assert laid("| Short | Very long column header |\n| --- | --- |\n| A | Much longer cell content here |\n| B | x |") == "Short │ Very long column header\nA     │ Much longer cell content here\nB     │ x\n"
+    assert laid("| a |\n|---|\n| x \\| y |") == "a\nx | y\n"
+    assert laid("| 名前 | b |\n|---|---|\n| x | 1 |") == "名前 │ b\nx    │ 1\n"
+}
+
+test "pi: tables that do not fit wrap inside their cells" {
+    let out = laid("| Command | Description | Example |\n| --- | --- | --- |\n| npm install | Install all dependencies | npm install |\n| npm run build | Build the project | npm run build |", 40)
+    assert out == "Command     │ Description  │ Example\n────────────┼──────────────┼────────────\nnpm install │ Install all  │ npm install\n            │ dependencies │\n────────────┼──────────────┼────────────\nnpm run     │ Build the    │ npm run\nbuild       │ project      │ build\n"
+    for part in ["Command", "Description", "Install all"] { assert out.contains(part) }
+    let url = "https://example.com/this/is/a/very/long/url/that/should/wrap"
+    let long = laid("| Value |\n| --- |\n| prefix $url |", 30)
+    assert !long.starts_with("too wide") && long.replace("\n", "").contains(url)
+    // Every row of a wrapped table has all its columns.
+    for width in 24..60 {
+        let t = laid("| Left | Center | Right |\n|---|---|---|\n| some words in a cell | x | and many more words in this other one |\n| 中文中文中文中文 | | averyveryverylongidentifier |", width)
+        assert !t.starts_with("too wide")
+        for row in t.trim_end().split("\n") { assert row.replace("┼", "│").split("│").len() == 3 }
+    }
+    // With too many columns for that, the cells still come in order.
+    assert !laid("| A | B | C | D | E | F |\n|---|---|---|---|---|---|\n| 111111 | 222222 | 333333 | 444444 | 555555 | 666666 |", 20).starts_with("too wide")
+}
+
+test "pi: columns share the room they have" {
+    assert narrower([3, 40, 10], [3, 9, 10], 30) == [3, 17, 10] && narrower([20, 20], [5, 5], 11) == [6, 5]
+    assert narrower([20, 20], [4, 9], 15) == [6, 9] && narrower([20, 20], [20, 9], 11) == [6, 5] && narrower([50], [50], 7) == [7]
+}
+
+test "pi: inks inside a line" {
+    assert inked("### Why `sourceInfo` should not") == "<Accent Why ><Code sourceInfo><Accent  should not>"
+    assert inked("Use ~~strikethrough~~ here") == "Use <Struck strikethrough> here"
+    assert inked("a **b *c* d** e") == "a <Strong b ><Strong c><Strong  d> e"
+    assert inked("**end.**Then next") == "**end.**Then next"
+    assert inked("`` a`b ``") == "<Code a`b>"
+}
+
+test "pi: links say where they lead, once" {
+    assert laid("[click here](https://example.com)") == "click here (https://example.com)\n"
+    assert laid("[Email me](mailto:test@example.com)") == "Email me (mailto:test@example.com)\n"
+    assert laid("Visit https://example.com for more") == "Visit https://example.com for more\n"
+    assert laid("Contact user@example.com for help") == "Contact user@example.com for help\n"
+    assert laid("<https://a.b/c> [https://a.b](https://a.b)") == "https://a.b/c https://a.b\n"
+    assert laid("[a][x]\n\n[x]: https://two.example") == "a (https://two.example)\n"
+}
+
+test "pi: tags, dollars and escapes stay readable" {
+    assert laid("Text with <thinking>hidden content</thinking> here") == "Text with <thinking>hidden content</thinking> here\n"
+    assert laid("```html\n<div>Some HTML</div>\n```") == "  <div>Some HTML</div>\n"
+    assert laid("\"\\\"\"") == "\"\"\"\n" && laid("&amp; &lt;x&gt;") == "& <x>\n"
+    for text in ["Costs $$5 and $$10 or $$8k–$$12k", "Paths: $$HOME/$$USER and $${PATH}", "$$x^2$$"] { assert laid(text) == "$text\n" }
+    assert laid("```md\nnot a closing fence:\n``\n```") == "  not a closing fence:\n  ``\n"
+}
