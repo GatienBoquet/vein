@@ -1,5 +1,62 @@
 # Measurements
 
+## The results in short
+
+What the agent itself costs, with a scripted model that answers at once. Milliseconds, launch included:
+
+| | Vein | fx | Crush | Claude Code | Codex | pi | OpenCode |
+|---|---|---|---|---|---|---|---|
+| `--help` | 1.0 | **0.3** | 37 | 33 | 6 | 233 | 450 |
+| Ready to type | **3.5** | 4.5 | 110 | 145 | 20 | 264 | 3265 |
+| Edit a file | **3.6** | 11 | 82 | 146 | 149 | 347 | 2523 |
+| Search 300 files | **6.6** | 8.5 | 80 | 168 | 177 | 352 | 2589 |
+| Search, read, edit, write, run | **23** | 50 | 114 | 242 | 254 | 393 | 2893 |
+| 100 tool calls | **92** | 592 | 425 | 1363 | 2061 | 1005 | 5843 |
+| Memory for the five steps, MB | **11** | 14 | 86 | 143 | 162 | 124 | 556 |
+
+Median of 7 runs on Linux with 2 cores, on 26 December 2026: Vein 0.2.0, fx 0.0.21, Crush 1.2.1, Claude Code 2.1.358, Codex 0.180.0, pi 1.12.0, OpenCode 1.19.6. The others do more than Vein, and a small machine is harder on some than on others.
+
+### Codemode
+
+What it changes with a real model: GPT-6 Luna at low thinking on a ChatGPT plan, three runs each, every result checked. The same Vein with codemode and without it:
+
+| Average of 3 runs | With | Without |
+|---|---|---|
+| Run 12 slow checks and list those that fail | **13 s** | 51 s |
+| Change 12 pages with the edit tool | **23 s** | 38 s |
+| Rename a function in 30 files | **10 s** | 13 s |
+
+Where one shell command does the job, as in adding up numbers from many files, it gained nothing.
+
+And what the program itself takes, beside [pi-blood](https://github.com/arhen/pi-blood) 0.1.5-alpha, another port of pi to Blood, and pi 1.12.0, with a scripted model. These are pi-blood's own jobs, moved to Linux; milliseconds, median of 11 runs:
+
+| | Vein 0.3.0 | pi-blood | pi |
+|---|---|---|---|
+| Ready to type | **3.1** | 13 | 321 |
+| Codemode, 300 tool calls | **5.9** | 75 | 716 |
+| Codemode, sort 20,000 lines | **51** | 77 | 510 |
+| Codemode, CPU loop | **328** | 539 | 2312 |
+| Open 2,000 messages | **7.5** | 82 | 447 |
+| 10 reads and 10 edits | **18** | 47 | 449 |
+| 11 requests over HTTPS | **19** | 42 | 400 |
+| Memory of 10 open sessions, MB | **18** | 54 | 684 |
+
+pi-blood is made for macOS and has things Vein does not, such as more providers. We built it for Linux ourselves.
+
+### A whole job
+
+**With a real model, the model is most of the wait.** So here is a real job: a Next.js app in six steps with GPT-6 Luna at medium thinking on a ChatGPT plan, judged by 43 checks that the agents never see.
+
+| Average of 3 runs | Vein | pi 1.12.0 |
+|---|---|---|
+| Checks passed | 43, 43, 43 | 42, 43, 43 |
+| Time | 7.9 min | 9.9 min |
+| Input tokens | 2.0 M | 2.0 M |
+| of them from the cache | 97.4% | 97.1% |
+| The agent's processor time | 1.0 s | 21.6 s |
+
+Three runs are a small sample, and runs of one agent differ by more than the two averages do. Read it as "on a par with pi, and lighter".
+
 ## `seven/`: the agent alone
 
 `bench5.py` runs seven agents on the same everyday actions. `mock5.mjs` plays the model in the three protocols they speak, with the same script for all of them, and checks every tool result; the files are compared afterwards. Every run starts from a fresh copy of its folder and home, the agents take turns in random order, and the network is cut off. `results5.json` holds the last run.

@@ -46,7 +46,7 @@ What is not given here comes from the environment, then from settings.json in
 The API key is read from OPENAI_API_KEY. Piped input is added before the prompt.
 """
 
-const VERSION: str = "0.4.0 (2026-12-27)"
+const VERSION: str = "0.4.1 (2026-12-28)"
 
 const INSTRUCTIONS: str = """
 You are Vein, a coding agent working in the user's project from the command line. You act through four tools: read, bash, edit and write.

@@ -176,3 +176,10 @@ A project can bring its own `.vein/skills`, `.agents/skills`, `.vein/prompts` an
 
 Long conversations are summarised before they reach the model's limit, unless you turn that off in `/settings`.
 
+## Known limits
+
+- TLS 1.3 only, and no proxies: `HTTPS_PROXY` is ignored.
+- MCP servers get no OAuth; put a token in `headers`.
+- Closing the terminal window while a command runs can leave that command running. Stop it first with Esc.
+- Two copies of Vein carrying on the same session at once mix it up.
+- No themes, and no sign-in for providers other than OpenAI.
