@@ -11,6 +11,7 @@
 //   text        what to say                      chunks, every  pieces to stream, and ms between them
 //   calls       [{ name, args }] tools to call   finish         finish_reason, when not the usual one
 //   delay       ms before the answer             status, message  fail with this HTTP status
+//   wait        seconds for Retry-After, with status
 //   drop        "before" | "during": hang up     streamError    report an error inside a 200 stream
 //
 // A model id with "ctxN" takes N tokens at most (four characters each) and refuses more as OpenAI
@@ -342,6 +343,7 @@ async function serve(req, res) {
   const step = nextStep(body)
   if (step.delay) await sleep(step.delay)
   if (step.drop === "before") return req.socket.destroy()
+  if (step.wait) res.setHeader("Retry-After", step.wait)
   if (step.status) return refuse(res, step.status, step.message ?? "The mock was told to fail.", { type: "server_error" })
   await answer(res, body, step, used)
 }

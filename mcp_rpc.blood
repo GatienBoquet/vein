@@ -47,9 +47,10 @@ priv fn read_message(c: std.json.Cursor) -> Option<McpMessage> fails { std.json.
             .None => .Some(McpMessage.Note(method))
         }
     }
-    let ours = match id { .Some(i) => i.as_u64()?, .None => 0 }
+    // Some servers send the number back as text.
+    let ours = match id { .Some(i) => if i.kind()? is .Str { { let n: Option<u64> = try std.num.parse_u64(i.as_str()?); match n { .Some(v) => v, .None => { return .None } } } } else { i.as_u64()? }, .None => 0 }
     if c.opt_field("error")? is .Some(e) {
-        return .Some(McpMessage.Refusal { id: ours, message: e.str_or("message", "it gave no reason")? })
+        return .Some(McpMessage.Refusal { id: ours, message: if e.kind()? is .Object && opt_text(e, "message").len() > 0 { opt_text(e, "message") } else { "it gave no reason" } })
     }
     if c.get_field("result")? is .Some(r) { return .Some(McpMessage.Answer { id: ours, result: std.text.from_utf8_lossy(r.raw()?) }) }
     .None
@@ -123,10 +124,14 @@ pub fn read_tools(result: str, mut tools: Vec<McpTool>) -> str fails { std.json.
     if c.opt_field("tools")? is .Some(found) {
         let list = found
         while list.next_elem()? is .Some(t) {
-            let name = t.str_or("name", "")?
+            // One that is not as it should be does not keep the others away.
+            if !(t.kind()? is .Object) { continue }
+            let name = opt_text(t, "name")
             if name.len() == 0 { continue }
-            let title = t.str_or("title", name)?
-            tools.push(McpTool { name, description: t.str_or("description", title)?, schema: read_schema(t)? })
+            let about = opt_text(t, "description")
+            if about.len() == 0 { about = opt_text(t, "title") }
+            if about.len() == 0 { about = name.clone() }
+            tools.push(McpTool { name, description: about, schema: read_schema(t)? })
         }
     }
     c.str_or("nextCursor", "")?

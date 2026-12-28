@@ -52,7 +52,7 @@ pub fn Agent.helper(a: Agent) -> Agent {
     model.line = 0
     Agent {
         model, system: "${a.system}$HELPER_HINT", history: History.new(), session: Session.none(), max_turns: a.max_turns, hub: a.hub.clone()
-        reviewer: a.reviewer.clone(), cwd: a.cwd.clone(), codemode: a.codemode, agents: false, plugs: a.plugs.clone(), said: .Some(a.words())
+        reviewer: a.reviewer.clone(), cwd: a.cwd.clone(), home: a.home.clone(), codemode: a.codemode, agents: false, plugs: a.plugs.clone(), said: .Some(a.words())
     }
 }
 
@@ -100,7 +100,7 @@ priv fn heard_of(id: str, e: Event) -> Option<Event> {
         .ToolStart { id: own, name, args } => .Some(Event.ToolStart { id: "$SUB$id/$own", name: name.clone(), args: args.clone() })
         .ToolEnd { id: own, text, is_error } => .Some(Event.ToolEnd { id: "$SUB$id/$own", text: text.clone(), is_error })
         .Reply { input, cached, output, .. } => .Some(Event.Spent { id: id.clone(), input, cached, output })
-        .Retry(message) => .Some(Event.Retry { message: message.clone() })
+        .Retry { message, .. } => .Some(Event.Retry { message: message.clone(), shown: false })
         .Note(message) => .Some(Event.Note { message: message.clone() })
         _ => .None
     }

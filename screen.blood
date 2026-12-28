@@ -166,6 +166,11 @@ pub struct Screen {
     pub place: str
     pub plan: bool
     pub input: tui.TextInputState
+    /// What the last keys cut out of the input, for Ctrl-Y, and whether the key before did so too.
+    priv cut: str = ""
+    priv cutting: bool = false
+    /// The column the caret keeps to on its way up or down over shorter rows.
+    priv goal: Option<u64> = .None
     pub busy: bool = false
     /// Who decides about calls that may do harm.
     pub consent: Consent = .Ask
@@ -743,7 +748,11 @@ priv fn Screen.event(mut s: Screen, e: Event) {
                 s.open -= 1
             }
         }
-        .Retry(message) => {
+        .Retry { message, shown } => {
+            // The answer comes again from its first word.
+            let last = s.items.len()
+            while last > 0 && s.items[last - 1].kind == .Note { last -= 1 }
+            if shown && last > 0 && s.items[last - 1].kind == .Say { let _ = s.items.try_remove(last - 1) }
             // Each try fails the same way as a rule, and once is enough to read that.
             let text = "$message Trying again."
             let n = s.items.len()
@@ -793,6 +802,7 @@ priv fn is_key(ev: terminal.Event, code: u32, mods: u8) -> bool { tui.matches_ch
 
 /// What a key, a paste or the wheel does. `rx` holds the pasted bytes.
 pub fn Screen.on(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Vec<Do> {
+    let ev = latin_shortcut(ev)
     let out: Vec<Do> = []
     if ev is .Mouse { kind, button, col, row, .. } {
         s.mouse(kind, button, col.to_u64(), row.to_u64(), mut out)
@@ -807,6 +817,17 @@ pub fn Screen.on(mut s: Screen, ev: terminal.Event, rx: [u8]) -> Vec<Do> {
     }
     s.look(false, mut out)
     out
+}
+
+/// A shortcut by the letter its key has on a US keyboard, when the keyboard in use has none of ours
+/// there: Ctrl with the key of the Russian с is Ctrl-C.
+priv fn latin_shortcut(ev: terminal.Event) -> terminal.Event {
+    if ev is .Key { code, mods, kind, us_key: .Some(at), .. } {
+        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 && code > 0x7f && at >= 'a' && at <= 'z' {
+            return terminal.Event.Key { code: at, mods, kind, key: at, us_key: .Some(at) }
+        }
+    }
+    ev
 }
 
 /// Whether this Enter was really Ctrl-J. Older terminals send a line feed for it, which the decoder
@@ -959,10 +980,7 @@ priv fn Screen.key(mut s: Screen, ev: terminal.Event, mut out: Vec<Do>) {
         let _ = s.images.try_pop()
         return
     }
-    if code == terminal.KEY_BACKSPACE && (mods == terminal.MOD_CTRL || mods == terminal.MOD_ALT) {
-        let _ = s.input.handle_key(tui.KeyEvent { code: 'w', mods: terminal.MOD_CTRL, kind })
-        return
-    }
+    if s.edit_key(ev) { return }
     if mods == 0 && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) {
         if !s.step_row(code == terminal.KEY_UP) { s.recall(code == terminal.KEY_UP) }
         return
@@ -978,6 +996,48 @@ priv fn Screen.key(mut s: Screen, ev: terminal.Event, mut out: Vec<Do>) {
     if s.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Submit { s.submit(false, mut out) }
 }
 
+/// The keys of shells and editors that the input itself does not know. Returns whether `ev` was one.
+priv fn Screen.edit_key(mut s: Screen, ev: terminal.Event) -> bool {
+    let .Key { code, mods, .. } = ev else { return false }
+    if code != terminal.KEY_UP && code != terminal.KEY_DOWN { s.goal = .None }
+    let went = std.mem.replace(mut s.cutting, false)
+    // Shift is often still down from the capital before.
+    if (code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE) && mods == terminal.MOD_SHIFT { s.tap(code, 0); return true }
+    if is_key(ev, 'b', terminal.MOD_CTRL) { s.tap(terminal.KEY_LEFT, 0); return true }
+    if is_key(ev, 'f', terminal.MOD_CTRL) { s.tap(terminal.KEY_RIGHT, 0); return true }
+    if is_key(ev, 'd', terminal.MOD_CTRL) { s.tap(terminal.KEY_DELETE, 0); return true }
+    if is_key(ev, 'b', terminal.MOD_ALT) { s.tap(terminal.KEY_LEFT, terminal.MOD_CTRL); return true }
+    if is_key(ev, 'f', terminal.MOD_ALT) { s.tap(terminal.KEY_RIGHT, terminal.MOD_CTRL); return true }
+    if is_key(ev, '_', terminal.MOD_CTRL) || is_key(ev, '-', terminal.MOD_CTRL) { s.tap('z', terminal.MOD_CTRL); return true }
+    if is_key(ev, terminal.KEY_HOME, terminal.MOD_CTRL) { s.put_caret(0); return true }
+    if is_key(ev, terminal.KEY_END, terminal.MOD_CTRL) { s.put_caret(s.input.text().len()); return true }
+    if is_key(ev, 'y', terminal.MOD_CTRL) && s.cut.len() > 0 {
+        let _ = s.input.insert(s.cut)
+        return true
+    }
+    let from = s.input.caret()
+    let before = s.input.text()
+    let back = is_key(ev, 'w', terminal.MOD_CTRL) || (code == terminal.KEY_BACKSPACE && (mods == terminal.MOD_CTRL || mods == terminal.MOD_ALT))
+    if back {
+        s.tap('w', terminal.MOD_CTRL)
+    } else if is_key(ev, 'd', terminal.MOD_ALT) || is_key(ev, terminal.KEY_DELETE, terminal.MOD_CTRL) || is_key(ev, terminal.KEY_DELETE, terminal.MOD_ALT) {
+        s.tap(terminal.KEY_RIGHT, terminal.MOD_CTRL)
+        let to = s.input.caret()
+        if to > from { let _ = s.input.replace_range(from, to, "") }
+    } else if is_key(ev, 'u', terminal.MOD_CTRL) || is_key(ev, 'k', terminal.MOD_CTRL) {
+        s.tap(code, mods)
+    } else { return false }
+    let at = s.input.caret()
+    let gone = before.len() - std.num.min(s.input.text().len(), before.len())
+    // Cuts in a row make one piece.
+    let kept = if went { s.cut.clone() } else { "" }
+    if gone > 0 { s.cut = if at < from { "${before[at..at + gone]}$kept" } else { "$kept${before[from..from + gone]}" } }
+    s.cutting = gone > 0 || went
+    true
+}
+
+priv fn Screen.tap(mut s: Screen, code: u32, mods: u8) { let _ = s.input.handle_key(tui.KeyEvent { code, mods }) }
+
 /// Moves the caret one row up or down as the input is shown. False on its first or last row.
 priv fn Screen.step_row(mut s: Screen, up: bool) -> bool {
     let text = s.input.text()
@@ -986,7 +1046,8 @@ priv fn Screen.step_row(mut s: Screen, up: bool) -> bool {
     let caret = s.input.caret()
     let at = row_of(rows, caret)
     if (if up { at == 0 } else { at + 1 >= rows.len() }) { return false }
-    let col = cells(text[rows[at].from..std.num.max(rows[at].from, std.num.min(caret, rows[at].end))])
+    let col = s.goal ?? cells(text[rows[at].from..std.num.max(rows[at].from, std.num.min(caret, rows[at].end))])
+    s.goal = .Some(col)
     let r = rows[if up { at - 1 } else { at + 1 }]
     let to = r.from
     while to < r.end {
@@ -1742,7 +1803,7 @@ priv fn Ink.style(i: Ink, th: tui.Theme) -> tui.Style {
     let pen = match i {
         .Text => th.text
         .Strong | .Em | .Code => th.title
-        .Quiet => th.quiet
+        .Quiet | .Struck => th.quiet
         .Faint => th.faint
         .Keyword => th.accent
         .Accent | .Link | .Type => th.link
@@ -1753,6 +1814,7 @@ priv fn Ink.style(i: Ink, th: tui.Theme) -> tui.Style {
     let st = tui.Style.from_pen(pen)
     if i is .Strong { st.bold = true }
     if i is .Em { st.italic = true }
+    if i is .Struck { st.strike = true }
     if i is .Code { st.foreground = th.link.foreground }
     st
 }

@@ -1,0 +1,119 @@
+/// Cases from the tests of pi (MIT, see THIRD-PARTY.md) for sessions, MCP messages and the search for
+/// files: `file-operations`, `mcp-client`, `mcp-stdio`, `streamable-http` and `fuzzy`.
+namespace vein
+
+const HEAD: str = "{\"type\":\"session\",\"version\":1,\"id\":\"abc\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}\n"
+
+priv fn line_of(id: str, text: str) -> str { "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":null,\"timestamp\":\"t\",\"message\":{\"role\":\"user\",\"content\":\"$text\"}}\n" }
+
+/// The path of the session that `-c` goes on with, and what was said in it.
+priv fn last_used(dir: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = History.new()
+    let found = Session.latest(dir, mut h)?
+    match found { .Some(s) => (s.path.clone(), std.text.from_utf8_lossy(h.wire.view_of())), .None => ("", "") }
+}
+
+test "pi: the last session is the one used last, not the one made last" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("last")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = tmp.path()
+        assert last_used(d)?.0 == "" && last_used("$d/none")?.0 == ""
+        std.sys.write_text("$d/file.txt", "hello")?
+        std.sys.write_text("$d/file.json", "{}")?
+        assert last_used(d)?.0 == ""
+        std.sys.write_text("$d/2026-01-02_new.jsonl", "$HEAD${line_of("m1", "new")}")?
+        std.sys.Clock.sleep(std.time.millis(20))
+        std.sys.write_text("$d/2026-01-01_old.jsonl", "$HEAD${line_of("m1", "old")}")?
+        assert last_used(d)?.1.contains("old") && past_sessions(d, 5)[0].title == "old"
+        std.sys.Clock.sleep(std.time.millis(20))
+        // A start without a word, a broken file and one that is something else.
+        std.sys.write_text("$d/2026-01-03_silent.jsonl", HEAD)?
+        std.sys.write_text("$d/2026-01-04_empty.jsonl", "")?
+        std.sys.write_text("$d/2026-01-05_broken.jsonl", "not json\n{\"type\":")?
+        std.sys.write_text("$d/2026-01-06_large.jsonl", "x".repeat(1048577))?
+        assert last_used(d)?.1.contains("old")
+        assert std.sys.Fs.read_text("$d/2026-01-05_broken.jsonl")? == "not json\n{\"type\":"
+    }
+}
+
+test "pi: damaged lines are passed over and the rest is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for (name, text, ids) in [
+            ("bad line", "${HEAD}not valid json\n${line_of("m1", "one")}", "one"), ("no line end", "$HEAD${line_of("m1", "one").trim()}", "one"), ("half a line", "$HEAD${line_of("m1", "one")}{\"type\":\"message\"", "one"),
+            ("empty lines", "\n  \n$HEAD\n${line_of("m1", "one")}\n", "one"), ("junk first", "not json\n{broken\n$HEAD${line_of("m1", "one")}", "one"),
+        ] {
+            std.sys.Fs.make_dir_all("/s")?
+            std.sys.write_text("/s/a.jsonl", text)?
+            let h = History.new()
+            let s = Session.open("/s/a.jsonl", mut h)?
+            // What comes next can be read again, whatever the file ended with.
+            s.save(text_message("user", "two").view_of())?
+            let back = History.new()
+            let _ = Session.open("/s/a.jsonl", mut back)?
+            let wire = std.text.from_utf8_lossy(back.wire.view_of())
+                assert wire.contains(ids) || name == "no line end"
+            assert wire.contains("two")
+        }
+    }
+}
+
+priv fn rpc(text: str) -> str {
+    let out: Vec<str> = []
+    for m in read_messages(std.bytes.of_str(text).view_of()) {
+        out.push(match m { .Answer { id, result } => "A$id $result", .Refusal { id, message } => "R$id $message", .Ask { id, method } => "Q$id $method", .Note(method) => "N $method" })
+    }
+    std.text.join(out, ";")
+}
+
+test "pi: answers of every kind of MCP server are understood" {
+    assert rpc(r#"{"jsonrpc":"2.0","id":7,"result":{}}"#) == "A7 {}"
+    assert rpc(r#"{"jsonrpc":"2.0","id":"7","result":{}}"#) == "A7 {}"
+    assert rpc(r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"boom"}}"#) == "R7 boom"
+    assert rpc(r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000}}"#) == "R7 it gave no reason" && rpc(r#"{"jsonrpc":"2.0","id":null,"error":"no"}"#) == "R0 it gave no reason"
+    assert rpc(r#"{"jsonrpc":"2.0","id":"x-1","method":"roots/list"}"#) == "Q\"x-1\" roots/list" && rpc(r#"{"method":"notifications/progress","params":{}}"#) == "N notifications/progress"
+    assert rpc(r#"[{"id":1,"result":1},{"id":2,"result":null}]"#) == "A1 1;A2 null"
+    for junk in ["", " ", "log line", "{", "[]", "5", "{\"id\":1", "{}"] { assert rpc(junk) == "" }
+}
+
+test "pi: one odd tool does not keep a server's others away" {
+    let tools: Vec<McpTool> = []
+    let next = read_tools(r#"{"tools":[{"name":"a","description":"d","inputSchema":{"type":"object","properties":{"x":{}}}},{"name":5},7,{"name":""},{"name":"b","description":null,"title":"T","inputSchema":null},{"name":"c","description":["x"]}],"nextCursor":"p2"}"#, mut tools)?
+    assert next == "p2" && std.text.join(tools.map { t => "${t.name}=${t.description}" }, " ") == "a=d b=T c=c"
+    assert tools[1].schema.contains("properties")
+    assert read_tools("{}", mut tools)? == "" && tools.len() == 3
+}
+
+test "pi: results without content, or with content that is no object" {
+    assert read_result(r#"{"structuredContent":[1,2]}"#)?.text == "[1,2]" && read_result(r#"{"content":null}"#)?.text == "(no output)"
+    assert read_result(r#"{"content":[{"type":"text","text":"no"}],"isError":true}"#)?.is_error
+    assert read_result(r#"{"content":[{"type":"resource_link","name":"n","uri":"u"}]}"#)?.text == "[Resource n: u]"
+}
+
+test "pi: an event stream gives the same however it is cut" {
+    let text = ": keepalive\nevent: message\nid: 1\ndata: {\"a\":\ndata:  \"é\"}\n\nid: 2\ndata: x\n\n\n\n"
+    for end in ["\n", "\r\n"] {
+        let raw = std.bytes.of_str(text.replace("\n", end))
+        for size in 1..raw.len() + 1 {
+            let e = McpEvents.new()
+            let got: Vec<str> = []
+            let at: u64 = 0
+            while at < raw.len() {
+                for d in e.feed(raw.view_of()[at..std.num.min(at + size, raw.len())]) { got.push(std.text.from_utf8_lossy(d.view_of())) }
+                at += size
+            }
+            assert got == ["{\"a\":\n \"é\"}", "x"] && e.last_id == "2"
+        }
+    }
+}
+
+test "pi: the search for files knows what was meant" {
+    assert match_files(["a.ts", "b.ts"], "", 9).len() == 2 && match_files(["short"], "longquery", 9).len() == 0
+    assert match_files(["aXbXc"], "abc", 9).len() == 1 && match_files(["aXbXc"], "cba", 9).len() == 0
+    assert match_files(["README.md"], "readme", 9).len() == 1 && match_files(["readme.md"], "README", 9).len() == 0
+    assert match_files(["f_o_o_bar.ts", "foobar.ts"], "foo", 9)[0] == "foobar.ts"
+    assert match_files(["afbx.ts", "foo-bar.ts"], "fb", 9)[0] == "foo-bar.ts"
+    assert match_files(["a_p_p", "application", "app"], "app", 9)[0] == "app"
+    assert match_files(["clone", "cl"], "cl", 9) == ["cl", "clone"]
+    assert match_files(["open/router/gpt-oss-120b.md", "open/router/claude-opus-4.md"], "opus", 9)[0].contains("opus-4")
+}

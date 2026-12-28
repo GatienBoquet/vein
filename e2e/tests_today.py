@@ -139,7 +139,7 @@ def no_retry_when_refused(t):
 @test()
 def error_in_stream(t):
     """An error inside a stream that began well is reported."""
-    t.model({"trip": [{"text": "so far", "streamError": "the GPU melted"}]})
+    t.model({"trip": [{"text": "so far", "streamError": "the GPU melted"}] * 4})
     r = t.run("-p", "trip", code=1)
     check("the GPU melted" in r.stderr, f"stderr: {r.stderr!r}")
 

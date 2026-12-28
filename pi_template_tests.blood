@@ -1,0 +1,388 @@
+/// The tests of pi (MIT, see THIRD-PARTY.md) for prompt templates, `prompt-templates.test.ts`. One is left out: in
+/// Vein `$0` stays as it is, as templates hold awk and shell more often than a mistake.
+namespace vein
+
+priv fn many_args(prefix: str, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to { out.push("$prefix$i") }
+    out
+}
+
+test "pi template: should replace $$ARGUMENTS with all args joined" {
+    assert fill_template("Test: $$ARGUMENTS", ["a", "b", "c"]) == "Test: a b c"
+}
+
+test "pi template: should replace $$@ with all args joined" {
+    assert fill_template("Test: $$@", ["a", "b", "c"]) == "Test: a b c"
+}
+
+test "pi template: should replace $$@ and $$ARGUMENTS identically" {
+    assert fill_template("Test: $$@", ["foo", "bar", "baz"]) == fill_template("Test: $$ARGUMENTS", ["foo", "bar", "baz"])
+}
+
+test "pi template: should NOT recursively substitute patterns in argument values" {
+    assert fill_template("$$ARGUMENTS", ["$$1", "$$ARGUMENTS"]) == "$$1 $$ARGUMENTS"
+    assert fill_template("$$@", ["$$100", "$$1"]) == "$$100 $$1"
+    assert fill_template("$$ARGUMENTS", ["$$100", "$$1"]) == "$$100 $$1"
+}
+
+test "pi template: should support mixed $$1, $$2, and $$ARGUMENTS" {
+    assert fill_template("$$1: $$ARGUMENTS", ["prefix", "a", "b"]) == "prefix: prefix a b"
+}
+
+test "pi template: should support mixed $$1, $$2, and $$@" {
+    assert fill_template("$$1: $$@", ["prefix", "a", "b"]) == "prefix: prefix a b"
+}
+
+test "pi template: should handle empty arguments array with $$ARGUMENTS" {
+    assert fill_template("Test: $$ARGUMENTS", []) == "Test: "
+}
+
+test "pi template: should handle empty arguments array with $$@" {
+    assert fill_template("Test: $$@", []) == "Test: "
+}
+
+test "pi template: should handle empty arguments array with $$1" {
+    assert fill_template("Test: $$1", []) == "Test: "
+}
+
+test "pi template: should handle multiple occurrences of $$ARGUMENTS" {
+    assert fill_template("$$ARGUMENTS and $$ARGUMENTS", ["a", "b"]) == "a b and a b"
+}
+
+test "pi template: should handle multiple occurrences of $$@" {
+    assert fill_template("$$@ and $$@", ["a", "b"]) == "a b and a b"
+}
+
+test "pi template: should handle mixed occurrences of $$@ and $$ARGUMENTS" {
+    assert fill_template("$$@ and $$ARGUMENTS", ["a", "b"]) == "a b and a b"
+}
+
+test "pi template: should handle special characters in arguments" {
+    assert fill_template("$$1 $$2: $$ARGUMENTS", ["arg100", "@user"]) == "arg100 @user: arg100 @user"
+}
+
+test "pi template: should handle out-of-range numbered placeholders" {
+    assert fill_template("$$1 $$2 $$3 $$4 $$5", ["a", "b"]) == "a b   "
+}
+
+test "pi template: should handle unicode characters" {
+    assert fill_template("$$ARGUMENTS", ["日本語", "🎉", "café"]) == "日本語 🎉 café"
+}
+
+test "pi template: should preserve newlines and tabs in argument values" {
+    assert fill_template("$$1 $$2", ["line1\nline2", "tab\tthere"]) == "line1\nline2 tab\tthere"
+}
+
+test "pi template: should handle consecutive dollar patterns" {
+    assert fill_template("$$1$$2", ["a", "b"]) == "ab"
+}
+
+test "pi template: should handle quoted arguments with spaces" {
+    assert fill_template("$$ARGUMENTS", ["first arg", "second arg"]) == "first arg second arg"
+}
+
+test "pi template: should handle single argument with $$ARGUMENTS" {
+    assert fill_template("Test: $$ARGUMENTS", ["only"]) == "Test: only"
+}
+
+test "pi template: should handle single argument with $$@" {
+    assert fill_template("Test: $$@", ["only"]) == "Test: only"
+}
+
+test "pi template: should handle decimal number in pattern (only integer part matches)" {
+    assert fill_template("$$1.5", ["a"]) == "a.5"
+}
+
+test "pi template: should handle $$ARGUMENTS as part of word" {
+    assert fill_template("pre$$ARGUMENTS", ["a", "b"]) == "prea b"
+}
+
+test "pi template: should handle $$@ as part of word" {
+    assert fill_template("pre$$@", ["a", "b"]) == "prea b"
+}
+
+test "pi template: should handle empty arguments in middle of list" {
+    assert fill_template("$$ARGUMENTS", ["a", "", "c"]) == "a  c"
+}
+
+test "pi template: should handle trailing and leading spaces in arguments" {
+    assert fill_template("$$ARGUMENTS", ["  leading  ", "trailing  "]) == "  leading   trailing  "
+}
+
+test "pi template: should handle argument containing pattern partially" {
+    assert fill_template("Prefix $$ARGUMENTS suffix", ["ARGUMENTS"]) == "Prefix ARGUMENTS suffix"
+}
+
+test "pi template: should handle non-matching patterns" {
+    assert fill_template("$$A $$$$ $$ $$ARGS", ["a"]) == "$$A $$$$ $$ $$ARGS"
+}
+
+test "pi template: should handle case variations (case-sensitive)" {
+    assert fill_template("$$arguments $$Arguments $$ARGUMENTS", ["a", "b"]) == "$$arguments $$Arguments a b"
+}
+
+test "pi template: should handle both syntaxes in same command with same result" {
+    assert fill_template("$$@ and $$ARGUMENTS", ["x", "y", "z"]) == fill_template("$$ARGUMENTS and $$@", ["x", "y", "z"])
+    assert fill_template("$$@ and $$ARGUMENTS", ["x", "y", "z"]) == "x y z and x y z"
+}
+
+test "pi template: should handle very long argument lists" {
+    assert fill_template("$$ARGUMENTS", many_args("arg", 0, 100)) == "arg0 arg1 arg2 arg3 arg4 arg5 arg6 arg7 arg8 arg9 arg10 arg11 arg12 arg13 arg14 arg15 arg16 arg17 arg18 arg19 arg20 arg21 arg22 arg23 arg24 arg25 arg26 arg27 arg28 arg29 arg30 arg31 arg32 arg33 arg34 arg35 arg36 arg37 arg38 arg39 arg40 arg41 arg42 arg43 arg44 arg45 arg46 arg47 arg48 arg49 arg50 arg51 arg52 arg53 arg54 arg55 arg56 arg57 arg58 arg59 arg60 arg61 arg62 arg63 arg64 arg65 arg66 arg67 arg68 arg69 arg70 arg71 arg72 arg73 arg74 arg75 arg76 arg77 arg78 arg79 arg80 arg81 arg82 arg83 arg84 arg85 arg86 arg87 arg88 arg89 arg90 arg91 arg92 arg93 arg94 arg95 arg96 arg97 arg98 arg99"
+}
+
+test "pi template: should handle numbered placeholders with single digit" {
+    assert fill_template("$$1 $$2 $$3", ["a", "b", "c"]) == "a b c"
+}
+
+test "pi template: should handle numbered placeholders with multiple digits" {
+    assert fill_template("$$10 $$12 $$15", many_args("val", 0, 15)) == "val9 val11 val14"
+}
+
+test "pi template: should handle escaped dollar signs (literal backslash preserved)" {
+    assert fill_template("Price: \\$$100", []) == "Price: \\"
+}
+
+test "pi template: should handle mixed numbered and wildcard placeholders" {
+    assert fill_template("$$1: $$@ ($$ARGUMENTS)", ["first", "second", "third"]) == "first: first second third (first second third)"
+}
+
+test "pi template: should handle command with no placeholders" {
+    assert fill_template("Just plain text", ["a", "b"]) == "Just plain text"
+}
+
+test "pi template: should handle command with only placeholders" {
+    assert fill_template("$$1 $$2 $$@", ["a", "b", "c"]) == "a b a b c"
+}
+
+test "pi template: should use default when positional arg is missing" {
+    assert fill_template("List exactly $${1:-7} next steps", []) == "List exactly 7 next steps"
+}
+
+test "pi template: should support defaults for all arguments" {
+    assert fill_template("$${@:-default}\n$${ARGUMENTS:-default}", []) == "default\ndefault"
+    assert fill_template("$${@:-default}\n$${ARGUMENTS:-default}", ["This", "would", "be", "the", "arguments"]) == "This would be the arguments\nThis would be the arguments"
+}
+
+test "pi template: should use positional arg when present" {
+    assert fill_template("List exactly $${1:-7} next steps", ["3"]) == "List exactly 3 next steps"
+}
+
+test "pi template: should use default when positional arg is empty" {
+    assert fill_template("Mode: $${1:-brief}", [""]) == "Mode: brief"
+}
+
+test "pi template: should support multiple positional defaults" {
+    assert fill_template("$${1:-7} $${2:-brief}", []) == "7 brief"
+    assert fill_template("$${1:-7} $${2:-brief}", ["3"]) == "3 brief"
+    assert fill_template("$${1:-7} $${2:-brief}", ["3", "verbose"]) == "3 verbose"
+}
+
+test "pi template: should not recursively substitute patterns in arg values" {
+    assert fill_template("$${1:-7}", ["$$ARGUMENTS"]) == "$$ARGUMENTS"
+    assert fill_template("$${1:-7}", ["$$1"]) == "$$1"
+}
+
+test "pi template: should not recursively substitute patterns in default values" {
+    assert fill_template("$${1:-$$ARGUMENTS}", ["a", "b"]) == "a"
+    assert fill_template("$${3:-$$ARGUMENTS}", ["a", "b"]) == "$$ARGUMENTS"
+}
+
+test "pi template: should support defaults with spaces" {
+    assert fill_template("$${1:-seven steps}", []) == "seven steps"
+}
+
+test "pi template: should support out-of-range positional defaults" {
+    assert fill_template("$${3:-fallback}", ["a", "b"]) == "fallback"
+}
+
+test "pi template: should mix positional defaults with existing placeholders" {
+    assert fill_template("$$1 $${2:-x} $$ARGUMENTS", ["a"]) == "a x a"
+}
+
+test "pi template: should slice from index ($${@:N})" {
+    assert fill_template("$${@:2}", ["a", "b", "c", "d"]) == "b c d"
+    assert fill_template("$${@:1}", ["a", "b", "c"]) == "a b c"
+    assert fill_template("$${@:3}", ["a", "b", "c", "d"]) == "c d"
+}
+
+test "pi template: should slice with length ($${@:N:L})" {
+    assert fill_template("$${@:2:2}", ["a", "b", "c", "d"]) == "b c"
+    assert fill_template("$${@:1:1}", ["a", "b", "c"]) == "a"
+    assert fill_template("$${@:3:1}", ["a", "b", "c", "d"]) == "c"
+    assert fill_template("$${@:2:3}", ["a", "b", "c", "d", "e"]) == "b c d"
+}
+
+test "pi template: should handle out of range slices" {
+    assert fill_template("$${@:99}", ["a", "b"]) == ""
+    assert fill_template("$${@:5}", ["a", "b"]) == ""
+    assert fill_template("$${@:10:5}", ["a", "b"]) == ""
+}
+
+test "pi template: should handle zero-length slices" {
+    assert fill_template("$${@:2:0}", ["a", "b", "c"]) == ""
+    assert fill_template("$${@:1:0}", ["a", "b"]) == ""
+}
+
+test "pi template: should handle length exceeding array" {
+    assert fill_template("$${@:2:99}", ["a", "b", "c"]) == "b c"
+    assert fill_template("$${@:1:10}", ["a", "b"]) == "a b"
+}
+
+test "pi template: should process slice before simple $$@" {
+    assert fill_template("$${@:2} vs $$@", ["a", "b", "c"]) == "b c vs a b c"
+    assert fill_template("First: $${@:1:1}, All: $$@", ["x", "y", "z"]) == "First: x, All: x y z"
+}
+
+test "pi template: should not recursively substitute slice patterns in args" {
+    assert fill_template("$${@:1}", ["$${@:2}", "test"]) == "$${@:2} test"
+    assert fill_template("$${@:2}", ["a", "$${@:3}", "c"]) == "$${@:3} c"
+}
+
+test "pi template: should handle mixed usage with positional args" {
+    assert fill_template("$$1: $${@:2}", ["cmd", "arg1", "arg2"]) == "cmd: arg1 arg2"
+    assert fill_template("$$1 $$2 $${@:3}", ["a", "b", "c", "d"]) == "a b c d"
+}
+
+test "pi template: should treat $${@:0} as all args" {
+    assert fill_template("$${@:0}", ["a", "b", "c"]) == "a b c"
+}
+
+test "pi template: should handle empty args array" {
+    assert fill_template("$${@:2}", []) == ""
+    assert fill_template("$${@:1}", []) == ""
+}
+
+test "pi template: should handle single arg array" {
+    assert fill_template("$${@:1}", ["only"]) == "only"
+    assert fill_template("$${@:2}", ["only"]) == ""
+}
+
+test "pi template: should handle slice in middle of text" {
+    assert fill_template("Process $${@:2} with $$1", ["tool", "file1", "file2"]) == "Process file1 file2 with tool"
+}
+
+test "pi template: should handle multiple slices in one template" {
+    assert fill_template("$${@:1:1} and $${@:2}", ["a", "b", "c"]) == "a and b c"
+    assert fill_template("$${@:1:2} vs $${@:3:2}", ["a", "b", "c", "d", "e"]) == "a b vs c d"
+}
+
+test "pi template: should handle quoted arguments in slices" {
+    assert fill_template("$${@:2}", ["cmd", "first arg", "second arg"]) == "first arg second arg"
+}
+
+test "pi template: should handle special characters in sliced args" {
+    assert fill_template("$${@:2}", ["cmd", "$$100", "@user", "#tag"]) == "$$100 @user #tag"
+}
+
+test "pi template: should handle unicode in sliced args" {
+    assert fill_template("$${@:1}", ["日本語", "🎉", "café"]) == "日本語 🎉 café"
+}
+
+test "pi template: should combine positional, slice, and wildcard placeholders" {
+    assert fill_template("Run $$1 on $${@:2:2}, then process $$@", ["eslint", "file1.ts", "file2.ts", "file3.ts"]) == "Run eslint on file1.ts file2.ts, then process eslint file1.ts file2.ts file3.ts"
+}
+
+test "pi template: should handle slice with no spacing" {
+    assert fill_template("prefix$${@:2}suffix", ["a", "b", "c"]) == "prefixb csuffix"
+}
+
+test "pi template: should handle large slice lengths gracefully" {
+    assert fill_template("$${@:5:100}", ["arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7", "arg8", "arg9", "arg10"]) == "arg5 arg6 arg7 arg8 arg9 arg10"
+}
+
+test "pi template: should parse simple space-separated arguments" {
+    assert split_template_args("a b c") == ["a", "b", "c"]
+}
+
+test "pi template: should parse quoted arguments with spaces" {
+    assert split_template_args("\"first arg\" second") == ["first arg", "second"]
+}
+
+test "pi template: should parse single-quoted arguments" {
+    assert split_template_args("'first arg' second") == ["first arg", "second"]
+}
+
+test "pi template: should parse mixed quote styles" {
+    assert split_template_args("\"double\" 'single' \"double again\"") == ["double", "single", "double again"]
+}
+
+test "pi template: should handle empty string" {
+    assert split_template_args("") == []
+}
+
+test "pi template: should handle extra spaces" {
+    assert split_template_args("a  b   c") == ["a", "b", "c"]
+}
+
+test "pi template: should handle tabs as separators" {
+    assert split_template_args("a\tb\tc") == ["a", "b", "c"]
+}
+
+test "pi template: should handle quoted empty string" {
+    assert split_template_args("\"\" \" \"") == ["", " "]
+    assert split_template_args("a '' c") == ["a", "", "c"]
+    assert split_template_args("a \"\"") == ["a", ""]
+}
+
+test "pi template: should handle arguments with special characters" {
+    assert split_template_args("$$100 @user #tag") == ["$$100", "@user", "#tag"]
+}
+
+test "pi template: should handle unicode characters in parseCommandArgs" {
+    assert split_template_args("日本語 🎉 café") == ["日本語", "🎉", "café"]
+}
+
+test "pi template: should handle newlines in quoted arguments" {
+    assert split_template_args("\"line1\nline2\" second") == ["line1\nline2", "second"]
+}
+
+test "pi template: should treat unquoted newlines as separators" {
+    assert split_template_args("label-2\n\nHere is some description #2.") == ["label-2", "Here", "is", "some", "description", "#2."]
+}
+
+test "pi template: should collapse mixed unquoted whitespace" {
+    assert split_template_args("a\n\n\tb  c") == ["a", "b", "c"]
+}
+
+test "pi template: should handle escaped quotes inside quoted strings" {
+    assert split_template_args("\"quoted \\\"text\\\"\"") == ["quoted \"text\""]
+    assert split_template_args("'it\\'s here' next") == ["it's here", "next"]
+    assert split_template_args("\"C:\\dir\\file\" '\\\\server\\share'") == ["C:\\dir\\file", "\\\\server\\share"]
+    assert split_template_args("\"it's\" 'a\\\"b'") == ["it's", "a\\\"b"]
+    assert split_template_args("say \\\"hi") == ["say", "\\\"hi"]
+}
+
+test "pi template: should keep apostrophes inside words" {
+    assert split_template_args("why doesn't the user's cache work") == ["why", "doesn't", "the", "user's", "cache", "work"]
+    assert split_template_args("why doesn't this work") == ["why", "doesn't", "this", "work"]
+}
+
+test "pi template: should treat an unclosed quote as literal text" {
+    assert split_template_args("'tis the season") == ["'tis", "the", "season"]
+    assert split_template_args("say \"hello world") == ["say", "\"hello", "world"]
+    assert split_template_args("a '") == ["a", "'"]
+    assert split_template_args("\"abc\\\"") == ["\"abc\\\""]
+    assert split_template_args("\"it's\" 'x") == ["it's", "'x"]
+}
+
+test "pi template: should handle trailing spaces" {
+    assert split_template_args("a b c   ") == ["a", "b", "c"]
+}
+
+test "pi template: should handle leading spaces" {
+    assert split_template_args("   a b c") == ["a", "b", "c"]
+}
+
+test "pi template: should parse and substitute together correctly" {
+    assert fill_template("Create component $$1 with features: $$ARGUMENTS", split_template_args("Button \"onClick handler\" \"disabled support\"")) == "Create component Button with features: Button onClick handler disabled support"
+}
+
+test "pi template: should handle the example from README" {
+    assert fill_template("Create a React component named $$1 with features: $$ARGUMENTS", split_template_args("Button \"onClick handler\" \"disabled support\"")) == "Create a React component named Button with features: Button onClick handler disabled support"
+}
+
+test "pi template: should produce same result with $$@ and $$ARGUMENTS" {
+    assert fill_template("Implement: $$@", split_template_args("feature1 feature2 feature3")) == fill_template("Implement: $$ARGUMENTS", split_template_args("feature1 feature2 feature3"))
+}
+

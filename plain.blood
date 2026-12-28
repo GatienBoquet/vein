@@ -16,7 +16,7 @@ pub fn print_event(mode: Output, e: Event) needs { std.sys.Stdio } {
         .Text => {
             if e is .Reply { text, calls: 0, .. } { std.sys.Stdio.write_out("${plain(text)}\n") ?? () }
             if e is .Note(message) { complain(message) }
-            if e is .Retry(message) { complain("$message Trying again.") }
+            if e is .Retry { message, .. } { complain("$message Trying again.") }
         }
         .Live => match e {
             .Text(delta) => std.sys.Stdio.write_out(plain(delta)) ?? ()
@@ -24,7 +24,11 @@ pub fn print_event(mode: Output, e: Event) needs { std.sys.Stdio } {
             .ToolStart { name, args, .. } => std.sys.Stdio.eprintln("\n> ${visible(brief(name))} ${visible(brief(args))}")
             .ToolEnd { text, is_error: true, .. } => std.sys.Stdio.eprintln("  failed: ${plain(brief(text))}")
             .Note(message) => complain(message)
-            .Retry(message) => complain("$message Trying again.")
+            .Retry { message, shown } => {
+                // The answer starts again, on a line of its own.
+                if shown { std.sys.Stdio.write_out("\n") ?? () }
+                complain("$message Trying again.")
+            }
             .Compacting => std.sys.Stdio.eprintln("vein: compacting the conversation")
             .Compacted { before, after, .. } => std.sys.Stdio.eprintln("vein: compacted from ${roughly(before)} to ${roughly(after)} tokens")
             _ => {}
@@ -130,9 +134,11 @@ pub fn json_event(e: Event) -> std.bytes.Bytes {
             b.push_str(",\"output\":")
             b.push_u64(output)
         }
-        .Retry(message) => {
+        .Retry { message, shown } => {
             b.push_str("\"retry\"")
             put(mut b, "message", message)
+            // The text since the turn began does not count.
+            b.push_str(if shown { ",\"startsOver\":true" } else { ",\"startsOver\":false" })
         }
         .Compacting => b.push_str("\"compaction_start\"")
         .Compacted { summary, before, after } => {

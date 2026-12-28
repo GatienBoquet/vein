@@ -331,7 +331,7 @@ priv fn run(args: Args)
     let resumed = old.is_some()
     let session = if !args.save { Session.none() } else { old ?? Session.create(dir, cwd)? }
     if args.name.len() > 0 { session.rename(args.name)? }
-    let agent = Agent { model, system, history, session, max_turns: args.max_turns, hub: Hub.none(), auto_compact: saved.auto_compact, reviewer: saved.reviewer.clone(), cwd: cwd.clone(), codemode: args.codemode && saved.codemode, agents: args.agents && saved.agents, agent_model: saved.agent_model.clone() }
+    let agent = Agent { model, system, history, session, max_turns: args.max_turns, hub: Hub.none(), auto_compact: saved.auto_compact, reviewer: saved.reviewer.clone(), home: home.clone(), cwd: cwd.clone(), codemode: args.codemode && saved.codemode, agents: args.agents && saved.agents, agent_model: saved.agent_model.clone() }
     let project = project_of(config, home, cwd, args.skills, args.mcp, args.plugs)
     if screen {
         let place = if home.len() > 0 && cwd.starts_with(home) { "~${cwd[home.len()..cwd.len()]}" } else { cwd.clone() }
@@ -366,7 +366,7 @@ priv fn run(args: Args)
     let first = Input { text: given.text.clone(), images: given.images.clone() }
     if !live { first.text.push(library.expand(prompt)? ?? prompt.clone()) }
     if args.permission == "ask" { fail Usage { message: "--permission ask needs the full screen; without it nobody is asked" } }
-    let guard = Guard { review: consent == .Review, cwd }
+    let guard = Guard { review: consent == .Review, cwd, home }
     let mode = if live { Output.Live } else if args.json { Output.Json } else { Output.Text }
     if live { std.sys.Stdio.eprintln("vein: ${agent.model.id} ${if chatgpt { "using your ChatGPT plan (usage: $USAGE_URL)" } else { "at $base" }}. Ctrl-D or /exit leaves.") }
     let servers = if args.mcp { load_mcp(config, project.root, project.trusted, std.sys.Env.vars()) } else { McpConfig { servers: [], problems: [] } }
@@ -378,11 +378,11 @@ priv fn run(args: Args)
 }
 
 /// Who decides about calls without a screen, where nobody can be asked.
-priv struct Guard { review: bool, cwd: str }
+priv struct Guard { review: bool, cwd: str, home: str }
 
 priv fn Guard.word(g: Guard, name: str, args: str, doubt: Option<str>) -> Word needs { std.sys.Fs } {
     match doubt {
-        .None => if g.review && needs_word(name, args, g.cwd) { .Review } else { .Yes }
+        .None => if g.review && needs_word(name, args, g.cwd, g.home) { .Review } else { .Yes }
         .Some(why) => .No { why: "Not run. The reviewer of calls had a doubt: $why. Nobody is here to be asked, so find a safer way, or finish and tell the user what is left to run." }
     }
 }

@@ -1,0 +1,213 @@
+/// Cases from the tests of pi (MIT, see THIRD-PARTY.md) for what comes back from a model's server:
+/// `retry`, `overflow`, `openai-*`, `sse`, `streaming-*`, `transform-messages`, `usage-retry` and
+/// `unicode-surrogate`.
+namespace vein
+
+priv fn chunks(raw: Vec<str>) -> Reply fails { std.json.Bad } {
+    let r = Reply.new()
+    for d in raw { let _ = r.take(d)? }
+    r
+}
+
+priv fn responses(raw: Vec<str>) -> Reply fails { std.json.Bad, ChatError } {
+    let r = Reply.new()
+    for d in raw { let _ = r.take_plan(d)? }
+    r
+}
+
+priv fn part(d: str) -> str { "{\"choices\":[{\"index\":0,\"delta\":$d}]}" }
+
+priv fn finished(why: str) -> str { "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$why\"}]}" }
+
+/// How a chat reply ended: nothing when it is fine, else the failure.
+priv fn ending(raw: Vec<str>, window: u64 = 0) -> Option<ChatError> fails { std.json.Bad } {
+    let r = chunks(raw)?
+    match move try r.check_end(window) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn plan_failure(raw: Vec<str>) -> ChatError fails { std.json.Bad } {
+    try {
+        let _ = responses(raw)?
+        ChatError { message: "" }
+    } catch {
+        ChatError { message, retry, overflow, .. } => ChatError { message, retry, overflow }
+        std.json.Bad { .. } => ChatError { message: "bad JSON" }
+    }
+}
+
+test "pi: errors in a stream that pass by themselves are tried again" {
+    for said in [
+        "An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists.",
+        "The system encountered an unexpected error during processing. Try your request again.", "The server had an error while processing your request. Sorry about that! (server_error)",
+        "The service is temporarily unavailable. Please retry later.", "overloaded_error", "Our servers are currently overloaded. Please try again later.", "Your request rate increased too quickly",
+        "upstream_error: Upstream request failed", "Connection reset by peer", "The upstream provider is temporarily unavailable. Try again shortly.",
+        "The system is currently experiencing high demand and cannot process your request.", "Too many requests", "Rate limit exceeded, please retry after 30 seconds.",
+        "Throttling error: Too many tokens, please wait before trying again.", "subscription_sharing_usage_unavailable: Usage cannot be checked.", "subscription_sharing_user_unavailable: User cannot be loaded.",
+        "context deadline exceeded: timeout", "504 Gateway Time-out",
+    ] {
+        assert passes(0, "{\"error\":{\"message\":${quote(said)}}}")
+        if !passes(0, said) { dbg(said.clone()) }
+        assert plan_error(0, "{\"message\":${quote(said)}}").retry
+    }
+    for code in ["429", "500", "502", "503", "529"] { assert passes(0, "{\"error\":{\"message\":\"Provider returned error\",\"code\":$code}}") }
+}
+
+test "pi: errors that stay are not tried again" {
+    for said in [
+        "Validation error: unexpected value", "messages: at least one message is required", "Monthly quota exceeded", "insufficient_quota: You exceeded your current quota, please check your plan and billing details.",
+        "subscription_sharing_usage_limit_exceeded: Usage limit reached.", "subscription_sharing_workplace_individual_usage_limit_exceeded", "Provider unavailable for this model", "The provider is unavailable in your region",
+        "invalid x-api-key", "image exceeds 5 MB maximum: 5316784 bytes > 5242880 bytes", "Insufficient credits", "Weekly limit reached",
+    ] {
+        for status in [0u16, 400, 401, 403] { assert !passes(status, "{\"error\":{\"message\":${quote(said)}}}") }
+    }
+    // A limit that a pause does not lift, though the server calls it one of too many requests.
+    for body in [r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#, r#"{"error":"429 quota exceeded"}"#, r#"{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}"#] {
+        assert !chat_error(429, body).retry && !plan_error(429, body).retry
+    }
+    assert chat_error(429, r#"{"error":{"message":"Quota exceeded for quota metric 'Requests' and limit 'Requests per minute'"}}"#).retry
+    assert chat_error(429, r#"{"error":{"message":"Rate limit reached for m on requests per day (RPD): Limit 200. Please try again in 7m12s. Visit https://platform.openai.com/account/billing to add a payment method."}}"#).retry
+    for status in [408u16, 429, 500, 502, 503, 504, 520, 524, 529] { assert passes(status, "") }
+    for status in [400u16, 401, 402, 403, 404, 422] { assert !passes(status, "server_error") }
+}
+
+test "pi: more ways to say that the conversation is too long" {
+    for (status, body) in [
+        (413u16, "Payload Too Large"), (413, r#"{"error":{"message":"failed to parse request","code":""}}"#),
+        (400, r#"{"type":"invalid_request_error","message":"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes (request_id: gw-1)"}"#),
+        (400, r#"{"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#), (0, "REQUEST_TOO_LARGE"),
+        (400, "`prompt too long; exceeded max context length by 100918 tokens`"), (400, r#"{"code":"1261","message":"Prompt too long"}"#), (400, r#"{"code":"1261","message":"Prompt exceeds max length"}"#),
+        (400, "The input (516368 tokens) is longer than the model's context length (262144 tokens)."),
+        (503, "litellm.ServiceUnavailableError: litellm.MidStreamFallbackError: OpenAIException - Requested token count exceeds the model's maximum context length of 131072 tokens."),
+        (400, "litellm.ContextWindowExceededError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call."),
+        (400, "Input length (265330) exceeds model's maximum context length (262144)."), (0, "Provider returned error: Input length 131393 exceeds the maximum allowed input length of 131040 tokens."),
+        (400, "Prompt has 256468 tokens, but the configured context size is 256000 tokens"), (400, "Prompt has 5,958,968 tokens, but the configured context size is 256,000 tokens"),
+    ] {
+        assert is_overflow(status, body)
+        assert !chat_error(status, body).retry
+    }
+    for (status, body) in [
+        (400u16, r#"{"message":"failed to parse request","code":""}"#), (429, "Too many requests"), (400, r#"{"message":"failed to parse request: invalid value 413"}"#), (500, "`model runner crashed unexpectedly`"),
+        (0, "Throttling error: Too many tokens, please wait before trying again."), (503, "The service is temporarily unavailable."), (400, ""),
+    ] { assert !is_overflow(status, body) }
+}
+
+test "pi: a chat reply that was broken off is a failure" {
+    assert ending([part(r#"{"content":"Done."}"#), finished("stop")])?.is_none()
+    assert ending([finished("stop")])?.is_none()
+    for why in ["error", "network_error"] { assert ending([part(r#"{"content":"So"}"#), finished(why)])? is .Some(ChatError { retry: true, .. }) }
+    assert ending([finished("content_filter")])? is .Some(ChatError { retry: false, overflow: false, .. })
+    // No room left to answer in, which some servers call the end of the answer.
+    let full = r#"{"choices":[],"usage":{"prompt_tokens":1048570,"completion_tokens":0}}"#
+    assert ending([finished("length"), full.clone()], 1048576)? is .Some(ChatError { overflow: true, .. })
+    assert ending([finished("length"), full.clone()], 0)?.is_none() && ending([finished("length"), full.clone()], 2000000)?.is_none()
+    assert ending([part(r#"{"content":"text"}"#), finished("length"), full.clone()], 1048576)?.is_none()
+}
+
+priv fn plan_call(n: str, args: str) -> str { "{\"type\":\"function_call\",\"id\":\"fc_$n\",\"call_id\":\"call_$n\",\"name\":\"bash\",\"arguments\":${quote(args)}}" }
+priv fn plan_added(item: str) -> str { "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":$item}" }
+priv fn plan_done(item: str) -> str { "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}" }
+priv fn plan_failed(e: str) -> str { "{\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"status\":\"failed\",\"error\":$e}}" }
+
+test "pi: a Responses reply is over only when the server says so" {
+    let completed = r#"{"type":"response.completed","response":{"id":"r","status":"completed","usage":{"input_tokens":20,"output_tokens":7,"total_tokens":27,"input_tokens_details":{"cached_tokens":2}}}}"#
+    let r = responses([plan_added(plan_call("a", "")), plan_done(plan_call("a", "{}")), plan_added(plan_call("b", "")), plan_done(plan_call("b", "{\"command\":\"echo b\"}")), completed.clone()])?
+    assert r.finish == "stop" && r.input == 20 && r.cached == 2 && r.output == 7
+    assert r.calls.len() == 2 && r.calls[1].id == "call_b" && r.calls[1].args.to_str()? == "{\"command\":\"echo b\"}"
+    // Nothing of it runs when a call never got its end.
+    let cut = plan_failure([plan_added(plan_call("a", "")), r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_a","delta":"{\"command\":\"rm -rf /tmp/build"}"#, completed])?
+    assert cut.retry && cut.message.contains("tool call")
+    assert responses([plan_added(plan_call("a", ""))])?.finish == ""
+    let short = responses([r#"{"type":"response.output_text.delta","delta":"half"}"#, r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":30,"output_tokens":12,"input_tokens_details":{"cached_tokens":5}}}}"#])?
+    assert short.finish == "length" && short.input == 30 && short.output == 12 && short.items.len() == 1
+    for (why, word) in [("content_filter", "content filter"), ("max_time_limit", "max_time_limit")] {
+        let e = plan_failure(["{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"$why\"}}}"])?
+        assert e.message.contains(word) && !e.retry
+    }
+}
+
+test "pi: a Responses failure tells the server's reason" {
+    let boom = plan_failure([plan_failed(r#"{"code":"server_error","message":"boom"}"#)])?
+    assert boom.message.contains("boom") && boom.retry
+    let limit = plan_failure([plan_failed(r#"{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}"#)])?
+    assert limit.message.contains(USAGE_URL) && limit.message.contains("Usage limit reached.") && !limit.retry
+    assert plan_failure([plan_failed("null")])?.message.len() > 0
+    assert plan_failure([r#"{"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}"#])?.overflow
+    assert plan_failure([r#"{"type":"error","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}"#])?.retry
+}
+
+test "pi: text and arguments come in every form servers use" {
+    let r = chunks([part(r#"{"role":"assistant","content":""}"#), part(r#"{"content":[{"type":"thinking","thinking":[]},{"type":"text","text":"He"}]}"#), part(r#"{"content":"llo"}"#), part(r#"{"content":[]}"#), part("null"), r#"{"choices":[]}"#, r#"{"choices":null}"#, "{}", finished("stop")])?
+    assert r.text.to_str()? == "Hello"
+    assert chunks([part(r#"{"content":null,"refusal":"I can't."}"#)])?.text.to_str()? == "I can't."
+    let whole = chunks([part(r#"{"tool_calls":[{"index":null,"id":"a","function":{"name":"read","arguments":{"path":"x"}}}]}"#)])?
+    assert whole.calls.len() == 1 && whole.calls[0].args.to_str()? == "{\"path\":\"x\"}"
+    for usage in [r#"{"prompt_tokens":null,"completion_tokens":2}"#, r#"{"prompt_tokens":"7","completion_tokens":2}"#, r#"{"completion_tokens":2,"prompt_tokens_details":null}"#] { assert chunks(["{\"choices\":[],\"usage\":$usage}"])?.output == 2 }
+}
+
+test "pi: arguments grow piece by piece, wherever they are cut" {
+    let args = "{\"path\":\"src/é😀.ts\",\"content\":\"a\\n\\\"b\\\"\\u00e9\"}"
+    for size in 1..30 {
+        let raw: Vec<str> = [part(r#"{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":""}}]}"#)]
+        let at: u64 = 0
+        while at < args.len() {
+            let end = std.num.min(at + size, args.len())
+            while !args.is_char_boundary(end) { end += 1 }
+            raw.push(part("{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":${quote(args[at..end].clone())}}}]}"))
+            at = end
+        }
+        let r = chunks(raw)?
+        assert r.calls.len() == 1 && r.calls[0].name == "write" && r.calls[0].args.to_str()? == args
+    }
+}
+
+test "pi: calls stay apart when they come mixed, and gaps between them are no calls" {
+    let r = chunks([
+        part(r#"{"tool_calls":[{"index":1,"id":"a","function":{"name":"read","arguments":"{\"path\""}}]}"#), part(r#"{"tool_calls":[{"index":3,"id":"b","function":{"name":"bash","arguments":"{\"command\""}}]}"#),
+        part(r#"{"tool_calls":[{"index":1,"function":{"arguments":":\"x\"}"}},{"index":3,"function":{"arguments":":\"ls\"}"}}]}"#), finished("tool_calls"),
+    ])?
+    r.check_end(0)?
+    assert r.calls.len() == 2 && r.calls[0].args.to_str()? == "{\"path\":\"x\"}" && r.calls[1].args.to_str()? == "{\"command\":\"ls\"}"
+}
+
+test "pi: broken arguments cannot spoil the conversation" {
+    for args in ["{\"path\":", "not json", "[1]", "\"text\"", "null", "", "{} {}"] {
+        let r = chunks([part("{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"read\",\"arguments\":${quote(args)}}}]}")])?
+        let sent = std.json.Value.parse(reply_message(r).to_str()?)?.get("tool_calls")?.at(0)?.get("function")?.get("arguments")?.as_str() ?? ""
+        assert sent == "{}"
+    }
+    let good = chunks([part(r#"{"tool_calls":[{"index":0,"id":"c","function":{"name":"read","arguments":" {\"path\": \"x\"} "}}]}"#)])?
+    assert reply_message(good).to_str()?.contains(r#""arguments":" {\"path\": \"x\"} ""#)
+}
+
+test "pi: half an emoji does not break a request" {
+    // As a tool or a server can cut one in the middle.
+    let r = chunks([part(r#"{"content":"cut \ud83d here"}"#), part(r#"{"content":" whole \ud83d\ude48"}"#)])?
+    let back = std.json.Value.parse(reply_message(r).to_str()?)?.get("content")?.as_str() ?? ""
+    assert back.starts_with("cut ") && back.ends_with("whole 🙈")
+    let out = tool_message("c", std.text.from_utf8_lossy([0x61, 0xed, 0xa0, 0xbd, 0x62]))
+    assert (std.json.Value.parse(out.to_str()?)?.get("content")?.as_str() ?? "").starts_with("a")
+}
+
+/// The events in `text` when it comes in pieces of `size` bytes.
+priv fn sse_events(text: str, size: u64) -> Vec<str> fails { http.BadReply } {
+    let parser = http.SseParser.new()
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + size, text.len())
+        while !text.is_char_boundary(end) { end += 1 }
+        let piece = text[at..end].clone()
+        let from: u64 = 0
+        while parser.step(piece, mut from)? is .Some(ev) { out.push(ev.data.clone()) }
+        at = end
+    }
+    out
+}
+
+test "pi: a stream gives the same events however it is cut, with every line end" {
+    let lines: Vec<str> = [": keepalive", "event: delta", r#"data: {"a":"#, "data:  \"é\"}", "", "", "event:", "", "data: x", "", ""]
+    for between in ["\n", "\r\n", "\r"] {
+        let text = std.text.join(lines, between)
+        for size in 1..text.len() + 1 { assert sse_events(text, size)? == ["{\"a\":\n \"é\"}", "x"] }
+    }
+}

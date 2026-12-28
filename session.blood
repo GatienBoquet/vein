@@ -116,21 +116,29 @@ pub fn Session.rename(mut s: Session, name: str) needs { std.sys.Fs, std.sys.Clo
     s.name = short
 }
 
-/// The newest session in `dir`, with its messages put back into `h`.
+/// The session in `dir` that was used last, with its messages put back into `h`. One where nothing
+/// was said is passed over, and so is a file that is something else.
 pub fn Session.latest(dir: str, mut h: History) -> Option<Session> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let files = session_files(dir)
-    if files.len() == 0 { return .None }
-    .Some(Session.open(std.path.join(dir, files[0]), mut h)?)
+    for name in session_files(dir) {
+        let past = History.new()
+        let s = Session.open(std.path.join(dir, name), mut past)?
+        if s.count == 0 { continue }
+        h = move past
+        return .Some(move s)
+    }
+    .None
 }
 
-/// Session file names, newest first: they start with the time they were made.
+/// Session file names, those used last first. They start with the time they were made.
 priv fn session_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let names: Vec<str> = []
+    let names: Vec<(i64, str)> = []
     for e in std.sys.Fs.list(dir) ?? [] {
-        if e.name.ends_with(".jsonl") { names.push(e.name.clone()) }
+        if !e.name.ends_with(".jsonl") { continue }
+        let used = try { std.sys.Fs.stat(std.path.join(dir, e.name))?.modified.ns } catch { _ => 0 }
+        names.push((used, e.name.clone()))
     }
-    names.sort_by { a, b => b.cmp(a) }
-    names
+    names.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+    names.map { n => n.1.clone() }
 }
 
 pub struct Past { pub path: str, pub when: str, pub title: str }
@@ -399,7 +407,8 @@ pub fn Session.open(path: str, mut h: History) -> Session needs { std.sys.Fs } f
     let cut_short = each_line(path) { line =>
         try { s.take_line(line, mut held, mut h)? } catch { std.json.Bad { .. } => {} }
     }?
-    if cut_short { append(s.path, b"\n")? }
+    // The next entry starts a line of its own. Until there is one, the file stays as it was found.
+    s.torn = cut_short
     s
 }
 
