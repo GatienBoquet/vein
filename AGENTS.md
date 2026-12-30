@@ -1,3 +1,27 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+# Working on Vein
+
+Vein is a Blood package (`package.blood` and `.blood` files); the JavaScript engine for scripts is the package in `script/`. Run `blood guide` for the syntax and its laws, `blood guide std` for the signatures of the standard library, and `blood guide list` for all topics. After a fresh clone, run `blood pkg fetch` once.
+
+## Before you open or change a pull request
+
+Run this, and go on only when it ends with `Ready.`:
+
+```sh
+tools/ready.sh
+```
+
+It lints, runs every test, builds the program and tries it against a scripted model. **GitHub does not run the tests.** Its checks take less than a minute and only cover `tools/check.sh`, because everything is expected to have passed here first.
+
+While you work, these are quicker:
+
+```sh
+tools/check.sh              # types and rules, seconds
+blood test -k "some words"  # tests by name
+python3 e2e/run.py steer_enter 'mcp_*'    # the program, by name or pattern; build it first
+```
+
+## Rules
+
+- Fix what a check says. Don't silence it, don't leave it for later, and don't merge over a red one.
+- A bug gets a test that fails without the fix.
+- What a user can notice belongs in `docs/MANUAL.md`, in plain words.
