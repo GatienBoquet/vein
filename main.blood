@@ -202,6 +202,7 @@ priv fn context_files(config: str, cwd: str) -> str needs { std.sys.Fs, std.sys.
         dirs.push(up.clone())
         at = up
     }
+    dirs.retain({ d => d != config })
     dirs.push(config.clone())
     dirs.reverse()
     let out = ""

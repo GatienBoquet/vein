@@ -164,7 +164,7 @@ All of this is a check on the agent, not a sandbox: a command you allow has all 
 They are in `~/.vein`, or the folder in `VEIN_DIR`.
 
 - `settings.json`: `model`, `base_url`, `chatgpt`, `thinking`, `window` (tokens the model takes, when the server doesn't say), `auto_compact`, `web_search`, `codemode`, `agents`, `agent_model`, `trust_extensions`, `permission` (`ask`, `review` or `auto`) and `reviewer`. Options come first, then the environment, then this file.
-- `AGENTS.md`, or else `CLAUDE.md`: instructions for every project. Those of the project and the folders above it are read too, without asking; `--no-context-files` leaves all of them out.
+- `AGENTS.md`, or else `CLAUDE.md`: instructions for every project. When you work inside the configuration folder, Vein includes those instructions only once. Those of the project and the folders above it are read too, without asking; `--no-context-files` leaves all of them out.
 - `skills/NAME/SKILL.md`: skills in the [Agent Skills](https://agentskills.io) format, also read from `~/.agents/skills`. The model reads one when it needs it, or you call it with `/skill:NAME`.
 - `prompts/NAME.md`: prompt templates, called with `/NAME arguments`. `$1`, `$2` and `$@` stand for the arguments.
 - `extensions/NAME.js`: extensions, and `NAME.json` beside one that keeps values.
