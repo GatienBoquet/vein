@@ -139,7 +139,8 @@ priv fn scan_file(path: str, first: u64) -> FileScan needs { std.sys.Fs } fails 
     try {
         let fd = std.sys.Fs.open(path, .ReadNonBlock)?
         defer std.sys.Fs.close_quiet(move fd)
-        check_plain(std.sys.Fs.stat_fd(fd)?, path, MAX_READ)?
+        let info = std.sys.Fs.stat_fd(fd)?
+        check_plain(info, path, MAX_READ)?
         let scan = FileScan { part: std.bytes.Bytes.new() }
         let piece = std.bytes.Bytes.new()
         let at: u64 = 0
@@ -147,7 +148,8 @@ priv fn scan_file(path: str, first: u64) -> FileScan needs { std.sys.Fs } fails 
         let ended = true
         while std.sys.Fs.read_at(fd, at, SCAN_CHUNK, mut piece)? > 0 {
             if at == 0 && image_kind(piece.view_of()).is_some() {
-                scan.picture = .Some(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_fd(fd, MAX_READ)?))
+                if info.len > MAX_PICTURE { fail too_big(path) }
+                scan.picture = .Some(std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_fd(fd, MAX_PICTURE)?))
                 break
             }
             at += piece.len()
