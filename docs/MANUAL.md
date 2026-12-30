@@ -63,7 +63,7 @@ return files.filter(f => f.text.includes("oldName")).map(f => f.path);
 
 ## Subagents
 
-For a search whose reading would fill the conversation, or for parts of a job that don't depend on each other, the model can start subagents: copies of itself with the same tools and an empty conversation. Up to eight work at the same time, and only their final reports come back.
+For a search whose reading would fill the conversation, or for parts of a job that don't depend on each other, the model can start subagents: copies of itself with the same tools and an empty conversation. Up to eight work at the same time, and only their final reports come back. Reports longer than 2,000 lines or 50 KiB include a note showing how much was kept.
 
 - Each has a line with what it does right now, its calls and the tokens it took that were not in the cache. Ctrl-O shows its task, every call and its report. Esc stops all of them.
 - Their calls ask like any other, one question at a time, or go to the reviewer, who is told what you asked for and not what the agent told the subagent.

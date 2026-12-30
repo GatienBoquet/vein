@@ -184,6 +184,11 @@ priv fn talk(n: u64, mut s: Session) -> History needs { std.sys.Fs, std.sys.Cloc
     h
 }
 
+test "a long single-line subagent report retains useful text" {
+    let out = report_of(script.Answer.Text("x".repeat(MAX_BYTES + 1)))
+    assert out.text.starts_with("xxx") && out.text.contains("[First")
+}
+
 test "messages sent meanwhile join after the results and after an answer" {
     provide { Loopback } {
         let c = Case { script: [says("", ["/a", "/b"], 10), says("fine", [], 20), says("done", [], 30)], sent: [["also this", "and that"], ["one more"]] }
