@@ -128,7 +128,7 @@ vein.on("done", async ({ text }) => {});
 | Ctrl-O | long output, prompts and summaries in full |
 | Page Up, Page Down, wheel | scroll |
 
-Windows Terminal keeps Alt-Enter and Ctrl-V for itself, hence Ctrl-Q and Alt-V. Drag over text with the mouse to copy it; at the top or bottom edge the view moves on. Shift gives the mouse back to the terminal. The path of a picture (PNG, JPEG, GIF or WebP), pasted or dropped, attaches the picture.
+Windows Terminal keeps Alt-Enter and Ctrl-V for itself, hence Ctrl-Q and Alt-V. Drag over text with the mouse to copy it; at the top or bottom edge the view moves on. Shift gives the mouse back to the terminal. The path of a picture (PNG, JPEG, GIF or WebP), pasted or dropped, attaches the picture. On Linux, when the clipboard offers a list of file URLs, Vein picks the first picture path and skips comments and other file types.
 
 `!command` runs a command and shows it to the model; `!!command` keeps it from the model.
 

@@ -82,6 +82,13 @@ test "Windows paths become paths under /mnt" {
     assert one(r"\\server\share\a.png") == "0 paths"
 }
 
+test "a URI list can contain comments and other files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.png", png())?
+        assert copied_file("# files\r\nfile:///b.txt\r\nfile:///a.png\r\n")?.is_some()
+    }
+}
+
 test "several paths, on one line or many" {
     assert dropped_paths("/a.png '/b c.png' /d.gif") == ["/a.png", "/b c.png", "/d.gif"]
     assert dropped_paths("C:\\a.png \"C:\\b c.png\"") == ["/mnt/c/a.png", "/mnt/c/b c.png"]

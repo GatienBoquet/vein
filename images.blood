@@ -188,10 +188,12 @@ priv fn from_linux(program: str, list: Vec<str>, get: Vec<str>) -> Option<Image>
 
 /// The first picture among files copied in a file manager.
 priv fn copied_file(list: str) -> Option<Image> needs { std.sys.Fs } fails { ChatError } {
-    match dropped_paths(list).get_cloned(0) {
-        .Some(path) => .Some(load_image(path)?)
-        .None => .None
+    for line in list.lines() {
+        let uri = line.trim()
+        if uri.starts_with("#") { continue }
+        if picture_path(uri) is .Some(path) { return .Some(load_image(path)?) }
     }
+    .None
 }
 
 /// A file copied in Finder also puts its icon there, so files are looked at first.
