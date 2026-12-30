@@ -153,6 +153,17 @@ test "the script for PowerShell survives a Windows command line" {
     assert std.text.is_ascii(POWERSHELL)
 }
 
+test "a failed clipboard conversion leaves other formats available" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = "case \"$5\" in TARGETS) echo image/png; echo image/gif;; image/gif) printf GIF89a;; *) exit 1;; esac"
+        let host = with_programs(dir.path(), [("xclip", script)])?
+        host.x11 = true
+        assert fake_clip(host).starts_with("clipboard image/gif ")
+    }
+}
+
 test "wl-paste and xclip" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("clip")?
