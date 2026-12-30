@@ -1,5 +1,12 @@
 namespace vein
 
+test "a custom session filename can cross the date boundary" {
+    provide { std.sys.Clock.Fixed } {
+        let name = "123456789é-long-name.jsonl"
+        assert started(name) == name
+    }
+}
+
 test "a session comes back the way it was saved" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let dir = session_dir("/cfg", "/home/me")
