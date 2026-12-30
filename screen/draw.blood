@@ -71,13 +71,13 @@ priv fn Ink.style(i: Ink, th: tui.Theme) -> tui.Style {
     st
 }
 
-priv fn Back.color(b: Back, th: tui.Theme) -> tui.Color {
+priv fn Back.color(b: Back, th: tui.Theme) -> ui.tokens.PackedColor {
     match b {
-        .None => tui.Color {}
+        .None => ui.tokens.PackedColor.default()
         .User => th.raised
         .Code => th.sunken
-        .Added => tui.Color.tint(th.base, th.ok.foreground, 34)
-        .Removed => tui.Color.tint(th.base, th.danger.foreground, 34)
+        .Added => ui.tokens.PackedColor.tint(th.base, th.ok.foreground, 34)
+        .Removed => ui.tokens.PackedColor.tint(th.base, th.danger.foreground, 34)
     }
 }
 
@@ -92,7 +92,7 @@ priv fn marked_row(mut v: tui.View<Msg>, line: Line, mark: Option<(u64, u64)>, t
                 .None => for s in line.segs { v.span(if terminal.has_term_hazard(s.text) { clean(s.text) } else { s.text }, s.ink.style(th)) }
                 .Some((lo, hi)) => for (s, on) in line.parted(lo, hi) {
                     let style = s.ink.style(th)
-                    if on { style.background = tui.Color.tint(th.base, th.link.foreground, 90) }
+                    if on { style.background = ui.tokens.PackedColor.tint(th.base, th.link.foreground, 90) }
                     v.span(if terminal.has_term_hazard(s.text) { clean(s.text) } else { s.text }, style)
                 }
             }

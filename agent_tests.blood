@@ -2,7 +2,7 @@
 namespace vein
 
 /// Everything real but the files.
-priv bundle Loopback = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, http.tls.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live }
+priv bundle Loopback = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, tls.Unaudited, http.tls.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live }
 
 /// One scripted reply for the chat API: text, and calls to `read` with these paths.
 priv fn says(text: str, reads: Vec<str>, tokens: u64) -> str {

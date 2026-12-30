@@ -1,7 +1,7 @@
 /// Keeping connections, against a small server that closes them in every awkward way.
 namespace vein
 
-priv bundle Wired = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, http.tls.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live }
+priv bundle Wired = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Dns.Live, http.DnsLookup, tls.Unaudited, http.tls.Live, std.sys.TlsRoots.Empty, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live }
 
 const SAYS_OK: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 

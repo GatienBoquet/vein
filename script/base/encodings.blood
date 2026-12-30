@@ -1,5 +1,5 @@
 /// The names of the encodings `TextDecoder` knows here: the Unicode ones.
-namespace html
+namespace base
 
 pub fn encoding_name(label: str) -> Option<str> {
     match std.text.ascii_lower_str(label.trim()) {

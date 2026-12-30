@@ -222,7 +222,7 @@ priv fn context_files(config: str, cwd: str) -> str needs { std.sys.Fs, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, std.tasks.PoolTasks, std.os.Libc, DeadPeer.Live, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         try {
             let args = parse_args(std.os.args())?
             if args.version {

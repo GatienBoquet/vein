@@ -8,7 +8,7 @@ import json
 import subprocess
 import sys
 
-OURS = ("vein.", "script.", "js.", "base.", "web.", "html.", "unorm.")
+OURS = ("vein.", "script.", "js.", "base.", "web.", "unorm.")
 
 found = {}
 for target in [], ["script"]:

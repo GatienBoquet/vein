@@ -1,7 +1,7 @@
 /// The hub against real servers: the badly behaved ones in `tests/`, which need `node`.
 namespace vein
 
-priv bundle Live = { std.sys.Host, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks }
+priv bundle Live = { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, std.tasks.PoolTasks }
 
 /// One started server per mode in `modes`, each named after its mode.
 priv fn modes(names: Vec<str>) -> McpConfig needs { std.sys.Env } {
