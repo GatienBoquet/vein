@@ -192,10 +192,11 @@ priv fn tool_write(path: str, content: str) -> ToolOut needs { std.sys.Fs } {
     try {
         let dir = std.path.parent(path) ?? ""
         if dir.len() > 0 && !std.sys.Fs.exists(dir)? { std.sys.Fs.make_dir_all(dir)? }
-        save_text(path, content, .None)?
+        save_text(path, content)?
         ToolOut { text: "Wrote ${content.len()} bytes to $path." }
     } catch {
-        std.sys.IoError { kind, path } => failed(io_message(std.sys.IoError { kind, path }))
+        // Not all of them say which file it was.
+        std.sys.IoError { kind, .. } => failed(io_message(std.sys.IoError { kind, path: path.clone() }))
         ChatError { message, .. } => failed(message)
     }
 }
@@ -206,10 +207,11 @@ const MAX_EDIT: u64 = 33554432
 priv fn tool_edit(path: str, edits: Vec<Edit>) -> ToolOut needs { std.sys.Fs } {
     try {
         let old = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(read_plain(path, MAX_EDIT)?))?
-        save_text(path, apply_edits(old, edits)?, .Some(old))?
+        save_text(path, apply_edits(old, edits)?)?
         ToolOut { text: "Made ${edits.len()} replacement(s) in $path." }
     } catch {
-        std.sys.IoError { kind, path } => failed(io_message(std.sys.IoError { kind, path }))
+        // Not all of them say which file it was.
+        std.sys.IoError { kind, .. } => failed(io_message(std.sys.IoError { kind, path: path.clone() }))
         ChatError { message, .. } => failed(message)
         std.Malformed { .. } => failed("$path is not UTF-8 text.")
         EditError.NoEdits => failed(EditError.NoEdits.message(path))
@@ -274,7 +276,7 @@ priv fn after_code(text: str, i: u64) -> u64 {
     if kind >= 0x30 && kind < 0x7f { at } else { i }
 }
 
-priv fn tool_bash(command: str, timeout: Option<f64>) -> ToolOut needs { std.sys.Process, std.sys.Clock } {
+priv fn tool_bash(command: str, timeout: Option<f64>) -> ToolOut needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match move try run_bash(command, timeout) {
         .Ok(out) => finish_bash(out)
         .Err(e) => failed(e.message)
@@ -286,15 +288,17 @@ const AFTERWORDS: u64 = 1000000000
 
 /// Runs a command in a session of its own: it can't read the user's keys, and stopping it stops
 /// everything it started. What it wrote until then is kept, as that is what the model needs to
-/// see. A process it left in the background goes on.
+/// see. A process it left in the background goes on, and may go on writing.
 /// The failure says why there was none, with what it printed until then.
-pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { std.sys.Process, std.sys.Clock } fails { ChatError } {
+pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ChatError } {
     let secs = timeout ?? 0.0
     if timeout.is_some() && (!(secs > 0.0) || secs > 2147483.0) { fail ChatError { message: "timeout must be between 0 and 2147483 seconds." } }
     let cmd = std.sys.command("bash")
     cmd.args = ["-c", command.clone()]
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
     let child = try { std.sys.spawn_io(cmd, options)? } catch { e => { fail ChatError { message: io_message(e) } } }
+    // Only while it runs can the system say which pipe it writes to.
+    let pipe = std.sys.Fs.read_link("/proc/${child.pid()}/fd/1") ?? ""
     let start = std.sys.Clock.now()
     let out = std.bytes.Bytes.new()
     let open = true
@@ -338,6 +342,7 @@ pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { st
         std.sys.IoChild.abort(move child)
         fail ChatError { message: "${keep_tail(text, MAX_LINES, MAX_BYTES).text.trim_end()}\n\n[$why]" }
     }
+    if open { drain_on(pipe) }
     let left = std.sys.IoChild.detach(move child)
     match move left {
         .Ok(_) => {}
@@ -347,6 +352,34 @@ pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { st
         }
     }
     std.sys.Output { status: exit, stdout: text, stderr: "" }
+}
+
+/// How long the program that takes over a pipe may need to start, in nanoseconds.
+const TAKE_OVER: u64 = 2000000000
+
+/// Leaves the reading end of `pipe` to a program that throws away what comes. A server left in the background
+/// writes a line for each request; without a reader the first would end it, and Vein itself may be gone by then. The program ends with
+/// the last process that can write.
+priv fn drain_on(pipe: str) needs { std.sys.Fs, std.sys.Process } {
+    if !pipe.starts_with("pipe:") { return }
+    for e in std.sys.Fs.list("/proc/self/fd") ?? [] {
+        if (std.sys.Fs.read_link("/proc/self/fd/${e.name}") ?? "") != pipe { continue }
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", "exec 3<\"$$1\" && echo && exec cat <&3 >/dev/null", "sh", "/proc/${std.sys.Process.pid()}/fd/${e.name}"]
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+        let Option.Some(child) = (try std.sys.spawn_io(cmd, options)).ok() else { return }
+        // It says when it has the pipe; until then Vein must not let go.
+        let said = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut said, TAKE_OVER) ?? 0
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                std.sys.IoChild.abort(move child)
+            }
+        }
+        return
+    }
 }
 
 priv fn finish_bash(out: std.sys.Output) -> ToolOut {

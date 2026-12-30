@@ -171,7 +171,7 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { Usage } {
                         if v != "default" && !is_level(v) { fail Usage { message: "--thinking is default, off, minimal, low, medium, high, xhigh or max" } }
                         a.thinking = .Some(if v == "default" { "" } else { v })
                     }
-                    "--window" => { a.window = std.num.parse_u64(v) ?? fail Usage { message: "--window needs a number" } }
+                    "--window" => { a.window = std.num.min(std.num.parse_u64(v) ?? fail Usage { message: "--window needs a number" }, MOST_TOKENS) }
                     "--max-tokens" => { a.max_tokens = std.num.parse_u64(v) ?? fail Usage { message: "--max-tokens needs a number" } }
                     _ => { a.max_turns = std.num.parse_u64(v) ?? fail Usage { message: "--max-turns needs a number" } }
                 }
@@ -327,7 +327,7 @@ priv fn run(args: Args)
     let history = History.new()
     // The two APIs keep different messages, so their sessions are kept apart.
     let dir = session_dir(if chatgpt { std.path.join(config, "chatgpt") } else if openai { std.path.join(config, "openai") } else { config }, cwd)
-    let old: Option<Session> = if args.go_on && args.save { Session.latest(dir, mut history)? } else { .None }
+    let old: Option<Session> = if args.go_on && args.save { Session.latest(dir, cwd, mut history)? } else { .None }
     let resumed = old.is_some()
     let session = if !args.save { Session.none() } else { old ?? Session.create(dir, cwd)? }
     if args.name.len() > 0 { session.rename(args.name)? }
@@ -372,8 +372,6 @@ priv fn run(args: Args)
     let servers = if args.mcp { load_mcp(config, project.root, project.trusted, std.sys.Env.vars()) } else { McpConfig { servers: [], problems: [] } }
     for p in servers.problems { complain(p) }
     servers.problems.clear()
-    // At a line-by-line chat Ctrl-C mostly comes while Vein waits for a line, and then it should end at once.
-    if live && servers.servers.len() == 0 { return converse(mut agent, first, library, mode, guard)? }
     converse_watched(move agent, first, library, mode, servers, guard)?
 }
 
@@ -387,8 +385,8 @@ priv fn Guard.word(g: Guard, name: str, args: str, doubt: Option<str>) -> Word n
     }
 }
 
-/// Answers `first`, or in a chat line by line whatever comes in after it.
-priv fn converse(mut agent: Agent, move first: Input, library: Library, mode: Output, guard: Guard)
+/// Answers `first`, or in a chat line by line whatever comes in after it. `idle` says whether it waits for a line.
+priv fn converse(mut agent: Agent, move first: Input, library: Library, mode: Output, guard: Guard, idle: std.sync.Atomic<bool>)
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
     fails { ChatError, std.sys.IoError } {
     if !(mode is .Live) {
@@ -405,7 +403,9 @@ priv fn converse(mut agent: Agent, move first: Input, library: Library, mode: Ou
     let given = first.clone()
     loop {
         std.sys.Stdio.write_out("\n> ")?
+        idle.store(true, .SeqCst)
         let line = read_line()?
+        idle.store(false, .SeqCst)
         if line.len() == 0 { return }
         line = line.trim().clone()
         if line.len() == 0 { continue }
@@ -435,7 +435,7 @@ priv fn converse(mut agent: Agent, move first: Input, library: Library, mode: Ou
 /// case the signal that says so could not be sent.
 priv const WATCH_NS: u64 = 500000000
 
-/// Like `converse`, with MCP servers. It runs in a task, so that Ctrl-C can still stop them and the
+/// Connects the MCP servers and runs `converse` in a task, so that Ctrl-C can still stop them and the
 /// command under way: they have a session of their own and would go on without Vein.
 priv fn converse_watched(move a: Agent, first: Input, library: Library, mode: Output, servers: McpConfig, guard: Guard)
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc }
@@ -448,9 +448,10 @@ priv fn converse_watched(move a: Agent, first: Input, library: Library, mode: Ou
     let hubs = std.sync.Channel.unbounded<Hub>()
     defer std.sync.Channel.release(hubs)
     let over = std.sync.Atomic.new(false)
+    let idle = std.sync.Atomic.new(false)
     let error = scope {
         let job = fork {
-            let wrong = connected(agent, first, library, mode, servers, guard, hubs)
+            let wrong = connected(agent, first, library, mode, servers, guard, hubs, idle)
             over.store(true, .SeqCst)
             // The watcher sleeps until a signal comes, so it gets one. All threads leave it to the
             // watcher, so it ends nothing.
@@ -465,10 +466,12 @@ priv fn converse_watched(move a: Agent, first: Input, library: Library, mode: Ou
         }
         if stopped {
             std.tasks.Task.cancel(move job)
-            // The task may be waiting for a line that never comes, so it gets a moment, not forever.
+            // What is under way gets a moment to end, not forever.
             let until = std.sys.Clock.now() + 2000000000
             while !over.load(.SeqCst) && std.sys.Clock.now() < until {
                 if hubs.try_recv().ok() is .Some(hub) { hub.close() }
+                // A task that waits for a line has nothing under way, and the line may never come.
+                if idle.load(.SeqCst) { break }
                 let _ = std.sys.Signals.wait(watcher, .Some(20000000)) ?? .None
             }
             std.os.exit(130)
@@ -481,7 +484,7 @@ priv fn converse_watched(move a: Agent, first: Input, library: Library, mode: Ou
 }
 
 /// The task of it: connects, talks, and closes. The answer is what went wrong, or nothing.
-priv fn connected(agent: std.sync.Mutex<Agent>, first: Input, library: Library, mode: Output, servers: McpConfig, guard: Guard, hubs: std.sync.Channel<Hub>) -> str
+priv fn connected(agent: std.sync.Mutex<Agent>, first: Input, library: Library, mode: Output, servers: McpConfig, guard: Guard, hubs: std.sync.Channel<Hub>, idle: std.sync.Atomic<bool>) -> str
     needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let hub = Hub.open(servers, MCP_OPEN_SECS)
     defer hub.close()
@@ -490,7 +493,7 @@ priv fn connected(agent: std.sync.Mutex<Agent>, first: Input, library: Library, 
     agent.with { mut a =>
         a.hub = hub.clone()
         try {
-            converse(mut a, first.clone(), library, mode, guard)?
+            converse(mut a, first.clone(), library, mode, guard, idle)?
             ""
         } catch {
             ChatError { message, .. } => message

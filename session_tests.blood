@@ -7,7 +7,7 @@ test "a session comes back the way it was saved" {
         s.save(text_message("user", "hi").view_of())?
         s.save(text_message("user", "x\ny").view_of())?
         let h = History.new()
-        assert Session.latest(dir, mut h)? is .Some(_)
+        assert Session.latest(dir, "/home/me", mut h)? is .Some(_)
         let want = History.new()
         want.add(text_message("user", "hi").view_of())
         want.add(text_message("user", "x\ny").view_of())
@@ -23,11 +23,11 @@ test "calls without results are left out when a session comes back" {
         r.calls.push(ToolCall { id: "c", name: "bash", args: std.bytes.Bytes.new() })
         s.save(reply_message(r).view_of())?
         let h = History.new()
-        let _ = Session.latest("/s", mut h)?
+        let _ = Session.latest("/s", "/", mut h)?
         assert h.wire.to_str()? == text_message("user", "hi").to_str()?
         s.save(tool_message("c", "ok").view_of())?
         let full = History.new()
-        let _ = Session.latest("/s", mut full)?
+        let _ = Session.latest("/s", "/", mut full)?
         assert full.wire.to_str()?.contains("tool_calls")
     }
 }
@@ -124,24 +124,24 @@ test "messages with pictures are told in both forms, a tool's pictures not at al
         s.save(b"{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"look\"},{\"type\":\"input_image\",\"image_url\":\"data:x\"},{\"type\":\"input_image\",\"image_url\":\"data:x\"}]}")?
         s.save(std.bytes.of_str(r#"{"role":"user","content":[{"type":"text","text":"NOTE"},{"type":"image_url","image_url":{"url":"data:x"}}]}"#.replace("NOTE", TOOL_PICTURES)))?
         assert told(s.path) == "U1:|U1:see|U2:look|"
-        assert past_sessions("/s", 5)[0].title == "[Picture]"
+        assert past_sessions("/s", "/", 5)[0].title == "[Picture]"
     }
 }
 
 test "a name stands in for the first prompt" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let s = Session.create("/s", "/")?
-        assert past_sessions("/s", 5).len() == 0
+        assert past_sessions("/s", "/", 5).len() == 0
         s.save(text_message("user", "fix the\nparser").view_of())?
-        assert past_sessions("/s", 5)[0].title == "fix the parser"
+        assert past_sessions("/s", "/", 5)[0].title == "fix the parser"
         s.rename(" Parser \"work\" ")?
-        assert s.name == "Parser \"work\"" && past_sessions("/s", 5)[0].title == s.name
+        assert s.name == "Parser \"work\"" && past_sessions("/s", "/", 5)[0].title == s.name
         s.save(text_message("user", "on").view_of())?
         let h = History.new()
         let again = Session.open(s.path, mut h)?
         assert again.name == s.name && h.len() == 2 && again.next_id() == s.next_id()
         again.rename("")?
-        assert past_sessions("/s", 5)[0].title == "fix the parser"
+        assert past_sessions("/s", "/", 5)[0].title == "fix the parser"
     }
 }
 
@@ -149,7 +149,7 @@ test "a session that starts with a command is titled by it, and dated in local t
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let s = Session.create("/s", "/")?
         s.save(text_message("user", "I ran this command myself:\n\nls\n\nIt printed:\n\nx").view_of())?
-        let past = past_sessions("/s", 5)
+        let past = past_sessions("/s", "/", 5)
         assert past[0].title == "!ls" && past[0].when.len() == 16 && past[0].when.byte(10) == ' '
     }
 }

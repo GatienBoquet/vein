@@ -4,7 +4,7 @@ test "commands that only look need no review" {
     for c in ["ls -la", "cat a.txt | head -20", "cd src && grep -rn 'a|b;c' .", "ls; pwd", "wc -l *.ts"] { assert only_looks(c) }
     for c in [
         "", "rm x", "ls > x", "ls $(rm x)", "cat `x`", "ls & rm x", "ls &", "echo a\nrm x", "find . -delete", "cat 'a", "ls || rm x"
-        "A=b ls", "cat .env", "cat ~/x", "cat /home/a/.ssh/id", "grep token config", "cat \"$$HOME/x\"", "ls && sh x", "lsx", "sed -i s/a/b/ x"
+        "A=b ls", "cat .env", "cat .en*", "cat .e'n'v", "cat *", "ls | head *", "grep KEY *.json", "cat ~/x", "cat /home/a/.ssh/id", "grep token config", "cat \"$$HOME/x\"", "ls && sh x", "lsx", "sed -i s/a/b/ x"
     ] { assert !only_looks(c) }
 }
 

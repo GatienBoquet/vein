@@ -1,0 +1,81 @@
+/// What must not be lost, leaked or stopped, whatever goes wrong around it.
+namespace vein
+
+/// A disk that takes nothing past `room` bytes of a file.
+priv layer SmallDisk(room: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at + bytes.len() > room { fail std.sys.IoError { path: "", kind: .Invalid } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv fn saves(text: str) -> bool needs { std.sys.Fs } {
+    try { save_text("a.txt", text)?; true } catch {
+        std.sys.IoError { .. } => false
+        ChatError { .. } => false
+    }
+}
+
+test "a write that does not fit leaves the file as it was" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "precious")?
+        provide { SmallDisk(10) } {
+            assert !saves("far more than the disk can take")
+            assert std.sys.Fs.read_text("a.txt")? == "precious"
+            save_text("a.txt", "0123456789")?
+            assert std.sys.Fs.read_text("a.txt")? == "0123456789"
+            save_text("a.txt", "short")?
+            assert std.sys.Fs.read_text("a.txt")? == "short"
+            save_text("a.txt", "")?
+            assert std.sys.Fs.read_text("a.txt")? == ""
+        }
+    }
+}
+
+/// A disk that writes a few bytes at a time and refuses an `x`.
+priv layer FussyDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > 0 && bytes[0] == 'x' { fail std.sys.IoError { path: "", kind: .Invalid } }
+        std.sys.Fs.write_at(fd, at, bytes[0..std.num.min(bytes.len(), 3)])?
+    }
+    ..
+}
+
+test "a save that breaks off in the middle is taken back" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "precious")?
+        provide { FussyDisk } {
+            for text in ["abcxyz", "abcxyzabcxyzabc", "precioxs"] {
+                assert !saves(text)
+                assert std.sys.Fs.read_text("a.txt")? == "precious"
+            }
+            assert saves("a longer te.t in many pieces")
+        }
+        assert std.sys.Fs.read_text("a.txt")? == "a longer te.t in many pieces"
+    }
+}
+
+test "folders whose sessions lie together keep them apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = session_dir("/cfg", "/w/a-b")
+        assert dir == session_dir("/cfg", "/w/a/b")
+        let s = Session.create(dir, "/w/a-b")?
+        s.save(text_message("user", "a secret").view_of())?
+        let h = History.new()
+        assert Session.latest(dir, "/w/a/b", mut h)?.is_none() && h.len() == 0
+        assert past_sessions(dir, "/w/a/b", 9).len() == 0
+        assert Session.latest(dir, "/w/a-b", mut h)?.is_some() && h.len() == 1
+        assert past_sessions(dir, "/w/a-b", 9).len() == 1
+    }
+}
+
+test "numbers no server should send do no harm" {
+    assert wait_of(.None, .Some("18446744073709551615")) == 31536000000
+    assert wait_of(.Some("1e300"), .None) == 31536000000
+    assert wait_of(.Some("-5"), .None) == 0 && wait_of(.Some("nan"), .Some("2")) <= 2000
+    assert wait_of(.Some("250"), .Some("9")) == 250 && wait_of(.None, .Some("9")) == 9000 && wait_of(.None, .None) == 0
+    let r = Reply.new()
+    let _ = r.take(r#"{"usage":{"prompt_tokens":18446744073709551615,"completion_tokens":18446744073709551615},"choices":[]}"#)?
+    assert r.input + r.output == 2 * MOST_TOKENS
+}

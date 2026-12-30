@@ -58,11 +58,11 @@ test "a Responses turn is collected and saved whole" {
         let s = Session.create("/s", "/")?
         s.save(turn_entry(r).view_of())?
         let h = History.new()
-        let _ = Session.latest("/s", mut h)?
+        let _ = Session.latest("/s", "/", mut h)?
         assert h.wire.len() == 0
         s.save(plan_tool_message("c1", "ok").view_of())?
         let full = History.new()
-        let _ = Session.latest("/s", mut full)?
+        let _ = Session.latest("/s", "/", mut full)?
         assert full.wire.to_str()? == "$items,${plan_tool_message("c1", "ok").to_str()?}"
     }
 }

@@ -268,14 +268,14 @@ fn read_all(args: str, home: str) -> script.Answer needs { std.sys.Fs } {
 
 /// Runs a command or an MCP call for a script, and tells what came of it.
 priv fn run_slow(call: ToolCall, args: str, hub: Hub, say: Event -> ()) -> script.Answer
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     let answer = run_quiet(call.name, args, hub)
     say(Event.ToolEnd { id: call.id.clone(), text: answer_text(answer), is_error: went_wrong(answer) })
     answer
 }
 
 priv fn run_quiet(name: str, args: str, hub: Hub) -> script.Answer
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     if name != "bash" {
         let out = hub.call(name, args)
         return if out.is_error { .Failed(out.text.clone()) } else if out.images.len() > 0 { .Picture { mime: out.images[0].mime.clone(), data: out.images[0].data.clone() } } else { .Text(out.text.clone()) }

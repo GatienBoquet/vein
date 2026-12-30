@@ -139,7 +139,7 @@ pub fn Plan.accept(mut p: Plan, body: str, now: i64, nonce: str) fails { ChatErr
         if access.len() == 0 || (nonce.len() > 0 && refresh.len() == 0) { fail ChatError { message: "The sign-in answer has no tokens." } }
         p.access = access
         if refresh.len() > 0 { p.refresh = refresh }
-        p.expires = now + c.u64_or("expires_in", 0)?.to_i64()
+        p.expires = now + std.num.min(c.u64_or("expires_in", 0)?, LONGEST_ASKED).to_i64()
     } catch {
         ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
         std.json.Bad { .. } => fail ChatError { message: "The sign-in answer is not in the expected format." }
