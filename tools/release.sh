@@ -4,10 +4,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+candidate=
+trap 'rm -rf "$work"; if [ -n "$candidate" ]; then rm -rf "$candidate"; fi' EXIT
 export BLOOD_CPU=generic BLOOD_NO_RELR=1
 blood build vein.main -o "$work/counting" --pgo generate="$work/counts"
 python3 e2e/run.py --vein "$work/counting" --jobs 2
 llvm-profdata merge -o "$work/counts.profdata" "$work"/counts/*
-blood build vein.main -o ./vein --pgo use="$work/counts.profdata"
-python3 e2e/run.py --vein ./vein --jobs 2
+candidate=$(mktemp -d ./.release.XXXXXXXX)
+blood build vein.main -o "$candidate/vein" --pgo use="$work/counts.profdata"
+python3 e2e/run.py --vein "$candidate/vein" --jobs 2
+mv -T "$candidate/vein" ./vein
