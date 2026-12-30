@@ -17,6 +17,12 @@ test "head keeps whole lines within both limits" {
     assert !keep_head("a\nb\n", 5, 50).truncated
 }
 
+test "tail includes a line starting exactly at the byte limit" {
+    let c = keep_tail("a\nb\nc\n", 10, 4)
+    assert c.text == "b\nc\n" && c.kept_lines == 2
+    assert keep_tail("é", 10, 1).kept_lines == 0
+}
+
 test "tail keeps whole lines, or the end of one huge line" {
     let c = keep_tail("a\nb\nc\n", 2, 100)
     assert c.text == "b\nc\n" && c.kept_lines == 2 && c.truncated
