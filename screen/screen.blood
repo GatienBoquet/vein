@@ -1,0 +1,797 @@
+/// The interactive screen: its state, and what messages do to it. The files beside this one hold the rest.
+/// Nothing here does I/O; the work it wants done comes back as `Do` values for `work.blood`.
+namespace vein
+
+/// From the other tasks to the screen.
+pub enum Msg {
+    Agent { event: Event }
+    /// All that was said in a saved session.
+    Replayed { events: Vec<Event> }
+    /// Time passes while the agent works.
+    Tick
+    /// `doubt` is what the reviewer had against it, empty when it was not asked.
+    Ask { name: str, doubt: str }
+    /// What the agent's task was doing is over: a prompt, a summary or a command.
+    Done { error: str }
+    /// The prompt that started the task never reached the conversation.
+    Unsent
+    /// The prompt has to wait for `what` first.
+    Waiting { what: str }
+    Note { text: str, bad: bool }
+    /// `show` opens the picker; otherwise it was only looked up for the size of the model in use.
+    Models { names: Vec<ModelInfo>, error: str, show: bool }
+    Pasts { list: Vec<Past> }
+    /// The conversation now is another one: a new session, or a saved one about to be replayed.
+    Fresh { path: str, name: str }
+    /// Tokens the conversation takes now, as far as that is known.
+    Used { tokens: u64 }
+    /// Without `final`, more of them follow at once.
+    Files { list: FileIndex, final: bool }
+    /// What `query` can become, read from the one folder it is in.
+    Paths { query: str, list: Vec<str> }
+    /// Pictures the user asked for. `pasted` is what to put in the input when that failed.
+    Pictures { images: Vec<Image>, error: str, pasted: str }
+    Library { library: Library }
+    Servers { report: Vec<str> }
+    /// The extensions, with name and description of their commands. `again` when they were loaded anew.
+    Plugs { report: Vec<str>, problems: Vec<str>, commands: Vec<(str, str)>, again: bool }
+    /// The answer is on the clipboard once the terminal gets `terminal`, or already when that is empty.
+    Copied { terminal: str }
+    Stats { stats: SessionStats }
+    /// The pause after which a view held at its edge by the mouse moves on.
+    Nudge
+    /// From the screen to itself: draw what keys have changed.
+    Seen
+}
+
+/// What the next request runs with. It goes along with every job, so that a change in the screen
+/// never has to wait for the agent.
+pub struct Setup {
+    pub model: str
+    pub window: u64 = 0
+    pub thinking: str = ""
+    pub auto_compact: bool = true
+    pub web: bool = true
+}
+
+/// From the screen to the agent's task, one at a time.
+pub enum Job {
+    Prompt { input: Input, setup: Setup }
+    Compact { focus: str, setup: Setup }
+    /// A command the user typed. `tell` puts it and its output in the conversation.
+    Shell { command: str, tell: bool }
+    New
+    Resume { path: str }
+    Name { name: str }
+    /// Loads the extensions anew.
+    Reload
+}
+
+/// From the screen to the task beside the agent's, which answers while the agent works.
+pub enum Aid {
+    Models { show: bool }
+    Pasts
+    Files
+    Paths { query: str }
+    Clipboard
+    Pictures { paths: Vec<str>, pasted: str }
+    Keep { what: Keep }
+    Copy { text: str }
+    /// Comes back as `Msg.Nudge` a moment later.
+    Pause
+    Export { from: str, to: str, title: str }
+    Stats { path: str }
+}
+
+/// One choice to save as the user's default.
+pub enum Keep {
+    Model { id: str, window: u64 }
+    Thinking { level: str }
+    ChatGpt { on: bool }
+    AutoCompact { on: bool }
+    Web { on: bool }
+    Permission { consent: Consent }
+}
+
+pub fn Keep.apply(k: Keep, mut s: Settings) {
+    match k {
+        .Model { id, window } => {
+            s.model = id.clone()
+            s.window = window
+        }
+        .Thinking(level) => { s.thinking = level.clone() }
+        .ChatGpt(on) => { s.chatgpt = on }
+        .AutoCompact(on) => { s.auto_compact = on }
+        .Web(on) => { s.web_search = on }
+        .Permission(consent) => { s.permission = consent_name(consent) }
+    }
+}
+
+pub enum Do {
+    Job { job: Job }
+    Aid { aid: Aid }
+    /// A message for the task that is running. The screen keeps it in `waiting` until the agent
+    /// says it took it, so the two never disagree about who has it.
+    Steer { input: Input }
+    Stop
+    Answer { yes: bool }
+    /// Who decides about calls from now on.
+    Consent { consent: Consent }
+    /// Whether to load what the folder brings along, and whether to remember that.
+    Trust { yes: bool, keep: bool }
+    Write { text: str }
+    Quit
+}
+
+@derive(Copy, Eq)
+enum Kind { User, Say, Tool, Note, Help, Summary }
+
+struct Item {
+    kind: Kind
+    text: str = ""
+    id: str = ""
+    name: str = ""
+    args: str = ""
+    done: bool = false
+    bad: bool = false
+    pictures: u64 = 0
+    /// What a subagent did so far, a line each, and the tokens it took that the server did not have yet.
+    steps: Vec<str> = []
+    tokens: u64 = 0
+    lines: Vec<Line>
+    /// The width `lines` were made for, 0 when they are out of date.
+    width: u64 = 0
+    /// For an answer: how much of `lines` stays when more text comes.
+    grown: Grown = Grown {}
+}
+
+priv struct Choice { label: str, detail: str, value: str }
+
+@derive(Copy, Eq)
+enum Pick { Model, Past, Thinking, Settings, Permission }
+
+struct Picker {
+    title: str
+    kind: Pick
+    choices: Vec<Choice>
+    query: str = ""
+    at: u64 = 0
+}
+
+/// A row of the menu above the input: a command, or a file.
+priv struct Entry { name: str, what: str }
+
+pub struct Screen {
+    pub model: str
+    pub place: str
+    pub plan: bool
+    pub input: tui.TextInputState
+    /// What the last keys cut out of the input, for Ctrl-Y, and whether the key before did so too.
+    priv cut: str = ""
+    priv cutting: bool = false
+    /// The column the caret keeps to on its way up or down over shorter rows.
+    priv goal: Option<u64> = .None
+    pub busy: bool = false
+    /// Who decides about calls that may do harm.
+    pub consent: Consent = .Ask
+    /// Let the model search the web.
+    pub web: bool = true
+    pub thinking: str = ""
+    /// Tokens the model can take in as the user or the server says, 0 when neither does.
+    pub window: u64 = 0
+    /// The size given on the command line, which holds for every model.
+    pub fixed_window: u64 = 0
+    pub auto_compact: bool = true
+    /// What `/settings` shows: the saved defaults, not what this run was started with.
+    pub settings: Settings
+    /// The session's file, empty when nothing is saved.
+    pub session: str = ""
+    pub name: str = ""
+    pub home: str = ""
+    /// Pictures for the next message.
+    pub images: Vec<Image>
+    /// What this folder would load, while the user has not said whether they trust it.
+    pub trust: Vec<str>
+    /// One line per MCP server; none while they are being connected.
+    pub servers: Option<Vec<str>>
+    /// One line per extension, and what went wrong; none while they are being loaded.
+    priv plugs: Option<Vec<str>> = .None
+    priv plug_commands: Vec<(str, str)> = []
+    priv library: Library
+    priv items: Vec<Item>
+    /// Tool calls in `items` that have not ended.
+    priv open: u64 = 0
+    /// The line at the top of the view: an item, and which of its lines. Counted from an item and
+    /// not from the start, it holds its place whatever becomes of the items above, and nothing
+    /// needs the height of the whole conversation.
+    priv at_item: u64 = 0
+    priv at_line: u64 = 0
+    priv follow: bool = true
+    /// Lines of the conversation that fit, and the cells of each, as last drawn.
+    priv rows: u64 = 1
+    priv width: u64 = 0
+    priv spin: u64 = 0
+    /// What the mouse has marked, and where its button went down while it is held.
+    priv mark: Option<Marked> = .None
+    priv grip: Option<Spot> = .None
+    /// Where the pointer was last, and how often the view has moved on under it since it reached
+    /// an edge. A pause is under way while `nudging`.
+    priv pointer_col: u64 = 0
+    priv pointer_row: u64 = 0
+    priv nudges: u64 = 0
+    priv nudging: bool = false
+    /// What is being copied, for `flash`: a word on it beside the input until the next key.
+    priv copying: str = ""
+    priv flash: str = ""
+    /// What the agent's task is doing when it isn't simply working.
+    priv doing: str = ""
+    /// What started the task that runs.
+    priv sent: Input
+    /// Messages sent into the running task that it has not taken yet.
+    priv waiting: Vec<Input>
+    /// Messages for after the task.
+    priv queue: Vec<Input>
+    priv ask: bool = false
+    /// The call of a subagent that the next question is about.
+    priv sub_call: Option<ToolCall> = .None
+    /// The letter typed as an answer, 0 for none, and the ticks since. It counts once no other
+    /// follows: one that starts a message must not let a command run.
+    priv reply: u32 = 0
+    priv reply_age: u64 = 0
+    /// Ticks since the question came up, or since a key that was no answer to the one about trust.
+    priv asked: u64 = 0
+    /// Such a key came, so the letters right after it belong to the same words.
+    /// The call in question still has to be brought into view, and the view was moved for it.
+    priv show_call: bool = false
+    priv moved: bool = false
+    priv picker: Option<Picker>
+    /// The models were asked for, and the picker opens when they come.
+    priv asking: bool = false
+    /// The thinking levels the model has, empty when unknown.
+    priv efforts: Vec<str>
+    /// The bytes the last Enter came with, and how many Enters of theirs have been handled.
+    priv enter_rx: Vec<u8>
+    priv enters: u64 = 0
+    priv past: Vec<str>
+    /// Which of `past` is in the input; past its end, what the user is writing.
+    priv past_at: u64 = 0
+    /// What was being written when an earlier prompt took its place.
+    priv draft: str = ""
+    /// Cells a row of the input holds, as last drawn.
+    priv input_width: u64 = 80
+    /// The input as last wrapped.
+    priv wrapped: Wrapped
+    /// Ctrl-C was pressed with nothing to stop or clear: the next one leaves.
+    priv leaving: bool = false
+    priv full: bool = false
+    priv used: u64 = 0
+    /// Tokens sent since Vein started, and how many of them the server still had.
+    priv sent_tokens: u64 = 0
+    priv kept_tokens: u64 = 0
+    priv menu: Vec<Entry>
+    priv menu_at: u64 = 0
+    /// The text and caret `menu` was made for.
+    priv menu_text: str = ""
+    priv menu_caret: u64 = 0
+    /// Esc closed the menu, and it stays closed until its word is gone.
+    priv hushed: bool = false
+    /// The file name being typed, when `menu` lists files.
+    priv token: Option<Token>
+    /// Tab asked for files, so a word without `@` counts too.
+    priv tabbed: bool = false
+    priv files: Option<FileIndex>
+    /// `files` is a first answer, and the whole list is on its way.
+    priv files_partial: bool = false
+    priv files_asked: bool = false
+    /// The path last looked up on disk, and what it can become.
+    priv path: str = ""
+    priv paths: Vec<str>
+    /// Tab was pressed and takes the only match when it comes.
+    priv grab: bool = false
+    /// Pictures still being fetched.
+    priv fetching: u64 = 0
+    /// Enter was pressed while pictures were being fetched: 1 to send, 2 to queue.
+    priv held: u64 = 0
+}
+
+pub fn Screen.new(model: str, place: str, plan: bool) -> Screen {
+    Screen {
+        model: model.clone(), place: place.clone(), plan, input: tui.TextInputState.multiline(), settings: Settings {}
+        images: [], trust: [], servers: .None, library: Library.none(), items: [], sent: Input.of(""), waiting: [], queue: []
+        picker: .None, efforts: [], enter_rx: [], past: [], menu: [], token: .None, files: .None, paths: [], wrapped: Wrapped { rows: [] }
+    }
+}
+
+/// What to do as the screen opens. `list` opens the picker of earlier sessions.
+pub fn Screen.begin(mut s: Screen, list: bool) -> Vec<Do> {
+    let out: Vec<Do> = []
+    if s.trust.len() > 0 {
+        let text = "This folder brings its own skills, prompts, extensions or MCP servers:"
+        for i in 0..std.num.min(s.trust.len(), 10) { text.push("\n  ${s.trust[i]}") }
+        if s.trust.len() > 10 { text.push("\n  and ${s.trust.len() - 10} more") }
+        text.push("\nThey can instruct the agent and start programs. Load them only if you trust where they come from.")
+        s.note(text, false)
+    }
+    if list { out.push(Do.Aid { aid: .Pasts }) }
+    if s.model.len() == 0 { s.ask_models(mut out) } else if s.window == 0 || s.plan { out.push(Do.Aid { aid: .Models { show: false } }) }
+    out
+}
+
+const COMMANDS: [(str, str); 17] = [
+    ("/model", "choose the model"),
+    ("/thinking", "how hard the model thinks"),
+    ("/compact", "summarise the conversation so far; add what to keep in mind"),
+    ("/resume", "go back to an earlier session"),
+    ("/new", "start a new session"),
+    ("/name", "name this session"),
+    ("/session", "file, messages and tokens of this session"),
+    ("/copy", "copy the last answer; /copy all takes the whole conversation"),
+    ("/export", "write the session to an HTML or .md file"),
+    ("/settings", "your defaults, kept for every start"),
+    ("/mcp", "the MCP servers and their tools"),
+    ("/extensions", "the extensions and what they add"),
+    ("/reload", "load the extensions again after a change"),
+    ("/permissions", "who decides about commands: you, a second model, or nobody"),
+    ("/auto", "stop or start asking before commands"),
+    ("/help", "keys and commands"),
+    ("/quit", "leave"),
+]
+
+/// Two columns, parted by a tab.
+const HELP: str = """
+Enter\tsend; while the agent works, it reads the message at its next step
+Ctrl-Q, Alt-Enter\tsend once the agent is done
+Ctrl-J\tnew line; so do \\ then Enter, and Shift-Enter in terminals that tell it from Enter
+Esc\tstop the agent, or close a menu
+Ctrl-C\tstop the agent, or clear the input; twice to leave
+Up, Down\tmove in the input, then through earlier prompts
+@, Tab\tfind a file
+Alt-V, Ctrl-V\tattach the picture on the clipboard; Backspace in an empty input removes it
+!command\trun it and show the model; with !! only you see it
+Ctrl-L\tchoose the model
+Shift-Tab\tchange how hard the model thinks
+Ctrl-O\tshow long output, prompts and summaries in full, or shortened again
+Page Up, Page Down\tscroll, like the wheel
+Mouse\tdrag over text to copy it; at the top or bottom edge the view moves on
+/\tcommands, skills and your own prompt templates
+"""
+
+/// Cells of the first column of `HELP`.
+const HELP_COLUMN: u64 = 21
+/// How full the model's window may get before the numbers turn to a warning, in percent.
+const NEARLY_FULL: u64 = 80
+/// Ticks without another key that make a letter the answer to a question.
+const REPLY_PAUSE: u64 = 2
+/// Ticks a question is up before any answer counts: someone in the middle of a word when it comes
+/// has pressed the next key by then.
+const ASK_PAUSE: u64 = 8
+/// Rows the menu above the input takes at most.
+const MENU_ROWS: u64 = 8
+
+fn Screen.note(mut s: Screen, text: str, bad: bool) {
+    s.items.push(Item { kind: .Note, text: text.clone(), bad, lines: [] })
+}
+
+/// Tokens the model can take in: what the user or the server says, or else what Vein knows.
+fn Screen.size(s: Screen) -> u64 { if s.window > 0 { s.window } else { known_window(s.model) } }
+
+/// What the next request runs with.
+fn Screen.setup(s: Screen) -> Setup {
+    Setup { model: s.model.clone(), window: s.size(), thinking: s.thinking.clone(), auto_compact: s.auto_compact, web: s.web }
+}
+
+/// The first word of `text`.
+priv fn head(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) != ' ' && text.byte(end) != '\n' { end += 1 }
+    text[0..end].clone()
+}
+
+priv fn is_command(name: str) -> bool {
+    for c in COMMANDS { if c.0 == name { return true } }
+    name == "/exit"
+}
+
+/// Whether `text` starts with a skill or a template, which `work.blood` turns into the real prompt.
+fn Screen.is_prompt(s: Screen, text: str) -> bool {
+    let name = head(text)
+    if is_command(name) { return false }
+    if s.is_plug(name) { return true }
+    for k in s.library.skills { if name == "/skill:${k.name}" { return true } }
+    for t in s.library.templates { if name == "/${t.name}" { return true } }
+    false
+}
+
+/// Whether `name` is a command of an extension.
+fn Screen.is_plug(s: Screen, name: str) -> bool { s.plug_commands.any({ c => c.0 == name }) }
+
+/// Commands, templates and skills that `text` could still become.
+priv fn Screen.commands(s: Screen, text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for c in COMMANDS { if c.0.starts_with(text) { out.push(Entry { name: c.0.clone(), what: c.1.clone() }) } }
+    for c in s.plug_commands { if c.0.starts_with(text) { out.push(Entry { name: c.0.clone(), what: c.1.clone() }) } }
+    for t in s.library.templates {
+        let name = "/${t.name}"
+        if name.starts_with(text) && !is_command(name) && !s.is_plug(name) {
+            out.push(Entry { name, what: if t.hint.len() > 0 { "${t.hint}  ${t.description}" } else { t.description.clone() } })
+        }
+    }
+    for k in s.library.skills {
+        let name = "/skill:${k.name}"
+        if name.starts_with(text) { out.push(Entry { name, what: k.description.clone() }) }
+    }
+    out
+}
+
+/// Makes the menu fit what is typed now. Files are asked for once, the first time they are needed.
+fn Screen.look(mut s: Screen, again: bool, mut out: Vec<Do>) {
+    let text = s.input.text()
+    let caret = s.input.caret()
+    if !again && caret == s.menu_caret && text == s.menu_text { return }
+    s.menu_at = 0
+    s.menu.clear()
+    s.token = .None
+    let slash = text.starts_with("/") && head(text).len() == text.len()
+    if slash { s.menu = s.commands(text) }
+    if s.menu.len() == 0 { s.token = token_at(text, caret, s.tabbed) }
+    if s.token.is_none() { s.tabbed = false }
+    if s.token.is_none() && !slash { s.hushed = false }
+    s.menu_text = text
+    s.menu_caret = caret
+    if s.token is .Some(t) {
+        // The list of files does not reach out of the folder, and Tab completes the way a shell does.
+        if !t.at_sign || leads_outside(t.query) {
+            if s.path != t.query {
+                s.path = t.query.clone()
+                s.paths.clear()
+                out.push(Do.Aid { aid: .Paths { query: t.query.clone() } })
+            }
+            for path in s.paths { s.menu.push(Entry { name: path.clone(), what: "" }) }
+        } else if s.files is .Some(files) {
+            for path in files.find(t.query, 50) { s.menu.push(Entry { name: path.clone(), what: "" }) }
+        } else {
+            s.ask_files(mut out)
+        }
+    } else {
+        s.path = ""
+    }
+}
+
+priv fn Screen.ask_files(mut s: Screen, mut out: Vec<Do>) {
+    if s.files_asked { return }
+    s.files_asked = true
+    out.push(Do.Aid { aid: .Files })
+}
+
+fn Screen.ask_models(mut s: Screen, mut out: Vec<Do>) {
+    if s.asking { return }
+    s.asking = true
+    out.push(Do.Aid { aid: .Models { show: true } })
+}
+
+/// Puts messages back in the input, before what is being typed there.
+fn Screen.give_back(mut s: Screen, move list: Vec<Input>) {
+    let texts: Vec<str> = []
+    let images: Vec<Image> = []
+    for i in list {
+        if i.text.len() > 0 { texts.push(i.text.clone()) }
+        images.append_cloned(i.images)
+    }
+    images.append_cloned(s.images)
+    s.images = images
+    if !s.input.is_empty() { texts.push(s.input.text()) }
+    s.input.set_text(std.text.join(texts, "\n\n"))
+}
+
+/// Several messages as one.
+priv fn together(list: Vec<Input>) -> Input {
+    let texts: Vec<str> = []
+    let all = Input.of("")
+    for i in list {
+        if i.text.len() > 0 { texts.push(i.text.clone()) }
+        all.images.append_cloned(i.images)
+    }
+    all.text = std.text.join(texts, "\n\n")
+    all
+}
+
+// --- messages
+
+pub fn Screen.update(mut s: Screen, move m: Msg) -> Vec<Do> {
+    let out: Vec<Do> = []
+    match move m {
+        .Agent(event) => s.event(event)
+        .Replayed(events) => { for e in events { s.event(e) } }
+        .Tick => {
+            s.spin += 1
+            s.reply_age += 1
+            s.asked += 1
+            if s.reply != 0 && s.reply_age >= REPLY_PAUSE && s.asked >= ASK_PAUSE { s.answer(mut out) }
+        }
+        .Ask { doubt, .. } => if s.consent == .Auto {
+            out.push(Do.Answer { yes: true })
+        } else {
+            s.ask = true
+            if std.mem.replace(mut s.sub_call, .None) is .Some(c) {
+                s.items.push(Item { kind: .Tool, id: c.id.clone(), name: c.name.clone(), args: std.text.from_utf8_lossy(c.args.view_of()), lines: [] })
+                s.open += 1
+            }
+            if doubt.len() > 0 { s.note("The reviewer has a doubt: ${visible(doubt)}", false) }
+            s.reply = 0
+            s.asked = 0
+            s.show_call = true
+        }
+        .Done(error) => s.done(error, mut out)
+        .Unsent => {
+            // It comes back with the others when the task is over, and goes first.
+            s.unmark()
+            s.waiting.insert(0, std.mem.replace(mut s.sent, Input.of(""))) ?? ()
+            let at = s.items.len()
+            while at > 0 {
+                at -= 1
+                if s.items[at].kind == .User {
+                    let _ = s.items.try_remove(at)
+                    if at < s.at_item { s.at_item -= 1 }
+                    break
+                }
+            }
+        }
+        .Waiting(what) => { s.doing = "Waiting for $what" }
+        .Note { text, bad } => s.note(text, bad)
+        .Models { names, error, show } => s.models(names, error, show, mut out)
+        .Pasts(list) => {
+            let choices: Vec<Choice> = []
+            for p in list { choices.push(Choice { label: clean(p.title), detail: p.when.clone(), value: p.path.clone() }) }
+            if choices.len() == 0 { s.note("No earlier session in this folder.", false) } else { s.picker = .Some(Picker { title: "Resume", kind: .Past, choices }) }
+        }
+        .Fresh { path, name } => {
+            s.unmark()
+            s.items.clear()
+            s.open = 0
+            s.used = 0
+            s.at_item = 0
+            s.at_line = 0
+            s.follow = true
+            s.session = path.clone()
+            s.name = name.clone()
+        }
+        .Used(tokens) => { s.used = tokens }
+        .Files { list, final } => {
+            let looking = s.files.is_none() || s.files_partial
+            s.files = .Some(move list)
+            s.files_partial = !final
+            if looking { s.found(mut out) }
+        }
+        .Paths { query, list } => if query == s.path {
+            s.paths = list.clone()
+            s.found(mut out)
+        }
+        .Pictures { images, error, pasted } => {
+            s.fetching -= std.num.min(s.fetching, 1)
+            s.images.append_cloned(images)
+            if error.len() > 0 {
+                s.held = 0
+                if pasted.len() > 0 { let _ = s.input.paste(pasted) } else { s.note(error, true) }
+            }
+            if s.held > 0 && s.fetching == 0 { s.submit(s.held == 2, mut out) }
+            s.look(false, mut out)
+        }
+        .Library(library) => {
+            s.library = library.clone()
+            for w in library.warnings { s.note(w, true) }
+            s.look(true, mut out)
+        }
+        .Servers(report) => {
+            s.servers = .Some(report.clone())
+            for line in report { if !is_well(line) { s.note("MCP server $line", true) } }
+        }
+        .Plugs { report, problems, commands, again } => {
+            let all = report.clone()
+            for p in problems {
+                all.push(p.clone())
+                s.note("Extension ${clean(p)}", true)
+            }
+            if again { s.note(if report.len() == 0 { "No extension is loaded." } else { "Loaded:\n${clean(std.text.join(report, "\n"))}" }, false) }
+            s.plugs = .Some(all)
+            s.plug_commands = commands.clone()
+            s.look(true, mut out)
+        }
+        .Copied(terminal) => {
+            if terminal.len() > 0 { out.push(Do.Write { text: terminal.clone() }) }
+            s.flash = "Copied ${s.copying}."
+        }
+        .Stats(stats) => s.note(s.stats(stats), false)
+        .Nudge => s.nudge(mut out)
+        .Seen => {}
+    }
+    out
+}
+
+/// Paths for the word being typed have come. Tab with one way to go on takes it, as in a shell.
+priv fn Screen.found(mut s: Screen, mut out: Vec<Do>) {
+    let on = if s.menu_at > 0 && s.menu_at < s.menu.len() { s.menu[s.menu_at].name.clone() } else { "" }
+    s.look(true, mut out)
+    if on.len() > 0 { s.menu_at = s.menu.find_index({ e => e.name == on }) ?? 0 }
+    if s.more_files_come() { return }
+    if s.grab && s.menu.len() == 1 { s.choose(mut out) }
+    s.grab = false
+}
+
+/// Whether the menu shows part of the files, so that the only match may not stay the only one.
+fn Screen.more_files_come(s: Screen) -> bool {
+    if s.token is .Some(t) { s.files_partial && t.at_sign && !leads_outside(t.query) } else { false }
+}
+
+/// The agent's task is over. What it left in `waiting` it never took: after a normal end that is
+/// the next prompt, and after a stop or an error it goes back to the input to be looked at.
+priv fn Screen.done(mut s: Screen, error: str, mut out: Vec<Do>) {
+    s.busy = false
+    s.ask = false
+    s.look_back()
+    s.doing = ""
+    let n = s.items.len()
+    // A command that was stopped says so itself.
+    let said = error == STOPPED && n > 0 && s.items[n - 1].kind == .Tool && s.items[n - 1].text.contains(STOPPED)
+    if error.len() > 0 && !said { s.note(error, true) }
+    for item in mut s.items {
+        if item.kind == .Tool && !item.done {
+            item.done = true
+            item.width = 0
+        }
+    }
+    s.open = 0
+    let left = std.mem.take(mut s.waiting)
+    if error.len() > 0 {
+        left.append_cloned(s.queue)
+        s.queue.clear()
+        if left.len() > 0 { s.give_back(move left) }
+    } else if left.len() > 0 {
+        s.send(together(left), mut out)
+    } else if s.queue.try_remove(0) is .Some(next) {
+        s.send(next, mut out)
+    }
+    // The agent may have made or removed files.
+    if s.files.is_some() { out.push(Do.Aid { aid: .Files }) }
+}
+
+priv fn Screen.models(mut s: Screen, names: Vec<ModelInfo>, error: str, show: bool, mut out: Vec<Do>) {
+    let choices: Vec<Choice> = []
+    for n in names {
+        if n.id == s.model {
+            s.efforts = n.efforts.clone()
+            if s.window == 0 && n.window > 0 {
+                s.window = n.window
+                if s.settings.model == s.model { s.keep(Keep.Model { id: s.model.clone(), window: n.window }, mut out) }
+            }
+        }
+        let room = if n.window > 0 { n.window } else { known_window(n.id) }
+        let size = if room > 0 { roughly(room) } else { "" }
+        let now = if n.id == s.model { "current" } else { "" }
+        choices.push(Choice { label: n.id.clone(), detail: if size.len() > 0 && now.len() > 0 { "$size  $now" } else { "$size$now" }, value: "${n.window} ${n.id}" })
+    }
+    // Esc, or a later question, means the picker is no longer wanted.
+    if !show || !s.asking { return }
+    s.asking = false
+    if error.len() > 0 {
+        s.note(if s.model.len() == 0 { "$error\n/model tries again, and /model NAME chooses one without the list." } else { error }, true)
+    } else if choices.len() == 0 {
+        s.note("The server lists no models. /model NAME chooses one all the same.", true)
+    } else {
+        s.picker = .Some(Picker { title: "Model", kind: .Model, choices })
+    }
+}
+
+priv fn Screen.event(mut s: Screen, e: Event) {
+    if !(e is .Retry { .. } | .Note { .. }) { s.doing = "" }
+    match e {
+        // While the agent works this is a message from `waiting`, which holds it as it was typed.
+        .User { text, images } => if s.busy && s.waiting.try_remove(0) is .Some(mine) {
+            s.items.push(Item { kind: .User, text: mine.text.clone(), pictures: mine.images.len(), lines: [] })
+        } else if read_shell_note(text) is .Some(ran) {
+            s.items.push(Item { kind: .Tool, name: "bash", args: bash_args(ran.0), text: ran.1.clone(), done: true, lines: [] })
+        } else {
+            s.items.push(Item { kind: .User, text: as_typed(text), pictures: images, lines: [] })
+        }
+        .Turn => {}
+        .Reviewing(model) => { s.doing = if model.len() > 0 { "$model reviews this call" } else { "" } }
+        .Searching => { s.doing = "Searching the web" }
+        .Text(delta) => {
+            // A note may have come in between, and must not cut the answer in two.
+            let n = s.items.len()
+            while n > 0 && s.busy && s.items[n - 1].kind == .Note { n -= 1 }
+            if n > 0 && s.items[n - 1].kind == .Say {
+                s.items[n - 1].text.push(delta)
+                s.items[n - 1].width = 0
+            } else {
+                s.items.push(Item { kind: .Say, text: delta.clone(), lines: [] })
+            }
+        }
+        .Reply { input, cached, output, .. } => if input > 0 {
+            s.used = input + output
+            s.sent_tokens += input
+            s.kept_tokens += cached
+        }
+        .Asking { id, name, args } => { s.sub_call = .Some(ToolCall { id: id.clone(), name: name.clone(), args: std.bytes.Bytes.from_vec(std.bytes.of_str(args)) }) }
+        .Spent { id, input, cached, output } => {
+            s.sent_tokens += input
+            s.kept_tokens += cached
+            if s.helper_item(id) is .Some(at) {
+                s.items[at].tokens += input - std.num.min(cached, input) + output
+                s.items[at].width = 0
+            }
+        }
+        .ToolStart { id, name, args } => {
+            if id.starts_with(SUB) {
+                if s.helper_item(id) is .Some(at) {
+                    s.items[at].steps.push(step_line(name, args))
+                    s.items[at].width = 0
+                }
+                return
+            }
+            s.sub_call = .None
+            s.items.push(Item { kind: .Tool, id: id.clone(), name: name.clone(), args: args.clone(), lines: [] })
+            s.open += 1
+        }
+        .ToolEnd { id, text, is_error } => {
+            // The open calls are the last ones as a rule, and a saved session has thousands before them.
+            let at = s.items.len()
+            let left = s.open
+            while left > 0 && at > 0 {
+                at -= 1
+                if s.items[at].kind != .Tool || s.items[at].done { continue }
+                left -= 1
+                if s.items[at].id != id { continue }
+                s.items[at].text = text.clone()
+                s.items[at].bad = is_error
+                s.items[at].done = true
+                s.items[at].width = 0
+                s.open -= 1
+            }
+        }
+        .Retry { message, shown } => {
+            // The answer comes again from its first word.
+            let last = s.items.len()
+            while last > 0 && s.items[last - 1].kind == .Note { last -= 1 }
+            if shown && last > 0 && s.items[last - 1].kind == .Say { let _ = s.items.try_remove(last - 1) }
+            // Each try fails the same way as a rule, and once is enough to read that.
+            let text = "$message Trying again."
+            let n = s.items.len()
+            if n == 0 || s.items[n - 1].text != text { s.note(text, false) }
+        }
+        .Note(message) => s.note(message, false)
+        .Compacting => { s.doing = "Compacting the conversation" }
+        .Compacted { summary, before, after } => {
+            s.used = after
+            s.items.push(Item { kind: .Summary, text: summary.clone(), args: "Compacted the conversation: ${roughly(before)} to ${roughly(after)} tokens.", lines: [] })
+        }
+    }
+}
+
+/// The running subagent that `id` belongs to: its own call, or one it made.
+priv fn Screen.helper_item(s: Screen, id: str) -> Option<u64> {
+    let at = s.items.len()
+    let left = s.open
+    while left > 0 && at > 0 {
+        at -= 1
+        let it = s.items[at]
+        if it.kind != .Tool || it.done { continue }
+        left -= 1
+        if it.name == AGENT && (it.id == id || id.starts_with("$SUB${it.id}/")) { return .Some(at) }
+    }
+    .None
+}
+
+/// How many subagents are at work.
+fn Screen.helpers(s: Screen) -> u64 {
+    let n: u64 = 0
+    let at = s.items.len()
+    let left = s.open
+    while left > 0 && at > 0 {
+        at -= 1
+        let it = s.items[at]
+        if it.kind != .Tool || it.done { continue }
+        left -= 1
+        if it.name == AGENT { n += 1 }
+    }
+    n
+}

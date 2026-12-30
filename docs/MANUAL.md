@@ -105,7 +105,7 @@ vein.on("done", async ({ text }) => {});
 - Extensions run on the engine of codemode with the same limits: no files, network, programs, `import` or timers but through the tools.
 - **Their calls ask like the model's.** `"trust_extensions": true` in `settings.json` lets those of your own extensions run without a question.
 - The hooks see the calls of scripts and subagents too, but not those that extensions make. When a `call` hook fails, the call does not run; when another hook fails, you get a note.
-- A subagent has the extensions too, with variables of its own; what `store` keeps is the same for all.
+- A subagent has the extensions too, with variables of its own; what `store` keeps is the same for all. When two of them change one value at the same moment, the last one counts.
 - A project can bring extensions in `.vein/extensions`. They are loaded once you say that you trust the folder, always ask, and keep their values only until Vein closes.
 - Names of Vein's own tools and commands can't be taken. A command of an extension that you send while the agent works runs once it is done.
 

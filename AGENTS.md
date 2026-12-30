@@ -15,7 +15,7 @@ It lints, runs every test, builds the program and tries it against a scripted mo
 While you work, these are quicker:
 
 ```sh
-tools/check.sh              # types and linter, seconds
+tools/check.sh              # file sizes, types and linter: seconds
 blood test -k "some words"  # tests by name
 python3 e2e/run.py steer_enter 'mcp_*'    # the program, by name or pattern; build it first
 ```
@@ -23,6 +23,7 @@ python3 e2e/run.py steer_enter 'mcp_*'    # the program, by name or pattern; bui
 ## Rules
 
 - **The linter has nothing to say, and it stays that way**, advice included. `tools/lint.py` fails for a single finding in our code. Fix the cause: no `blood-lint.json` that allows it, and no failure dropped only to keep it quiet. Where a failure truly does not matter, say why.
+- **No file has more than 1000 lines.** Split it by what its parts are for, as `screen/` is. That goes for tests too.
 - Fix what a check says. Don't silence it, don't leave it for later, and don't merge over a red one.
 - A bug gets a test that fails without the fix.
 - What a user can notice belongs in `docs/MANUAL.md`, in plain words.

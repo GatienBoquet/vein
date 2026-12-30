@@ -1,0 +1,566 @@
+/// Compiles expressions.
+namespace js
+
+@derive(Copy)
+priv struct Place { op: u32, base: u32, key: u32 }
+
+priv fn place(mut b: Builder, u: Unit, id: u32) -> Place {
+    let n = u.tree.nodes[id]
+    if n.op is .Ident {
+        if u.tree.refs[n.b].dynamic || u.tree.refs[n.b].binding == NIL {
+            let at = b.reg()
+            b.emit(RESOLVE, at, n.a, 0)
+            return Place { op: READ_AT, base: at, key: n.a }
+        }
+        return Place { op: READ, base: 0, key: n.b }
+    }
+    if !(n.op is .Index | .Member | .Private) {
+        b.error = "Unsupported assignment target"
+        return Place { op: 0, base: 0, key: 0 }
+    }
+    let base = b.reg()
+    let obj = u.tree.nodes[n.a]
+    if obj.op is .Super {
+        read_ref(mut b, u, obj.a, base, false)
+        let home = b.reg()
+        read_ref(mut b, u, obj.b, home, false)
+        let key = b.reg()
+        if n.op is .Member { b.load(key, u.names[n.b]) } else { expr(mut b, u, n.b, key) }
+        b.emit(SUPER_BASE, home, 0, 0)
+        return Place { op: SUPER_GET, base, key }
+    }
+    expr(mut b, u, n.a, base)
+    if n.flags & js.ast.F_OPTIONAL != 0 {
+        let j = b.jump(JNULL, base)
+        b.optional.push(j)
+    }
+    if n.op is .Member {
+        let key = b.site(Value { bits: u.keys[n.b].bits })
+        return Place { op: GET, base, key }
+    }
+    let key = b.reg()
+    if n.op is .Private {
+        read_ref(mut b, u, n.c, key, false)
+    } else { expr(mut b, u, n.b, key) }
+    Place { op: INDEX, base, key }
+}
+
+priv fn read_place(mut b: Builder, u: Unit, p: Place, dst: u32) {
+    if p.op == READ { read_ref(mut b, u, p.key, dst, false) }
+    else { b.emit(p.op, dst, p.base, p.key) }
+}
+
+priv fn write_place(mut b: Builder, u: Unit, p: Place, src: u32, init: bool) {
+    if p.op == READ { write_ref(mut b, u, p.key, src, init) }
+    else { b.emit(p.op + 1, src, p.base, p.key) }
+}
+
+priv fn pattern(mut b: Builder, u: Unit, id: u32, value: u32, init: bool) {
+    if !b.error.is_empty() { return }
+    let n = u.tree.nodes[id]
+    let saved = b.next
+    match n.op {
+        .PatRest => pattern(mut b, u, n.a, value, init)
+        .PatDefault => {
+            let j = b.jump(JDEF, value)
+            expr(mut b, u, n.b, value)
+            infer_binding_name(mut b, u, n.a, n.b, value)
+            b.patch(j)
+            pattern(mut b, u, n.a, value, init)
+        }
+        .PatObject => {
+            b.emit(COERCIBLE, value, 0, 0)
+            let used = b.reg()
+            b.emit(ARRAY, used, 0, 0)
+            for x in u.tree.list(n.a) {
+                let item = u.tree.nodes[x]
+                let r = b.reg()
+                if item.op is .PatRest {
+                    b.emit(UNPACK, r, value, used)
+                    pattern(mut b, u, item.a, r, init)
+                } else {
+                    let k = b.reg()
+                    expr(mut b, u, item.a, k)
+                    b.emit(TO_KEY, k, k, 0)
+                    b.emit(APPEND, used, k, 0)
+                    let prop = u.tree.nodes[item.b]
+                    let target = if prop.op is .PatDefault { prop.a } else { item.b }
+                    if u.tree.nodes[target].op is .PatArray | .PatObject {
+                        b.emit(INDEX, r, value, k)
+                        pattern(mut b, u, item.b, r, init)
+                    } else {
+                        let p = place(mut b, u, target)
+                        b.emit(INDEX, r, value, k)
+                        if prop.op is .PatDefault {
+                            let j = b.jump(JDEF, r)
+                            expr(mut b, u, prop.b, r)
+                            infer_binding_name(mut b, u, target, prop.b, r)
+                            b.patch(j)
+                        }
+                        write_place(mut b, u, p, r, init)
+                    }
+                }
+                b.next = r
+            }
+        }
+        .PatArray => {
+            let it = b.reg()
+            b.emit(ITER, it, value, 0)
+            let pending = b.reg()
+            let close = iterator_guard(mut b, pending)
+            for x in u.tree.list(n.a) {
+                let r = b.reg()
+                if x == NIL { b.emit(NEXT, r, it, 3); b.next = r; continue }
+                let item = u.tree.nodes[x]
+                let rest = item.op is .PatRest
+                let target = if rest || item.op is .PatDefault { item.a } else { x }
+                let lhs = u.tree.nodes[target]
+                if lhs.op is .PatObject | .PatArray {
+                    b.emit(NEXT, r, it, if rest { 2 } else { 1 })
+                    pattern(mut b, u, x, r, init)
+                } else {
+                    // Evaluate a reference (including a computed key expression) before
+                    // advancing the iterator; the target may itself yield or throw.
+                    let p = place(mut b, u, target)
+                    b.emit(NEXT, r, it, if rest { 2 } else { 1 })
+                    if item.op is .PatDefault {
+                        let j = b.jump(JDEF, r)
+                        expr(mut b, u, item.b, r)
+                        infer_binding_name(mut b, u, target, item.b, r)
+                        b.patch(j)
+                    }
+                    write_place(mut b, u, p, r, init)
+                }
+                b.next = r
+            }
+            iterator_cleanup(mut b, pending, it, close)
+        }
+        _ => {
+            let p = place(mut b, u, id)
+            write_place(mut b, u, p, value, init)
+        }
+    }
+    b.next = saved
+}
+
+priv fn logic_jump(op: js.ast.Op) -> u32 {
+    if op is .And | .AssignAnd { JF } else if op is .Or | .AssignOr { JT } else { JNULL }
+}
+
+priv fn skip_logic(mut b: Builder, op: js.ast.Op, dst: u32) -> u32 {
+    let j = b.jump(logic_jump(op), dst)
+    if op is .Coalesce | .AssignCoalesce {
+        let end = b.jump(JMP, 0)
+        b.patch(j)
+        return end
+    }
+    j
+}
+
+priv fn expr(mut b: Builder, u: Unit, id: u32, dst: u32) {
+    if !b.error.is_empty() { return }
+    if id == NIL { b.load(dst, UNDEFINED); return }
+    if b.depth >= 384 { b.error = "Expression nesting limit"; return }
+    b.depth += 1
+    let saved = b.next
+    let n = u.tree.nodes[id]
+    match n.op {
+        .Num => b.load(dst, Value.num(u.tree.nums[n.a]))
+        .Str => b.load(dst, u.names[n.a])
+        .Regex => b.emit(REGEXP_LITERAL, dst, n.a, n.b)
+        .BigInt => b.emit(BIG, dst, n.a, 0)
+        .True => b.load(dst, TRUE)
+        .False => b.load(dst, FALSE)
+        .Null => b.load(dst, NULL)
+        .This | .NewTarget => {
+            if (n.op is .NewTarget || u.tree.in_function) && n.b != NIL && u.tree.scopes[0].kind is .Eval && u.tree.refs[n.b].binding == NIL {
+                read_ref(mut b, u, n.b, dst, n.op is .NewTarget)
+            } else if n.b == NIL || u.tree.refs[n.b].binding == NIL {
+                b.emit(MOV, dst, if n.op is .This { 2 } else { 4 }, 0)
+            } else { read_ref(mut b, u, n.b, dst, false) }
+        }
+        .Ident => read_ref(mut b, u, n.b, dst, false)
+        .Binary => {
+            // `a + b + c + …` leans to the left, and pages glue thousands of pieces together: from the innermost
+            // outwards, without going deeper for each.
+            let outer = left_spine(u, id, false)
+            let first = if outer.is_empty() { n } else { u.tree.nodes[u.tree.nodes[outer[outer.len() - 1]].a] }
+            let lhs = binary_left(mut b, u, first, dst)
+            let rhs = binary_rhs(mut b, u, first.b)
+            b.emit_raw(BIN + (first.flags.to_u32() & 31), dst, lhs, rhs)
+            let i = outer.len()
+            while i != 0 {
+                i -= 1
+                b.next = saved
+                let next = u.tree.nodes[outer[i]]
+                let right = binary_rhs(mut b, u, next.b)
+                b.emit_raw(BIN + (next.flags.to_u32() & 31), dst, dst, right)
+            }
+        }
+        .Unary => {
+            let arg = u.tree.nodes[n.a]
+            let flag = n.flags.to_u32() & 7
+            let folded = constant_value(u, id)
+            if !folded.is_empty() { b.load(dst, folded) }
+            else if flag == 6 && (arg.op is .Member | .Index) {
+                let obj = b.reg()
+                let k = b.reg()
+                if u.tree.nodes[arg.a].op is .Super {
+                    read_ref(mut b, u, u.tree.nodes[arg.a].a, obj, false)
+                    if arg.op is .Index { expr(mut b, u, arg.b, k) }
+                    b.emit(SUPER_BASE, obj, 1, 0)
+                } else {
+                    expr(mut b, u, arg.a, obj)
+                    if arg.op is .Member { b.load(k, u.names[arg.b]) } else { expr(mut b, u, arg.b, k) }
+                    b.emit(DEL, dst, obj, k)
+                }
+            } else if flag == 6 && arg.op is .Ident {
+                if b.locals.contains(u.tree.refs[arg.b].binding) { b.load(dst, FALSE) }
+                else { b.emit(DEL_NAME, dst, arg.a, 0) }
+            } else {
+                let from = local_read(b, u, arg)
+                if from == NIL {
+                    from = dst
+                    if flag == 4 && arg.op is .Ident { read_ref(mut b, u, arg.b, dst, true) }
+                    else { expr(mut b, u, n.a, dst) }
+                }
+                b.emit(UN, dst, from, flag)
+            }
+        }
+        .Cond => {
+            // `a ? b : c ? d : …` leans to the right.
+            let ends: Vec<u32> = []
+            let at = n
+            loop {
+                let other: Vec<u32> = []
+                branch(mut b, u, at.a, dst, false, mut other)
+                expr(mut b, u, at.b, dst)
+                ends.push(b.jump(JMP, 0))
+                for j in other { b.patch(j) }
+                b.next = saved
+                if !(u.tree.nodes[at.c].op is .Cond) || !b.error.is_empty() { break }
+                at = u.tree.nodes[at.c]
+            }
+            expr(mut b, u, at.c, dst)
+            for end in ends { b.patch(end) }
+        }
+        .And | .Or | .Coalesce => {
+            let outer = left_spine(u, id, true)
+            let first = if outer.is_empty() { n } else { u.tree.nodes[u.tree.nodes[outer[outer.len() - 1]].a] }
+            expr(mut b, u, first.a, dst)
+            let j = skip_logic(mut b, first.op, dst)
+            expr(mut b, u, first.b, dst)
+            b.patch(j)
+            let i = outer.len()
+            while i != 0 {
+                i -= 1
+                let next = u.tree.nodes[outer[i]]
+                let k = skip_logic(mut b, next.op, dst)
+                expr(mut b, u, next.b, dst)
+                b.patch(k)
+            }
+        }
+        .Seq => { for x in u.tree.list(n.a) { expr(mut b, u, x, dst) } }
+        .Function | .Arrow => b.emit(CLOSURE, dst, b.first + n.a, 0)
+        .Class => compile_class(mut b, u, n.a, dst, NIL)
+        .SuperCall => {
+            let sup = u.tree.nodes[n.b]
+            let f = b.reg()
+            read_ref(mut b, u, sup.b, f, false)
+            let target = b.reg()
+            read_ref(mut b, u, sup.c, target, false)
+            let args = b.reg()
+            b.emit(ARRAY, args, 0, 0)
+            array_items(mut b, u, n.a, args)
+            b.emit(SUPER_CALL, dst, f, args)
+            write_ref(mut b, u, sup.a, dst, true)
+            b.emit(INIT_INSTANCE, dst, f, 0)
+        }
+        .PrivateIn => {
+            let key = b.reg()
+            read_ref(mut b, u, n.c, key, false)
+            expr(mut b, u, n.b, dst)
+            b.emit(BRAND, dst, key, 1)
+        }
+        .Member | .Index | .Private => {
+            let p = direct_place(mut b, u, id)
+            read_place(mut b, u, p, dst)
+        }
+        .Chain => {
+            let start = b.optional.len()
+            expr(mut b, u, n.a, dst)
+            let done = b.jump(JMP, 0)
+            for i in start..b.optional.len() { let j = b.optional[i]; b.patch(j) }
+            b.optional.truncate(start)
+            b.load(dst, UNDEFINED)
+            b.patch(done)
+        }
+        .Assign | .AssignOp | .AssignAnd | .AssignOr | .AssignCoalesce | .Update => assignment(mut b, u, n, dst)
+        .Call | .New | .Tagged => call_expr(mut b, u, n, dst)
+        .Object | .Array | .Template => literal(mut b, u, n, dst)
+        .ImportCall => {
+            expr(mut b, u, n.a, dst)
+            let options = b.reg()
+            expr(mut b, u, n.b, options)
+            b.emit(IMPORT_CALL, dst, options, (n.flags & (js.ast.F_SOURCE | js.ast.F_DEFER)).to_u32())
+        }
+        .ImportMeta => b.emit(IMPORT_META, dst, 0, 0)
+        .Await => {
+            expr(mut b, u, n.a, dst)
+            await_value(mut b, dst)
+        }
+        .Yield | .YieldStar => yield_expr(mut b, u, n, dst)
+        .Paren => expr(mut b, u, n.a, dst)
+        _ => { b.error = "Unsupported expression ${n.op}" }
+    }
+    if n.op is .Call | .New | .Member | .Index | .Tagged | .Ident | .Assign | .SuperCall {
+        b.call_positions.push((b.here(), n.pos))
+    }
+    b.next = saved
+    b.depth -= 1
+}
+
+priv fn assignment(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    if u.tree.nodes[n.a].op is .Call {
+        // A web-compatible invalid reference still evaluates its callee and
+        // arguments. The right-hand side is never reached.
+        expr(mut b, u, n.a, dst)
+        b.emit(RAISE, dst, 1, 0)
+        return
+    }
+    if u.tree.nodes[n.a].op is .PatObject | .PatArray {
+        expr(mut b, u, n.b, dst)
+        pattern(mut b, u, n.a, dst, false)
+        return
+    }
+    let p = place(mut b, u, n.a)
+    if n.op is .Assign {
+        expr(mut b, u, n.b, dst)
+        infer_binding_name(mut b, u, n.a, n.b, dst)
+        write_place(mut b, u, p, dst, false)
+        return
+    }
+    if p.op == INDEX || p.op == SUPER_GET {
+        b.emit(COERCIBLE, p.base, 0, 0)
+        b.emit(TO_KEY, p.key, p.key, 0)
+    }
+    read_place(mut b, u, p, dst)
+    if n.op is .Update {
+        b.emit(AS_NUM, dst, dst, 0)
+        let next = if n.flags & js.ast.F_PREFIX == 0 { b.reg() } else { dst }
+        b.emit(UPDATE, next, dst, if n.flags & js.ast.F_DEC == 0 { 0 } else { 1 })
+        write_place(mut b, u, p, next, false)
+    } else if n.op is .AssignOp {
+        let rhs = binary_rhs(mut b, u, n.b)
+        b.emit_raw(BIN + (n.flags.to_u32() & 31), dst, dst, rhs)
+        write_place(mut b, u, p, dst, false)
+    } else {
+        let end = skip_logic(mut b, n.op, dst)
+        expr(mut b, u, n.b, dst)
+        infer_binding_name(mut b, u, n.a, n.b, dst)
+        write_place(mut b, u, p, dst, false)
+        b.patch(end)
+    }
+}
+
+priv fn call_expr(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    let f = b.reg()
+    let this = b.reg()
+    let callee = u.tree.nodes[n.a]
+    let bare = false
+    if callee.op is .Chain && (u.tree.nodes[callee.a].op is .Member | .Index | .Private) {
+        let start = b.optional.len()
+        let p = place(mut b, u, callee.a)
+        read_place(mut b, u, p, f)
+        b.emit(MOV, this, p.base, 0)
+        let done = b.jump(JMP, 0)
+        for i in start..b.optional.len() { let jump = b.optional[i]; b.patch(jump) }
+        b.optional.truncate(start)
+        b.load(f, UNDEFINED)
+        b.load(this, UNDEFINED)
+        b.patch(done)
+        b.next = this + 1
+    } else if callee.op is .Member && callee.flags & js.ast.F_OPTIONAL == 0 && !(u.tree.nodes[callee.a].op is .Super) {
+        let receiver = local_read(b, u, u.tree.nodes[callee.a])
+        let arg = NIL
+        let fuse = n.op is .Call && n.flags & js.ast.F_OPTIONAL == 0 && this < 256
+        if fuse {
+            let args = u.tree.list(n.b)
+            if args.len() == 1 {
+                arg = local_read(b, u, u.tree.nodes[args[0]])
+                fuse = arg < 255
+            } else { fuse = args.is_empty() }
+        }
+        // Only a register read with no TDZ check can move across lookup.
+        // Keep the receiver live in its own register while getters run.
+        if !fuse || receiver >= 256 {
+            expr(mut b, u, callee.a, this)
+            receiver = this
+        }
+        let key = b.site(Value { bits: u.keys[callee.b].bits })
+        if fuse {
+            b.sites[key].scratch = f.to_u8()
+            if arg != NIL {
+                let _ = b.reg()
+                b.sites[key].parameter = (arg + 1).to_u8()
+            }
+            b.emit(INVOKE, dst, receiver, key)
+            return
+        }
+        b.emit(GET, f, this, key)
+    } else if (callee.op is .Member | .Index | .Private) || (callee.op is .Ident && u.tree.refs[callee.b].dynamic) {
+        let p = place(mut b, u, n.a)
+        read_place(mut b, u, p, f)
+        b.emit(if p.op == READ_AT { WITH_THIS } else { MOV }, this, p.base, 0)
+        b.next = this + 1
+    } else {
+        expr(mut b, u, n.a, f)
+        bare = n.op is .Call && n.flags & js.ast.F_EVAL == 0
+        if !bare { b.load(this, UNDEFINED) }
+    }
+    if n.flags & js.ast.F_OPTIONAL != 0 {
+        let j = b.jump(JNULL, f)
+        b.optional.push(j)
+    }
+    if n.op is .Tagged {
+        let template = u.tree.nodes[n.b]
+        let site = b.reg()
+        b.templates.push((b.values.len().to_u32(), n.b))
+        b.shared_values = b.values.len().to_u32()
+        b.load(site, UNDEFINED)
+        b.shared_values += 1
+        for x in u.tree.list(template.c) {
+            let arg = b.reg()
+            expr(mut b, u, x, arg)
+        }
+        b.emit(CALL, dst, f, u.tree.list(template.c).len().to_u32() + 1)
+        return
+    }
+    let spread = false
+    for x in u.tree.list(n.b) { if u.tree.nodes[x].op is .Spread { spread = true } }
+    if spread {
+        if bare { b.load(this, UNDEFINED) }
+        let list = b.reg()
+        b.emit(ARRAY, list, 0, 0)
+        array_items(mut b, u, n.b, list)
+        b.emit(if n.op is .New { NEW_LIST } else if n.flags & js.ast.F_EVAL != 0 { DIRECT_LIST } else { CALL_LIST }, dst, f, list)
+    } else {
+        for x in u.tree.list(n.b) {
+            let arg = b.reg()
+            expr(mut b, u, x, arg)
+        }
+        b.emit(if n.op is .New { NEW } else if n.flags & js.ast.F_EVAL != 0 { DIRECT } else if bare { BARE_CALL } else { CALL }, dst, f, u.tree.list(n.b).len().to_u32())
+    }
+}
+
+priv fn array_items(mut b: Builder, u: Unit, items: u32, dst: u32) {
+    let r = b.reg()
+    for x in u.tree.list(items) {
+        if x == NIL { b.load(r, EMPTY); b.emit(APPEND, dst, r, 0); continue }
+        let item = u.tree.nodes[x]
+        let spread = item.op is .Spread
+        expr(mut b, u, if spread { item.a } else { x }, r)
+        b.emit(if spread { SPREAD } else { APPEND }, dst, r, 0)
+    }
+}
+
+priv fn literal(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    if n.op is .Array {
+        let ids = u.tree.list(n.a)
+        let small = ids.len() <= 16 && b.next < 100
+        for x in ids { if x == NIL || u.tree.nodes[x].op is .Spread { small = false } }
+        if !small {
+            b.emit(ARRAY, dst, 0, 0)
+            array_items(mut b, u, n.a, dst)
+            return
+        }
+        // Evaluate the items side by side, then make the array at its final size.
+        let from = b.next
+        for x in ids { let r = b.reg(); expr(mut b, u, x, r) }
+        b.emit(ARRAY, dst, ids.len().to_u32(), from)
+    } else if n.op is .Object {
+        if record_literal(mut b, u, n.a, dst) { return }
+        b.emit(OBJECT, dst, 0, 0)
+        let k = b.reg()
+        let v = b.reg()
+        for x in u.tree.list(n.a) {
+            let p = u.tree.nodes[x]
+            if p.op is .Spread {
+                expr(mut b, u, p.a, v)
+                b.emit(COPY, dst, v, 0)
+                continue
+            }
+            expr(mut b, u, p.a, k)
+            b.emit(TO_KEY, k, k, 0)
+            expr(mut b, u, p.b, v)
+            if p.flags & (js.ast.F_METHOD | js.ast.F_GETTER | js.ast.F_SETTER) != 0 { b.emit(HOME, v, dst, k) }
+            else if anonymous(u, p.b) && p.flags & js.ast.F_PROTO == 0 { b.emit(NAME_VALUE, v, k, 1) }
+            let op = if p.flags & js.ast.F_PROTO != 0 { PROTO }
+                else if p.flags & js.ast.F_GETTER != 0 { ACCESS }
+                else if p.flags & js.ast.F_SETTER != 0 { METHOD }
+                else { DEFINE }
+            b.emit(op, dst, k, v)
+        }
+    } else {
+        let r = b.reg()
+        b.load(dst, u.names[u.tree.list(n.a)[0]])
+        let i: u64 = 1
+        for x in u.tree.list(n.c) {
+            expr(mut b, u, x, r)
+            b.emit(TO_TEXT, r, r, 0)
+            b.emit(BIN, dst, dst, r)
+            b.load(r, u.names[u.tree.list(n.a)[i]])
+            b.emit(BIN, dst, dst, r)
+            i += 1
+        }
+    }
+}
+
+priv const RECORD: u32 = 116
+
+/// Whether string `id` may be an array index as a key.
+priv fn looks_like_index(u: Unit, id: u32) -> bool {
+    let t = u.tree.str(id)
+    !t.is_empty() && t.len() <= 10 && t[0] >= '0' && t[0] <= '9'
+}
+
+/// Literals with known, distinct data keys fit in the inline slots
+/// of one object. Evaluate their values in order, then
+/// allocate with the final shape. No method can observe a partial object.
+priv fn record_literal(mut b: Builder, u: Unit, list: u32, dst: u32) -> bool {
+    let ids = u.tree.list(list)
+    if ids.len() == 0 || ids.len() > 32 || (ids.len() > 4 && b.next > 100) { return false }
+    for i in 0..ids.len() {
+        let p = u.tree.nodes[ids[i]]
+        if !(p.op is .Prop) || p.flags & ~js.ast.F_SHORTHAND != 0 { return false }
+        let k = u.tree.nodes[p.a]
+        if !(k.op is .Str) || looks_like_index(u, k.a) { return false }
+        if u.tree.nodes[p.b].op is .Class { return false }
+        for j in 0..i {
+            if u.tree.nodes[u.tree.nodes[ids[j]].a].a == k.a { return false }
+        }
+    }
+    let from = b.next
+    for id in ids {
+        let r = b.reg()
+        let p = u.tree.nodes[id]
+        expr(mut b, u, p.b, r)
+        if anonymous(u, p.b) { b.emit(NAME_VALUE, r, u.tree.nodes[p.a].a, 0) }
+    }
+    b.emit(RECORD, dst, NIL, from)
+    b.records.push((b.code.len().to_u32() - 2, list))
+    true
+}
+
+priv fn literal_shape(mut rt: Runtime, unit: u32, list: u32) -> u32 {
+    let n = rt.units[unit].tree.list(list).len()
+    let shape = rt.root_shape(rt.proto(P_OBJECT).ix(), CLASS_OBJECT, 0, std.num.max(4u64, n).to_u32())
+    for i in 0..n {
+        let id = rt.units[unit].tree.list(list)[i]
+        let key = rt.units[unit].tree.nodes[id].a
+        let name = rt.units[unit].tree.nodes[key].a
+        let k = rt.unit_key(unit, name)
+        shape = rt.shape_with(shape, k, PLAIN)
+    }
+    shape
+}

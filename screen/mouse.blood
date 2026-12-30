@@ -1,0 +1,199 @@
+/// Marking text with the mouse and copying it, and moving through the conversation.
+namespace vein
+
+/// How long the view rests between two steps while the mouse holds it at an edge.
+pub const NUDGE: std.time.Duration = std.time.millis(40)
+
+fn Screen.mouse(mut s: Screen, kind: u8, button: u8, col: u64, row: u64, mut out: Vec<Do>) {
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        s.scroll(if kind == terminal.MOUSE_SCROLL_UP { -3 } else { 3 })
+        s.stretch()
+        return
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        s.unmark()
+        s.flash = ""
+        s.pointer_col = col
+        s.pointer_row = row
+        if !s.picking() && s.trust.len() == 0 && row < s.rows { s.grip = s.spot() }
+    } else if kind == terminal.MOUSE_DRAG && s.grip.is_some() {
+        s.pointer_col = col
+        s.pointer_row = row
+        if !s.at_edge() { s.nudges = 0 }
+        s.stretch()
+        s.hold(mut out)
+    } else if kind == terminal.MOUSE_RELEASE && s.grip.is_some() {
+        s.grip = .None
+        s.nudges = 0
+        s.copy_mark(mut out)
+    }
+}
+
+fn Screen.unmark(mut s: Screen) {
+    s.mark = .None
+    s.grip = .None
+    s.nudges = 0
+}
+
+/// Whether the pointer is where the view should move on under it.
+priv fn Screen.at_edge(s: Screen) -> bool { s.pointer_row == 0 || s.pointer_row + 1 >= s.rows }
+
+/// What is under the pointer, or the nearest text to it. None in an empty conversation.
+priv fn Screen.spot(mut s: Screen) -> Option<Spot> {
+    if s.width == 0 || s.at_item >= s.items.len() { return .None }
+    let (col, row) = (s.pointer_col, s.pointer_row)
+    // The conversation is set in by one cell.
+    let cell = col - std.num.min(col, 1)
+    let left = std.num.min(row, s.rows - 1) + s.at_line
+    let i = s.at_item
+    while left >= s.height(i) {
+        if i + 1 == s.items.len() { return .Some(Spot { item: i, line: s.height(i) - 1, cell: s.width }) }
+        left -= s.height(i)
+        i += 1
+    }
+    .Some(Spot { item: i, line: left, cell })
+}
+
+/// Takes the mark to where the pointer is.
+priv fn Screen.stretch(mut s: Screen) {
+    let .Some(from) = s.grip else { return }
+    let .Some(to) = s.spot() else { return }
+    // A click that shook a little marks nothing.
+    if s.mark.is_some() || from != to { s.mark = .Some(Marked { from, to }) }
+}
+
+/// Asks for the next step of the view while the pointer stays at an edge.
+priv fn Screen.hold(mut s: Screen, mut out: Vec<Do>) {
+    if s.nudging || s.grip.is_none() || s.mark.is_none() || !s.at_edge() { return }
+    s.nudging = true
+    out.push(Do.Aid { aid: .Pause })
+}
+
+fn Screen.nudge(mut s: Screen, mut out: Vec<Do>) {
+    s.nudging = false
+    if s.grip.is_none() || !s.at_edge() { return }
+    let up = s.pointer_row == 0
+    if if up { s.at_item == 0 && s.at_line == 0 } else { s.follow } { return }
+    // Slowly at first, so that a line can be aimed at.
+    s.nudges += 1
+    let by = std.num.min(1 + s.nudges / 8, 12).to_i64()
+    s.scroll(if up { -by } else { by })
+    s.stretch()
+    s.hold(mut out)
+}
+
+fn Screen.copy_mark(mut s: Screen, mut out: Vec<Do>) {
+    let .Some(m) = s.mark else { return }
+    let (a, b) = m.ends()
+    let text = ""
+    let first = true
+    for i in a.item..std.num.min(b.item + 1, s.items.len()) {
+        for k in 0..s.height(i) {
+            if m.on_line(i, k) is .Some((lo, hi)) {
+                s.items[i].lines[k].take(mut text, lo, hi, first)
+                first = false
+            }
+        }
+    }
+    let text = text.trim_end().clone()
+    if text.trim().len() > 0 { s.send_copy(text, lines_in(text), mut out) }
+}
+
+fn Screen.send_copy(mut s: Screen, text: str, what: str, mut out: Vec<Do>) {
+    s.copying = what.clone()
+    out.push(Do.Aid { aid: .Copy { text: text.clone() } })
+}
+
+priv fn lines_in(text: str) -> str {
+    let n = count_lines(text)
+    if n == 1 { "1 line" } else { "$n lines" }
+}
+
+/// Everything in the conversation as plain text, tool output and errors in full.
+fn Screen.whole(s: Screen) -> str {
+    let parts: Vec<str> = []
+    for it in s.items {
+        let text = clean(it.text).trim_end().clone()
+        match it.kind {
+            .User => parts.push("> ${text.replace("\n", "\n> ")}${if it.pictures > 0 { " [pictures: ${it.pictures}]" } else { "" }}")
+            .Say | .Note => if text.trim().len() > 0 { parts.push(text) }
+            .Summary => parts.push("[${it.args}]\n$text")
+            .Help => {}
+            .Tool => {
+                let p = Page { lines: [], width: 1000000 }
+                p.tool(it.name, it.args, .Open, true)
+                let call = ""
+                for i in 0..p.lines.len() { p.lines[i].take(mut call, 0, 1000000, i == 0) }
+                parts.push("${call.trim_end()}${if it.bad { " (failed)" } else { "" }}${if text.trim().len() > 0 { "\n$text" } else { "" }}")
+            }
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Moves the conversation by `by` rows; reaching the end follows it again.
+fn Screen.scroll(mut s: Screen, by: i64) {
+    // Nothing was drawn yet.
+    if s.width == 0 { return }
+    if by < 0 {
+        let up = (-by).to_u64()
+        while up > s.at_line && s.at_item > 0 {
+            up -= s.at_line
+            s.at_item -= 1
+            s.at_line = s.height(s.at_item)
+        }
+        s.at_line -= std.num.min(up, s.at_line)
+    } else {
+        s.at_line += by.to_u64()
+        while s.at_item < s.items.len() && s.at_line >= s.height(s.at_item) {
+            s.at_line -= s.height(s.at_item)
+            s.at_item += 1
+        }
+    }
+    s.follow = false
+    s.settle()
+}
+
+/// Lines of item `i` as last drawn. An item is laid out here, when it is first needed.
+fn Screen.height(mut s: Screen, i: u64) -> u64 {
+    let (width, full) = (s.width, s.full)
+    s.items[i].layout(width, full)
+    s.items[i].lines.len()
+}
+
+/// Follows the end when no more than what fits comes after the top of the view, and then moves the
+/// top to where the last lines fill the view.
+fn Screen.settle(mut s: Screen) {
+    if !s.follow {
+        let i = s.at_item
+        let below: u64 = 0
+        while i < s.items.len() && below <= s.rows {
+            let lines = s.height(i)
+            // It may have become shorter.
+            if i == s.at_item { s.at_line = std.num.min(s.at_line, lines - 1) }
+            below += lines - (if i == s.at_item { s.at_line } else { 0 })
+            i += 1
+        }
+        if below > s.rows { return }
+    }
+    s.follow = true
+    s.at_item = s.items.len()
+    s.at_line = 0
+    let left = s.rows
+    while left > 0 && s.at_item > 0 {
+        s.at_item -= 1
+        let lines = s.height(s.at_item)
+        s.at_line = lines - std.num.min(left, lines)
+        left -= std.num.min(left, lines)
+    }
+}
+
+/// Takes the width of the conversation. A place in the middle of a long item stays about there.
+fn Screen.widen(mut s: Screen, width: u64) {
+    if s.width == width { return }
+    s.width = width
+    s.unmark()
+    if s.follow || s.at_item >= s.items.len() { return }
+    let before = std.num.max(s.items[s.at_item].lines.len(), 1)
+    s.at_line = s.at_line * s.height(s.at_item) / before
+}
