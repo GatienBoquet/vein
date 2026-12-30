@@ -413,7 +413,7 @@ pub fn Reply.take(mut r: Reply, data: str) -> str fails { std.json.Bad } {
             let n = r.calls.len()
             let guess: u64 = if n == 0 { 0 } else if id.len() > 0 && r.calls[n - 1].id != id { n } else { n - 1 }
             let index = tc.u64_or("index", guess)?
-            if index > 255 { return added }
+            if index > 255 { continue }
             while r.calls.len() <= index { r.calls.push(ToolCall { args: std.bytes.Bytes.new() }) }
             if id.len() > 0 { r.calls[index].id = id }
             if tc.opt_field("function")? is .Some(f) {
