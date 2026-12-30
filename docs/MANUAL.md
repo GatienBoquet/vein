@@ -11,6 +11,8 @@ vein                                 # chat; asks for a model the first time
 vein -p --model MODEL "fix the failing test"     # one answer, then exit
 ```
 
+Use `@FILE` on the command line to attach an ordinary file up to 256 MiB. Pictures are limited to 15 MiB. Pipes and devices cannot be attached this way.
+
 For another server that speaks OpenAI's API, a local one included, name it:
 
 ```sh

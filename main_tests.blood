@@ -23,6 +23,21 @@ test "the nearest instructions come last" {
     }
 }
 
+test "file arguments read a picture and reject directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.png", png())?
+        assert read_files(["/a.png"])?.images[0].data == PNG64
+        std.sys.Fs.make_dir_all("/dir")?
+        assert (try read_files(["/dir"])).is_err()
+    }
+}
+
+test "a device is not an empty attachment" {
+    provide { std.sys.Host } {
+        assert (try read_files(["/dev/null"])).is_err()
+    }
+}
+
 test "file arguments become text for the prompt" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/n.txt", "one\ntwo\n")?
