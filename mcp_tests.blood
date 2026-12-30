@@ -96,6 +96,13 @@ test "results become text and images" {
     assert read_result("{}")?.text == "(no output)"
 }
 
+test "MCP accepts bare CR and split CRLF events" {
+    let e = McpEvents.new()
+    assert e.feed(b"data: a\r").len() == 0
+    let got = e.feed(b"\ndata: b\r\r")
+    assert got.len() == 1 && got[0].to_str()? == "a\nb"
+}
+
 test "events are put together from any pieces" {
     let e = McpEvents.new()
     assert e.feed(b"id: 7\r\nretry: 5\r\nda").len() == 0
