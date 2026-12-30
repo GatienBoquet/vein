@@ -29,6 +29,8 @@ vein --chatgpt                     # chat, or add -p for one answer
 vein --logout
 ```
 
+Run `--login` and `--logout` separately. Combining them leaves your sign-in unchanged and reports an error.
+
 To use the plan without `--chatgpt`, turn it on in `/settings`; `--api` then goes back to the key for one run.
 
 This uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) for open-source tools and personal projects that run locally. A paid or hosted app needs OpenAI's approval first. Usage counts against your plan: see <https://chatgpt.com/settings/usage>.

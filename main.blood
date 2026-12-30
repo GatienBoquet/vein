@@ -179,6 +179,7 @@ priv fn parse_args(argv: Vec<str>) -> Args fails { Usage } {
             _ => fail Usage { message: "unknown option $arg" }
         }
     }
+    if a.login && a.logout { fail Usage { message: "Choose either --login or --logout." } }
     a
 }
 

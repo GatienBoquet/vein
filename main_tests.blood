@@ -1,5 +1,10 @@
 namespace vein
 
+test "login and logout are mutually exclusive" {
+    assert (try parse_args(["--login", "--logout"])).is_err()
+    assert (try parse_args(["--logout", "--login"])).is_err()
+}
+
 test "options and prompt words are told apart" {
     let a = parse_args(["-p", "--model", "m", "fix", "it", "--mode", "json", "--", "-x"])?
     assert a.model == "m" && a.json && a.save
