@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import struct
@@ -160,7 +161,11 @@ class Bench:
             "VEIN_MODEL": "test-model",
             "VEIN_E2E": self.id,
         }
-        self.serve("mock.mjs", port, self.script, self.log)
+        try:
+            self.serve("mock.mjs", port, self.script, self.log)
+        except BaseException:
+            self.close()
+            raise
 
     # --- setting the scene
 
@@ -171,12 +176,24 @@ class Bench:
     def serve(self, file, *args):
         """Starts one of the servers here and waits until it listens."""
         node = shutil.which("node") or "node"
-        errors = open(self.root / f"{file}.err", "w+")
-        p = subprocess.Popen([node, str(HERE / file), *map(str, args)], stdout=subprocess.PIPE, stderr=errors, text=True, env={"PATH": os.environ["PATH"]})
+        errors = self.root / f"{file}.err"
+        with errors.open("w") as log:
+            p = subprocess.Popen([node, str(HERE / file), *map(str, args)], stdout=subprocess.PIPE, stderr=log, env={"PATH": os.environ["PATH"]})
         self.servers.append(p)
-        if p.stdout.readline().strip() != "ready":
-            errors.seek(0)
-            raise RuntimeError(f"{file} did not start: {errors.read()[-600:]}")
+        deadline = time.monotonic() + 10 * self.patience
+        reply = b""
+        with selectors.DefaultSelector() as selector:
+            selector.register(p.stdout, selectors.EVENT_READ)
+            while len(reply) < 1024 and selector.select(max(0, deadline - time.monotonic())):
+                chunk = os.read(p.stdout.fileno(), 1024)
+                if not chunk:
+                    break
+                reply += chunk
+                if b"\n" in reply:
+                    if reply.split(b"\n", 1)[0].strip() == b"ready":
+                        return
+                    break
+        raise RuntimeError(f"{file} did not start: {errors.read_text(errors='replace')[-600:]}")
 
     def file(self, path, content="", under=None):
         """Writes a file, by default into the project."""
