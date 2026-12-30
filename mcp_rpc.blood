@@ -269,6 +269,7 @@ priv fn clip(text: str) -> str {
 /// Puts the events of a `text/event-stream` body together from its pieces. The one in `http` caps a
 /// line at 1 MB, which an image passes easily.
 pub struct McpEvents {
+    priv after_cr: bool = false
     priv line: std.bytes.Bytes
     priv data: std.bytes.Bytes
     /// The last event id, for picking a broken stream up again.
@@ -287,13 +288,16 @@ pub fn McpEvents.feed(mut e: McpEvents, piece: [u8]) -> Vec<std.bytes.Bytes> {
     let out: Vec<std.bytes.Bytes> = []
     let at: u64 = 0
     while at < piece.len() {
-        let end = at
-        while end < piece.len() && piece[end] != '\n' { end += 1 }
+        if e.after_cr {
+            e.after_cr = false
+            if piece[at] == '\n' { at += 1; continue }
+        }
+        let end = std.bytes.find_byte2(piece, at, piece.len(), '\r', '\n')
         e.line.push_bytes(piece[at..end])
         if end == piece.len() { break }
+        e.after_cr = piece[end] == '\r'
         at = end + 1
         let line = std.mem.replace(mut e.line, std.bytes.Bytes.new())
-        if line.len() > 0 && line.byte(line.len() - 1) == '\r' { line.truncate(line.len() - 1) }
         if line.len() > 0 {
             e.field(line)
         } else if e.data.len() > 0 {
