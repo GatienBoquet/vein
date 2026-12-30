@@ -199,8 +199,8 @@ priv fn gather_helpers(calls: Vec<ToolCall>, from: u64, count: u64, booth: Booth
 
 priv fn report_of(a: script.Answer) -> ToolOut {
     match a {
-        .Text(s) => ToolOut { text: keep_head(s, MAX_LINES, MAX_BYTES).text.clone() }
-        .Failed(why) => ToolOut { text: why.clone(), is_error: true }
+        .Text(s) => ToolOut { text: clip(s) }
+        .Failed(why) => ToolOut { text: clip(why), is_error: true }
         _ => ToolOut { text: "" }
     }
 }
