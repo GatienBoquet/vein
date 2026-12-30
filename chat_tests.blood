@@ -26,6 +26,12 @@ test "a request is valid JSON with every message in it" {
     assert (v.get("messages")?).len() == 3 && (v.get("tools")?).len() == 4
 }
 
+test "an excessive call index does not discard its siblings" {
+    let r = Reply.new()
+    let _ = r.take(r#"{"choices":[{"delta":{"tool_calls":[{"index":256},{"index":0,"id":"a","function":{"name":"read"}}]}}]}"#)?
+    assert r.calls.len() == 1 && r.calls[0].id == "a"
+}
+
 test "whole calls without an index stay apart" {
     let r = Reply.new()
     let _ = r.take(r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}},{"id":"b","function":{"name":"bash","arguments":"{}"}}]}}]}"#)?
