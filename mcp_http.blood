@@ -1,8 +1,7 @@
 /// MCP over streamable HTTP: every message is a POST, answered with JSON or a stream of events.
 namespace vein
 
-pub fn McpLink.http_request(mut l: McpLink, id: u64, body: str, deadline: u64) -> str
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn McpLink.http_request(mut l: McpLink, id: u64, body: str, deadline: u64) -> str needs { Online }
     fails { McpError } {
     let events = McpEvents.new()
     if l.exchange(id, http.ClientRequest.post(l.server.url), body, mut events, deadline)? is .Some(result) { return result }
@@ -20,7 +19,7 @@ pub fn McpLink.http_request(mut l: McpLink, id: u64, body: str, deadline: u64) -
 
 /// One HTTP request, and the answer to request `id` if it is in the reply.
 priv fn McpLink.exchange(mut l: McpLink, id: u64, move req: http.ClientRequest, body: str, mut events: McpEvents, deadline: u64) -> Option<str>
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { Online }
     fails { McpError } {
     let s = l.http_open(move req, body, events.last_id, deadline)?
     defer Exchange.close(move s)
@@ -56,8 +55,7 @@ priv fn McpLink.exchange(mut l: McpLink, id: u64, move req: http.ClientRequest, 
 }
 
 /// Looks for the answer to request `id` in `text`, and serves what the server asks on the way.
-priv fn McpLink.take(mut l: McpLink, id: u64, text: [u8], deadline: u64) -> Option<str>
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn McpLink.take(mut l: McpLink, id: u64, text: [u8], deadline: u64) -> Option<str> needs { Online }
     fails { McpError } {
     for m in read_messages(text) {
         match m {
@@ -71,8 +69,7 @@ priv fn McpLink.take(mut l: McpLink, id: u64, text: [u8], deadline: u64) -> Opti
 }
 
 /// Posts a message that gets no answer.
-pub fn McpLink.http_send(mut l: McpLink, body: str, deadline: u64)
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn McpLink.http_send(mut l: McpLink, body: str, deadline: u64) needs { Online }
     fails { McpError } {
     let s = l.http_open(http.ClientRequest.post(l.server.url), body, "", deadline)?
     s.enough()
@@ -81,7 +78,7 @@ pub fn McpLink.http_send(mut l: McpLink, body: str, deadline: u64)
 
 /// Sends a request with everything the server needs to know us by.
 priv fn McpLink.http_open(mut l: McpLink, move req: http.ClientRequest, body: str, last_id: str, deadline: u64) -> Exchange
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { Online }
     fails { McpError } {
     let left = time_left(deadline)?
     try {
@@ -110,7 +107,7 @@ priv fn McpLink.http_open(mut l: McpLink, move req: http.ClientRequest, body: st
 priv fn http_failure(e: http.ClientError) -> McpError {
     match e {
         .Request { kind, .. } => match kind {
-            .Cancelled => McpError { message: STOPPED.clone() }
+            .Cancelled => McpError { message: STOPPED.clone(), kind: .Stopped }
             .Timeout { .. } => McpError { message: "it did not answer in time." }
             .Connect { detail } => McpError { message: "it could not be reached: $detail" }
             .Dns { host, .. } => McpError { message: "there is no address for $host." }
@@ -120,11 +117,10 @@ priv fn http_failure(e: http.ClientError) -> McpError {
     }
 }
 
-/// What a status other than success means here. An unknown session is over, so `lost` is set.
-priv fn McpLink.http_problem(l: McpLink, mut s: Exchange) -> McpError
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// What a status other than success means here. An unknown session is over, so the request may be sent again.
+priv fn McpLink.http_problem(l: McpLink, mut s: Exchange) -> McpError needs { Connected } {
     let status = s.status()
-    if status == 404 && l.session.len() > 0 { return McpError { message: "the session is over.", lost: true } }
+    if status == 404 && l.session.len() > 0 { return McpError { message: "the session is over.", kind: .Lost } }
     let place = s.header("location") ?? ""
     let body = s.read_all_text() ?? ""
     let bytes = std.bytes.of_str(body)
@@ -146,7 +142,7 @@ pub fn http_advice(status: u16, place: str, said: str) -> str {
 }
 
 /// Ends the session on the server, which may not care.
-pub fn McpLink.http_goodbye(mut l: McpLink) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn McpLink.http_goodbye(mut l: McpLink) needs { Online } {
     if l.session.len() == 0 { return }
     match move try l.http_open(http.ClientRequest.delete(l.server.url), "", "", seconds_from_now(1)) {
         .Ok(s) => Exchange.close(move s)

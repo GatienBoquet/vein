@@ -441,10 +441,6 @@ priv fn said_in(content: std.json.Cursor) -> str fails { std.json.Bad } {
     out
 }
 
-/// `overflow` means the conversation no longer fits the model's context. `wait_ms` is how long the
-/// server wants to be left alone, 0 when it does not say.
-pub struct ChatError { pub message: str, pub retry: bool = false, pub overflow: bool = false, pub wait_ms: u64 = 0 }
-
 /// The sentence meant for people in an error body, or else its beginning.
 pub fn server_words(body: str) -> str {
     let raw = keep_head(body, 40, 4000).text
@@ -467,28 +463,28 @@ pub fn server_words(body: str) -> str {
 }
 
 /// A request that got no answer, in plain words.
-pub fn no_answer(kind: http.RequestError) -> str {
+pub fn no_answer(kind: http.RequestError) -> ChatError {
     match kind {
-        .Cancelled => STOPPED.clone()
-        .Connect(detail) => "No connection to $detail. Check the network and the server's address."
-        .Dns { host, .. } => "There is no address for $host. Check the network and the server's address."
-        .Timeout { .. } => "The server did not answer in time."
-        .Tls { detail, .. } => "No secure connection: $detail. Vein needs a server with TLS 1.3 and a certificate this system trusts."
-        .InvalidUrl(detail) => "The server's address is not valid: $detail"
-        .Transport(detail) | .BodyRead(detail) => "The connection broke: $detail."
-        _ => "The request failed: $kind."
+        .Cancelled => stopped()
+        .Connect(detail) => passing("No connection to $detail. Check the network and the server's address.")
+        .Dns { host, .. } => passing("There is no address for $host. Check the network and the server's address.")
+        .Timeout { .. } => passing("The server did not answer in time.")
+        .Tls { detail, .. } => passing("No secure connection: $detail. Vein needs a server with TLS 1.3 and a certificate this system trusts.")
+        .InvalidUrl(detail) => passing("The server's address is not valid: $detail")
+        .Transport(detail) | .BodyRead(detail) => passing("The connection broke: $detail.")
+        _ => passing("The request failed: $kind.")
     }
 }
 
 /// What went wrong while a server handled a chat request. `status` is 0 for an error in the stream.
 pub fn chat_error(status: u16, body: str) -> ChatError {
     let detail = server_words(body)
-    let overflow = is_overflow(status, body)
-    ChatError {
-        message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }
-        retry: !overflow && passes(status, body)
-        overflow
-    }
+    ChatError { message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }, kind: fault_of(status, body) }
+}
+
+/// What a failed request comes down to. `status` is 0 for an error in the stream.
+pub fn fault_of(status: u16, body: str) -> Fault {
+    if is_overflow(status, body) { .Overflow } else if passes(status, body) { .Passing { wait_ms: 0 } } else { .Plain }
 }
 
 /// Codes that mean only one thing.
@@ -554,14 +550,14 @@ pub const NO_KEY: str = "none"
 
 /// Says first, in Vein's own words, what the user can do about an error that has a remedy.
 pub fn with_advice(m: Model, e: ChatError) -> ChatError {
-    let advice = if e.overflow {
+    let advice = if e.overflows() {
         "The conversation is too long for this model. Shorten it with /compact, or start again with /new."
-    } else if !e.retry && has_any(std.text.ascii_lower_str(e.message), THINKING_WORDS) {
+    } else if !e.passes() && has_any(std.text.ascii_lower_str(e.message), THINKING_WORDS) {
         if m.thinking.len() > 0 { "The server did not accept the thinking level \"${m.thinking}\" for ${m.id}. Choose another with /thinking." } else { "The server wants another thinking level for ${m.id}. Choose one with /thinking." }
     } else if m.plan.len() == 0 && m.key == NO_KEY && e.message.starts_with("HTTP 401") {
         "The server wants an API key: set OPENAI_API_KEY. To use a ChatGPT plan instead, run vein --login, then vein --chatgpt."
     } else { "" }
-    ChatError { message: if advice.len() > 0 { "$advice\n${e.message}" } else { e.message.clone() }, retry: e.retry, overflow: e.overflow, wait_ms: e.wait_ms }
+    ChatError { message: if advice.len() > 0 { "$advice\n${e.message}" } else { e.message.clone() }, kind: e.kind }
 }
 
 /// How long a server that refused asks to be left alone, in milliseconds.
@@ -581,8 +577,7 @@ pub fn wait_of(ms: Option<str>, secs: Option<str>) -> u64 {
 
 /// Sends the conversation and streams the reply, calling `on_piece` with each piece as it comes. `extra`
 /// holds the specs of tools beside `TOOL_SPECS`.
-pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece -> ()) -> Reply
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece -> ()) -> Reply needs { Asking }
     fails { ChatError } {
     let r = Reply.new()
     let plan = m.plan.len() > 0
@@ -604,7 +599,7 @@ pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece 
             let status = s.status()
             let body = s.read_all_text() ?? ""
             let e = if plan { plan_error(status, body) } else { chat_error(status, body) }
-            e.wait_ms = asked_wait(s)
+            if e.passes() { e.kind = .Passing { wait_ms: asked_wait(s) } }
             fail e
         }
         let parser = http.SseParser.new()
@@ -625,17 +620,17 @@ pub fn chat(m: Model, system: str, h: History, extra: Vec<str>, on_piece: Piece 
                 s.enough()
                 break
             }
-            if stream_error(ev.data)? is .Some(e) { { let full = is_overflow(0, ev.data); fail ChatError { message: "The server reported: $e", overflow: full, retry: !full && passes(0, ev.data) } } }
+            if stream_error(ev.data)? is .Some(e) { fail ChatError { message: "The server reported: $e", kind: fault_of(0, ev.data) } }
             let added = r.take(ev.data)?
             if added.len() > 0 { on_piece(Piece.Text { delta: added }) }
         }
-        if !done && r.finish.len() == 0 { fail ChatError { message: "The stream ended before the reply did.", retry: true } }
+        if !done && r.finish.len() == 0 { fail passing("The stream ended before the reply did.") }
         r.check_end(m.window)?
     } catch {
-        ChatError { message, retry, overflow, wait_ms } => fail with_advice(m, ChatError { message, retry, overflow, wait_ms })
+        ChatError { message, kind } => fail with_advice(m, ChatError { message, kind })
         std.json.Bad { .. } => fail ChatError { message: "The server sent an event that is not valid JSON." }
-        http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind), retry: true }
-        http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind.", retry: true }
+        http.ClientError.Request { kind, .. } => fail no_answer(kind)
+        http.ClientError.Response { kind, .. } => fail passing("The server's answer could not be read: $kind.")
         _ => fail ChatError { message: "The API key has characters a header can't hold." }
     }
     for i in 0..r.calls.len() {
@@ -650,12 +645,12 @@ pub fn Reply.check_end(mut r: Reply, window: u64) fails { ChatError } {
     // Servers that count from one, or skip a number, leave a gap.
     r.calls.retain({ c => c.name.len() > 0 || c.id.len() > 0 || c.args.len() > 0 })
     match r.finish {
-        "error" | "network_error" | "abort" => fail ChatError { message: "The server broke off the reply.", retry: true }
+        "error" | "network_error" | "abort" => fail passing("The server broke off the reply.")
         "content_filter" | "safety" => fail ChatError { message: "The server's content filter stopped the reply." }
         "length" => {
             // Some servers let a conversation that fills the context through and have no room left to answer.
             if r.text.len() == 0 && r.calls.len() == 0 && window > 0 && r.input >= window - window / 50 {
-                fail ChatError { message: "The conversation fills the model's context.", overflow: true }
+                fail too_much("The conversation fills the model's context.")
             }
         }
         _ => {}
@@ -673,8 +668,7 @@ pub fn stream_error(data: str) -> Option<str> fails { std.json.Bad } {
 }
 
 /// Asks the server which models it has: the quickest way to test an address and a key.
-pub fn list_models(m: Model) -> Vec<ModelInfo>
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+pub fn list_models(m: Model) -> Vec<ModelInfo> needs { Asking }
     fails { ChatError } {
     let plan = m.plan.len() > 0
     let key = if plan { plan_token(m.plan)? } else { m.key.clone() }
@@ -690,9 +684,9 @@ pub fn list_models(m: Model) -> Vec<ModelInfo>
         if !s.is_ok() { fail with_advice(m, chat_error(s.status(), body)) }
         read_models(body, plan)?
     } catch {
-        ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
+        ChatError { message, kind } => fail ChatError { message, kind }
         std.json.Bad { .. } => fail ChatError { message: "The model list is not in the OpenAI format." }
-        http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind) }
+        http.ClientError.Request { kind, .. } => fail no_answer(kind)
         http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind." }
         _ => fail ChatError { message: "The API key has characters a header can't hold." }
     }

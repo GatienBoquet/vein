@@ -76,8 +76,7 @@ priv fn do_step(fd: std.os.Fd, step: str) -> bool needs { std.sys.Net, std.sys.C
 }
 
 /// Makes one call for each step after another and tells how they went: `ok`, or the error.
-priv fn call_awkward(script: Vec<str>, times: u64, line: u64) -> (Vec<str>, Seen)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+priv fn call_awkward(script: Vec<str>, times: u64, line: u64) -> (Vec<str>, Seen) needs { Asking, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -99,7 +98,7 @@ priv fn call_awkward(script: Vec<str>, times: u64, line: u64) -> (Vec<str>, Seen
             }
             match move got {
                 .Ok(r) => out.push(std.text.from_utf8_lossy(r.text.view_of()))
-                .Err(e) => out.push("${if e.retry { "again: " } else { "" }}${e.message}")
+                .Err(e) => out.push("${if e.passes() { "again: " } else { "" }}${e.message}")
             }
         }
         done.store(true, .SeqCst)

@@ -241,8 +241,7 @@ priv fn origin_of(url: str) -> str {
 }
 
 /// Sends `req` over the connection its line kept, or else over a new one.
-pub fn Exchange.open(reuse: Reuse, move req: http.ClientRequest, config: http.StreamConfig) -> Exchange
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn Exchange.open(reuse: Reuse, move req: http.ClientRequest, config: http.StreamConfig) -> Exchange needs { Online, DeadPeer }
     fails { http.ClientError, http.InvalidHeader } {
     let place = origin_of(req.url)
     if reuse.line > 0 { req = (move req).with_header("Connection", "keep-alive")? }
@@ -265,12 +264,12 @@ pub fn Exchange.open(reuse: Reuse, move req: http.ClientRequest, config: http.St
 }
 
 priv fn fresh_reply(req: http.ClientRequest, config: http.StreamConfig, held: std.sync.Mutex<Held>) -> Result<http.HttpStream, http.ClientError>
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { Online } {
     provide { LineNet(held), LineTls(held) } { try http.HttpStream.open(req, config) }
 }
 
 priv fn reply_over(move wire: Wire, req: http.ClientRequest, config: http.StreamConfig, held: std.sync.Mutex<Held>) -> Result<http.HttpStream, http.ClientError>
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { Online } {
     match move wire {
         .Clear { fd } => provide { LineNet(held), LineTls(held) } { try http.HttpStream.open_fd(move fd, req, config) }
         .Sealed { stream } => provide { LineNet(held), LineTls(held) } { try http.HttpStream.open_tls(move stream, req, config) }
@@ -295,8 +294,7 @@ priv fn lost_unheard(e: http.ClientError, held: std.sync.Mutex<Held>) -> bool {
 }
 
 /// The line's connection, if it leads to `place` and is still good for a request.
-priv fn idle_wire(reuse: Reuse, place: str, held: std.sync.Mutex<Held>) -> Wire
-    needs { http.Tls, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn idle_wire(reuse: Reuse, place: str, held: std.sync.Mutex<Held>) -> Wire needs { Connected, DeadPeer } {
     let Kept { place: led, since, socket, wire } = swap_line(reuse.line, Kept { wire: Wire.None })
     let idle = idle_ms(since, Moment.now()) ?? std.i64.MAX
     if led != place || idle > (if reuse.again { IDLE_MS } else { IDLE_ONCE_MS }) {
@@ -317,8 +315,7 @@ priv fn idle_wire(reuse: Reuse, place: str, held: std.sync.Mutex<Held>) -> Wire
 }
 
 /// Reads the end of a body that should have arrived by now, and gives back the connection.
-priv fn finish_rest(move reply: http.HttpStream, wait_ms: i64, held: std.sync.Mutex<Held>) -> Wire
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn finish_rest(move reply: http.HttpStream, wait_ms: i64, held: std.sync.Mutex<Held>) -> Wire needs { Connected } {
     let until = std.sys.Clock.now() + wait_ms.to_u64() * 1000000
     held.with { mut h => h.until = until }
     let most = reply.bytes_read() + REST_MAX
@@ -365,54 +362,47 @@ pub fn Exchange.status(x: Exchange) -> u16 { x.reply.status() }
 pub fn Exchange.is_ok(x: Exchange) -> bool { x.reply.is_ok() }
 pub fn Exchange.header(x: Exchange, name: str) -> Option<str> { x.reply.header(name) }
 
-pub fn Exchange.next_sse(mut x: Exchange, mut parser: http.SseParser) -> Option<http.SseEvent>
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn Exchange.next_sse(mut x: Exchange, mut parser: http.SseParser) -> Option<http.SseEvent> needs { Connected }
     fails { http.ClientError } {
     errdefer { x.broken = true }
     on_line_next_sse(mut x.reply, x.held, mut parser)?
 }
 
 priv fn on_line_next_sse(mut reply: http.HttpStream, held: std.sync.Mutex<Held>, mut parser: http.SseParser) -> Option<http.SseEvent>
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { Connected }
     fails { http.ClientError } {
     provide { LineNet(held), LineTls(held) } { reply.next_sse(mut parser)? }
 }
 
-pub fn Exchange.next_chunk(mut x: Exchange) -> Option<Vec<u8>>
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn Exchange.next_chunk(mut x: Exchange) -> Option<Vec<u8>> needs { Connected }
     fails { http.ClientError } {
     errdefer { x.broken = true }
     on_line_next_chunk(mut x.reply, x.held)?
 }
 
-priv fn on_line_next_chunk(mut reply: http.HttpStream, held: std.sync.Mutex<Held>) -> Option<Vec<u8>>
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn on_line_next_chunk(mut reply: http.HttpStream, held: std.sync.Mutex<Held>) -> Option<Vec<u8>> needs { Connected }
     fails { http.ClientError } {
     provide { LineNet(held), LineTls(held) } { reply.next_chunk()? }
 }
 
-pub fn Exchange.read_all_bytes(mut x: Exchange) -> Vec<u8>
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn Exchange.read_all_bytes(mut x: Exchange) -> Vec<u8> needs { Connected }
     fails { http.ClientError } {
     errdefer { x.broken = true }
     on_line_read_all_bytes(mut x.reply, x.held)?
 }
 
-priv fn on_line_read_all_bytes(mut reply: http.HttpStream, held: std.sync.Mutex<Held>) -> Vec<u8>
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn on_line_read_all_bytes(mut reply: http.HttpStream, held: std.sync.Mutex<Held>) -> Vec<u8> needs { Connected }
     fails { http.ClientError } {
     provide { LineNet(held), LineTls(held) } { reply.read_all_bytes()? }
 }
 
-pub fn Exchange.read_all_text(mut x: Exchange) -> str
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn Exchange.read_all_text(mut x: Exchange) -> str needs { Connected }
     fails { http.ClientError } {
     errdefer { x.broken = true }
     on_line_read_all_text(mut x.reply, x.held)?
 }
 
-priv fn on_line_read_all_text(mut reply: http.HttpStream, held: std.sync.Mutex<Held>) -> str
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn on_line_read_all_text(mut reply: http.HttpStream, held: std.sync.Mutex<Held>) -> str needs { Connected }
     fails { http.ClientError } {
     provide { LineNet(held), LineTls(held) } { reply.read_all_text()? }
 }
@@ -421,7 +411,7 @@ priv fn on_line_read_all_text(mut reply: http.HttpStream, held: std.sync.Mutex<H
 pub fn Exchange.enough(mut x: Exchange) { x.enough = true }
 
 /// Keeps the connection when it can carry another request, and closes it otherwise.
-pub fn Exchange.close(move x: Exchange) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Exchange.close(move x: Exchange) needs { Connected } {
     let Exchange { reply, held, line, place, broken, enough } = move x
     let socket = held.with { h => h.socket }
     let lasts = line > 0 && !broken && stays_open(reply)
@@ -435,11 +425,11 @@ pub fn Exchange.close(move x: Exchange) needs { http.Tls, std.sys.Net, std.sys.P
     if lasts && whole { keep(line, place, socket, move wire) } else { wire.close() }
 }
 
-priv fn on_line_close(move reply: http.HttpStream, held: std.sync.Mutex<Held>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn on_line_close(move reply: http.HttpStream, held: std.sync.Mutex<Held>) needs { Connected } {
     provide { LineNet(held), LineTls(held) } { http.HttpStream.close(move reply) }
 }
 
-priv fn keep(line: u64, place: str, socket: i32, move wire: Wire) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn keep(line: u64, place: str, socket: i32, move wire: Wire) needs { Connected } {
     let Kept { wire: old, .. } = swap_line(line, Kept { place: place.clone(), since: Moment.now(), socket, wire })
     old.close()
 }

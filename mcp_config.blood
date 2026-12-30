@@ -96,12 +96,17 @@ pub fn McpConfig.resolve(mut c: McpConfig, env: Vec<(str, str)>) {
     c.servers = good
 }
 
-/// Why something about an MCP server failed. With `lost` the request never reached the server and
-/// the connection is gone, so it may be sent again on a new one.
-pub struct McpError {
-    pub message: str
-    pub lost: bool = false
+@derive(Copy, Eq)
+pub enum McpFault {
+    Plain
+    /// The request never reached the server and the connection is gone, so it may be sent again on a new one.
+    Lost
+    /// The user stopped it.
+    Stopped
 }
+
+/// Why something about an MCP server failed.
+pub struct McpError { pub message: str, pub kind: McpFault = .Plain }
 
 priv fn field_name(f: std.json.Field) -> str {
     let quoted = std.bytes.Bytes.new()

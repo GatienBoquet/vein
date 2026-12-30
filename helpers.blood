@@ -29,14 +29,34 @@ pub enum End {
     Ask { id: str, name: str, args: str, doubt: Option<str> }
 }
 
-/// Asks from another task whether a call may run. `turn` holds something while no question is open: whoever takes it asks, and puts
-/// it back, so that the next one in `words` is the answer.
-priv fn ask_booth(ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>, move question: End) -> Word {
+/// What tasks that work for an agent and the one that speaks for it say to each other.
+pub struct Booth {
+    pub ends: std.sync.Channel<End>
+    pub words: std.sync.Channel<Word>
+    /// Holds something while no question is open: whoever takes it asks, and puts it back, so that the next one in `words` is the
+    /// answer.
+    priv turn: std.sync.Channel<bool>
+}
+
+pub fn Booth.open() -> Booth {
+    let b = Booth { ends: std.sync.Channel.unbounded<End>(), words: std.sync.Channel.unbounded<Word>(), turn: std.sync.Channel.unbounded<bool>() }
+    let _ = b.turn.send(true)
+    b
+}
+
+pub fn Booth.release(move b: Booth) {
+    std.sync.Channel.release(b.ends)
+    std.sync.Channel.release(b.words)
+    std.sync.Channel.release(b.turn)
+}
+
+/// Asks from another task whether a call may run.
+priv fn Booth.ask(b: Booth, move question: End) -> Word {
     try {
-        let _ = turn.recv()?
-        let _ = ends.send(move question)
-        let word = words.recv()?
-        let _ = turn.send(true)
+        let _ = b.turn.recv()?
+        let _ = b.ends.send(move question)
+        let word = b.words.recv()?
+        let _ = b.turn.send(true)
         word
     } catch { std.sync.ChannelClosed {} => .No { why: STOPPED } }
 }
@@ -67,8 +87,8 @@ priv fn task_of(args: str) -> Option<(str, str)> {
 }
 
 /// Runs one subagent to its end. `id` is that of the call.
-pub fn run_helper(start: Agent, id: str, args: str, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>) -> script.Answer
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+pub fn run_helper(start: Agent, id: str, args: str, booth: Booth) -> script.Answer
+    needs { Working } {
     let .Some((_, prompt)) = task_of(args) else { return .Failed("The arguments for agent are not valid. It takes title and prompt.") }
     let a = start.clone()
     a.model.line = new_line()
@@ -81,17 +101,18 @@ pub fn run_helper(start: Agent, id: str, args: str, ends: std.sync.Channel<End>,
             Input.of(prompt),
             { e =>
                 if e is .Reply { text, .. } { if text.trim().len() > 0 { last = text.trim().clone() } }
-                if heard_of(id, e) is .Some(event) { let _ = ends.send(End.Say { event }) }
+                if heard_of(id, e) is .Some(event) { let _ = booth.ends.send(End.Say { event }) }
             },
-            { name, args, doubt => ask_booth(ends, words, turn, End.Ask { id: "$SUB$id/", name: name.clone(), args: args.clone(), doubt: doubt.clone() }) },
+            { name, args, doubt => booth.ask(End.Ask { id: "$SUB$id/", name: name.clone(), args: args.clone(), doubt: doubt.clone() }) },
             { => [] },
         )?
         return .Text(if last.len() > 0 { last } else { "(It ended without a report.)" })
     } catch {
-        ChatError { message, .. } => message
-        std.sys.IoError { path, kind } => io_message(std.sys.IoError { path, kind })
+        ChatError { message, kind } => ChatError { message, kind }
+        std.sys.IoError { path, kind } => io_error(std.sys.IoError { path, kind })
     }
-    .Failed(if why == STOPPED { why } else { "The subagent failed: $why${if last.len() > 0 { "\n\nThe last it said:\n\n$last" } else { "" }}" })
+    if why.is_stop() { return .Failed(why.message) }
+    .Failed("The subagent failed: ${why.message}${if last.len() > 0 { "\n\nThe last it said:\n\n$last" } else { "" }}")
 }
 
 /// What the agent's side hears of an event of the subagent that call `id` started.
@@ -107,13 +128,13 @@ priv fn heard_of(id: str, e: Event) -> Option<Event> {
 }
 
 /// Passes on what a subagent said or asked. The answer is false for the end of a call, which is for the caller.
-pub fn pass_on(words: std.sync.Channel<Word>, e: End, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> bool {
+pub fn Booth.pass_on(b: Booth, e: End, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> bool {
     match e {
         .Over { .. } => { return false }
         .Say(event) => say(event)
         .Ask { id, name, args, doubt } => {
             say(Event.Asking { id: id.clone(), name: name.clone(), args: args.clone() })
-            let _ = words.send(allow(name, args, doubt))
+            let _ = b.words.send(allow(name, args, doubt))
         }
     }
     true
@@ -128,17 +149,12 @@ pub fn helpers_from(calls: Vec<ToolCall>, from: u64) -> u64 {
 
 /// Runs the calls from `from` to before `to`, all for subagents, side by side. The results are in the order of the calls.
 pub fn Agent.run_helpers(a: Agent, calls: Vec<ToolCall>, from: u64, to: u64, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Vec<ToolOut>
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     let outs: Vec<Option<ToolOut>> = []
     let jobs = std.sync.Channel.unbounded<(u32, str, str)>()
     defer std.sync.Channel.release(jobs)
-    let ends = std.sync.Channel.unbounded<End>()
-    defer std.sync.Channel.release(ends)
-    let words = std.sync.Channel.unbounded<Word>()
-    defer std.sync.Channel.release(words)
-    let turn = std.sync.Channel.unbounded<bool>()
-    defer std.sync.Channel.release(turn)
-    let _ = turn.send(true)
+    let booth = Booth.open()
+    defer booth.release()
     let count: u64 = 0
     for i in from..to {
         let args = std.text.from_utf8_lossy(calls[i].args.view_of())
@@ -153,8 +169,8 @@ pub fn Agent.run_helpers(a: Agent, calls: Vec<ToolCall>, from: u64, to: u64, say
     std.sync.Channel.close(jobs)
     let start = a.helper()
     scope {
-        let work = fork { work_helpers(start, jobs, ends, words, turn, std.num.min(count, HELPERS)) }
-        gather_helpers(calls, from, count, ends, words, mut outs, say, allow)
+        let work = fork { work_helpers(start, jobs, booth, std.num.min(count, HELPERS)) }
+        gather_helpers(calls, from, count, booth, mut outs, say, allow)
         if std.tasks.scope_cancelled() { std.tasks.Task.cancel(move work) } else { std.tasks.Task.join_ok(move work) }
     }
     let all: Vec<ToolOut> = []
@@ -168,16 +184,16 @@ pub fn Agent.run_helpers(a: Agent, calls: Vec<ToolCall>, from: u64, to: u64, say
     all
 }
 
-priv fn gather_helpers(calls: Vec<ToolCall>, from: u64, count: u64, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, mut outs: Vec<Option<ToolOut>>, say: Event -> (), allow: (str, str, Option<str>) -> Word) {
+priv fn gather_helpers(calls: Vec<ToolCall>, from: u64, count: u64, booth: Booth, mut outs: Vec<Option<ToolOut>>, say: Event -> (), allow: (str, str, Option<str>) -> Word) {
     let left = count
     while left > 0 {
-        let e = try { ends.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let e = try { booth.ends.recv()? } catch { std.sync.ChannelClosed {} => return }
         if e is .Over { id, answer } {
             let out = report_of(answer)
             end_call(calls[id.to_u64()], out, say)
             outs[id.to_u64() - from] = .Some(move out)
             left -= 1
-        } else { let _ = pass_on(words, e, say, allow) }
+        } else { let _ = booth.pass_on(e, say, allow) }
     }
 }
 
@@ -189,19 +205,19 @@ priv fn report_of(a: script.Answer) -> ToolOut {
     }
 }
 
-priv fn work_helpers(start: Agent, jobs: std.sync.Channel<(u32, str, str)>, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>, workers: u64)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn work_helpers(start: Agent, jobs: std.sync.Channel<(u32, str, str)>, booth: Booth, workers: u64)
+    needs { Working } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..workers { tasks.push_linear(fork { help_out(start, jobs, ends, words, turn) }) }
+        for _ in 0..workers { tasks.push_linear(fork { help_out(start, jobs, booth) }) }
         std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
 }
 
-priv fn help_out(start: Agent, jobs: std.sync.Channel<(u32, str, str)>, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn help_out(start: Agent, jobs: std.sync.Channel<(u32, str, str)>, booth: Booth)
+    needs { Working } {
     while (try jobs.recv()).ok() is .Some(job) {
         if std.tasks.scope_cancelled() { return }
-        let _ = ends.send(End.Over { id: job.0, answer: run_helper(start, job.1, job.2, ends, words, turn) })
+        let _ = booth.ends.send(End.Over { id: job.0, answer: run_helper(start, job.1, job.2, booth) })
     }
 }

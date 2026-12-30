@@ -39,8 +39,7 @@ priv struct Opened {
 /// Connects to all servers at once and gives each `secs` seconds. What goes wrong is in `report`.
 /// Close the hub when done with it. If the task scope is cancelled meanwhile, nothing stays open and
 /// the hub is empty.
-pub fn Hub.open(config: McpConfig, secs: u64) -> Hub
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+pub fn Hub.open(config: McpConfig, secs: u64) -> Hub needs { Serving, std.tasks.Tasks } {
     let h = Hub.none()
     for p in config.problems { h.report.push(one_line(p)) }
     let all: Vec<Opened> = []
@@ -78,8 +77,7 @@ pub fn Hub.open(config: McpConfig, secs: u64) -> Hub
     h
 }
 
-priv fn open_link(at: u64, server: McpServer, secs: u64) -> Opened
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn open_link(at: u64, server: McpServer, secs: u64) -> Opened needs { Serving } {
     let l = McpLink.new(server)
     let deadline = seconds_from_now(secs)
     let got = try {
@@ -121,19 +119,17 @@ pub fn Hub.link_of(h: Hub, name: str) -> u64 {
 
 /// Runs one tool. Stops when the task scope is cancelled, or after the server's `timeout`; the
 /// connection can be used again after both.
-pub fn Hub.call(h: Hub, name: str, args: str) -> ToolOut
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+pub fn Hub.call(h: Hub, name: str, args: str) -> ToolOut needs { Serving } {
     let .Some(at) = h.tools.find_index { t => t.name == name } else { return ToolOut { text: "There is no tool named $name.", is_error: true } }
     let t = h.tools[at].clone()
     let got = try call_link(t.link, t.tool, args)
     match got {
         .Ok(out) => out.clone()
-        .Err(e) => ToolOut { text: if e.message == STOPPED { e.message.clone() } else { "MCP server ${t.server}: ${e.message}" }, is_error: true }
+        .Err(e) => ToolOut { text: if e.kind is .Stopped { e.message.clone() } else { "MCP server ${t.server}: ${e.message}" }, is_error: true }
     }
 }
 
-priv fn call_link(link: u64, tool: str, args: str) -> ToolOut
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+priv fn call_link(link: u64, tool: str, args: str) -> ToolOut needs { Serving }
     fails { McpError } {
     loop {
         match move std.hot.try_box_lease<McpLink>(link, LINKS) {
@@ -141,12 +137,12 @@ priv fn call_link(link: u64, tool: str, args: str) -> ToolOut
                 let (lease, l) = move pair
                 defer std.hot.box_restore(move lease, move l)
                 return read_result(l.call(tool, args)?) catch {
-                    McpError { message, lost } => fail McpError { message, lost }
+                    McpError { message, kind } => fail McpError { message, kind }
                     std.json.Bad { .. } => fail McpError { message: "its result is not valid." }
                 }
             }
             .Busy => {
-                if std.tasks.scope_cancelled() { fail McpError { message: STOPPED.clone() } }
+                if std.tasks.scope_cancelled() { fail McpError { message: STOPPED.clone(), kind: .Stopped } }
                 std.sys.Clock.sleep(std.time.millis(20))
             }
             .Invalid => fail McpError { message: "the connection was closed." }
@@ -156,8 +152,7 @@ priv fn call_link(link: u64, tool: str, args: str) -> ToolOut
 
 /// Ends every connection and stops every server Vein started. Copies of the hub are of no use
 /// after it; closing twice does no harm.
-pub fn Hub.close(h: Hub)
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+pub fn Hub.close(h: Hub) needs { Serving, std.tasks.Tasks } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for link in h.links { tasks.push_linear(fork { close_link(link) }) }
@@ -166,8 +161,7 @@ pub fn Hub.close(h: Hub)
 }
 
 /// Waits a little for a call that is still going on.
-priv fn close_link(link: u64)
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn close_link(link: u64) needs { Serving } {
     for _ in 0..250 {
         match move std.hot.try_box_lease<McpLink>(link, LINKS) {
             .Claimed(pair) => {

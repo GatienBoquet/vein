@@ -60,7 +60,7 @@ pub fn read_plain(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { 
         std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_fd(fd, most)?)
     } catch {
         std.sys.IoError { kind, .. } => fail ChatError { message: io_message(std.sys.IoError { kind, path: path.clone() }) }
-        ChatError { message, .. } => fail ChatError { message }
+        ChatError { message, kind } => fail ChatError { message, kind }
     }
 }
 
@@ -230,9 +230,9 @@ priv fn run_quietly(program: str, args: Vec<str>) -> Ran needs { std.sys.Process
     let start = std.sys.Clock.now()
     let out = std.bytes.Bytes.new()
     let open = true
-    let why = ""
+    let wrong: Option<ChatError> = .None
     let status: Option<std.sys.Exit> = .None
-    while status.is_none() && why.len() == 0 {
+    while status.is_none() && wrong.is_none() {
         if open {
             match try child.read_stdout_within(mut out, 50000000) {
                 .Ok(n) => { open = n > 0 }
@@ -242,17 +242,17 @@ priv fn run_quietly(program: str, args: Vec<str>) -> Ran needs { std.sys.Process
             status = child.wait_within(50000000) ?? .None
         }
         if std.tasks.scope_cancelled() {
-            why = STOPPED.clone()
+            wrong = .Some(stopped())
         } else if status.is_none() && std.sys.Clock.now() - start > CLIP_NS {
-            why = "The clipboard did not answer within ${CLIP_NS / 1000000000} seconds. Try again, or type the picture's path."
+            wrong = .Some(ChatError { message: "The clipboard did not answer within ${CLIP_NS / 1000000000} seconds. Try again, or type the picture's path." })
         } else if out.len() > 3 * MAX_PICTURE {
-            why = too_big("clipboard").message
+            wrong = .Some(too_big("clipboard"))
         }
     }
     let err = std.bytes.Bytes.new()
-    while why.len() == 0 && ((try child.read_stderr_within(mut err, 0)).ok() ?? 0) > 0 {}
+    while wrong.is_none() && ((try child.read_stderr_within(mut err, 0)).ok() ?? 0) > 0 {}
     std.sys.IoChild.abort(move child)
-    if why.len() > 0 { fail ChatError { message: why } }
+    if move wrong is .Some(e) { fail e }
     Ran { ok: status == .Some(std.sys.Exit.Code(0)), out, err: std.text.from_utf8_lossy(err.view_of()) }
 }
 

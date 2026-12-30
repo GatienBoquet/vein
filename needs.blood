@@ -1,0 +1,17 @@
+/// What the parts of Vein need from the system, under a name for each kind of work.
+namespace vein
+
+/// Reading and closing a connection that is there.
+pub bundle Connected = { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Opening one.
+pub bundle Online = { Connected, http.HostLookup }
+
+/// Asking the model.
+pub bundle Asking = { Online, DeadPeer, std.sys.Fs }
+
+/// Talking to MCP servers.
+pub bundle Serving = { Online, std.sys.Process }
+
+/// All that the agent does.
+pub bundle Working = { Asking, std.sys.Process, std.sys.Random, std.tasks.Tasks }

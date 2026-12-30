@@ -94,16 +94,16 @@ pub fn Plugs.add(mut p: Plugs, name: str, code: str, store: str, own: bool) need
     let now = std.sys.Clock.wall().ns
     let kept: Map<str, str> = if store.len() > 0 { read_store(store)? } else { Map.new() }
     let m = script.Machine.extension(code, tools, kept, (now / 1000000).to_f64(), std.bytes.of_str("$now $name").view_of())
-    let why = match m.run() {
-        .Done => ""
-        .Waiting => "it calls a tool while it is loaded. Do that in a tool, a command or a hook."
-        .Failed(why) => why.clone()
+    let why: Option<str> = match m.run() {
+        .Done => .None
+        .Waiting => .Some("it calls a tool while it is loaded. Do that in a tool, a command or a hook.")
+        .Failed(why) => .Some(why.clone())
     }
-    let said = if why.len() == 0 { m.list() } else { "" }
-    if why.len() > 0 {
+    if why is .Some(message) {
         m.close()
-        fail ChatError { message: why }
+        fail ChatError { message }
     }
+    let said = m.list()
     let place = match move std.hot.try_box_new_shared_with_key<script.Machine>(move m, PLUGS) {
         .Ok(place) => place
         .Err(m) => {
@@ -227,13 +227,14 @@ priv fn write_store(path: str, values: Map<str, str>) needs { std.sys.Fs } fails
 priv struct Served {
     /// JSON as `Machine.value` gives it.
     value: str = ""
-    why: str = ""
+    /// Why it did not come to its end.
+    why: Option<ChatError> = .None
     images: Vec<Image> = []
 }
 
 /// Runs a tool, a command or a hook of extension `at`, with the calls it makes. What it prints is told to the user.
 priv fn Agent.use_plug(a: Agent, at: u64, kind: str, name: str, json: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Served
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     let plug = a.plugs.list[at].clone()
     loop {
         match move std.hot.try_box_lease<script.Machine>(plug.place, PLUGS) {
@@ -242,7 +243,7 @@ priv fn Agent.use_plug(a: Agent, at: u64, kind: str, name: str, json: str, say: 
                 defer std.hot.box_restore(move lease, move m)
                 // Another Vein, or a subagent, may have changed them.
                 if plug.store.len() > 0 && (std.sys.Fs.exists(plug.store) ?? false) {
-                    try { m.set_store(read_store(plug.store)?) } catch { e => return Served { why: e.message.clone() } }
+                    try { m.set_store(read_store(plug.store)?) } catch { e => return Served { why: .Some(e) } }
                 }
                 m.serve(kind, name, json)
                 let out = Served { why: a.drive(mut m, plug.name, say, allow) }
@@ -259,10 +260,10 @@ priv fn Agent.use_plug(a: Agent, at: u64, kind: str, name: str, json: str, say: 
                 return out
             }
             .Busy => {
-                if std.tasks.scope_cancelled() { return Served { why: STOPPED.clone() } }
+                if std.tasks.scope_cancelled() { return Served { why: .Some(stopped()) } }
                 std.sys.Clock.sleep(std.time.millis(2))
             }
-            .Invalid => return Served { why: "it was closed." }
+            .Invalid => return Served { why: .Some(ChatError { message: "it was closed." }) }
         }
     }
 }
@@ -276,37 +277,36 @@ priv fn given(value: str, key: str) -> Option<str> {
 
 /// Runs the tool `name` of an extension.
 pub fn Agent.plug_tool(a: Agent, name: str, args: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> ToolOut
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     let .Some(i) = a.plugs.tools.find_index({ t => t.name == name }) else { return ToolOut { text: "There is no tool named $name.", is_error: true } }
     let bytes = std.bytes.of_str(args)
     if !args.trim().starts_with("{") || !is_json(bytes.view_of()) { return ToolOut { text: "The arguments for $name are not a JSON object.", is_error: true } }
     let got = a.use_plug(a.plugs.tools[i].plug, "tool", name, args, say, allow)
-    if got.why.len() > 0 { return ToolOut { text: if got.why == STOPPED { got.why.clone() } else { "$name failed: ${got.why}" }, is_error: true } }
+    if got.why is .Some(e) { return ToolOut { text: e.within("$name failed: "), is_error: true } }
     let text = given(got.value, "text") ?? ""
     ToolOut { text: if text.len() > 0 { shorten_output(text) } else if got.images.len() > 0 { "[Picture]" } else { "(no output)" }, images: got.images.clone() }
 }
 
 /// Lets the extensions look at a call before anyone is asked about it. They may change `args`; the answer is why the call must
-/// not run, or nothing. One that fails stops the call: it may be there to protect something.
-pub fn Agent.before_call(a: Agent, name: str, mut args: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+/// not run, if so. One that fails stops the call: it may be there to protect something.
+pub fn Agent.before_call(a: Agent, name: str, mut args: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Option<str>
+    needs { Working } {
     let bytes = std.bytes.of_str(args)
     // The tool itself says what is wrong with arguments that can't be read.
-    if !is_json(bytes.view_of()) { return "" }
+    if !is_json(bytes.view_of()) { return .None }
     for i in 0..a.plugs.list.len() {
         if !a.plugs.list[i].on_call { continue }
         let got = a.use_plug(i, "call", name, args, say, allow)
-        if got.why == STOPPED { return STOPPED.clone() }
-        if got.why.len() > 0 { return "Not run, because the extension ${a.plugs.list[i].name} failed when it looked at the call: ${got.why}" }
-        if given(got.value, "block") is .Some(why) { return why }
+        if got.why is .Some(e) { return .Some(e.within("Not run, because the extension ${a.plugs.list[i].name} failed when it looked at the call: ")) }
+        if given(got.value, "block") is .Some(why) { return .Some(why) }
         if given(got.value, "args") is .Some(next) { args = next }
     }
-    ""
+    .None
 }
 
 /// Lets the extensions change what a call gave.
 pub fn Agent.after_call(a: Agent, name: str, args: str, text: str, is_error: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     let now = text.clone()
     let bytes = std.bytes.of_str(args)
     let given_args: str = if is_json(bytes.view_of()) { args } else { "{}" }
@@ -325,7 +325,7 @@ pub fn Agent.after_call(a: Agent, name: str, args: str, text: str, is_error: boo
 
 /// Runs the hooks of `kind`, prompt or done, on a text. The answer is what they say, one below the other.
 pub fn Agent.tell_plugs(a: Agent, kind: str, text: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     let out: Vec<str> = []
     for i in 0..a.plugs.list.len() {
         if !(if kind == "prompt" { a.plugs.list[i].on_prompt } else { a.plugs.list[i].on_done }) { continue }
@@ -337,8 +337,8 @@ pub fn Agent.tell_plugs(a: Agent, kind: str, text: str, say: Event -> (), allow:
     std.text.join(out, "\n\n")
 }
 
-priv fn Agent.tell_trouble(a: Agent, at: u64, why: str, say: Event -> ()) {
-    if why.len() > 0 && why != STOPPED { say(Event.Note { message: "The extension ${a.plugs.list[at].name} failed: $why" }) }
+priv fn Agent.tell_trouble(a: Agent, at: u64, why: Option<ChatError>, say: Event -> ()) {
+    if why is .Some(e) { if !e.is_stop() { say(Event.Note { message: "The extension ${a.plugs.list[at].name} failed: ${e.message}" }) } }
 }
 
 priv fn text_json(text: str) -> str {
@@ -359,13 +359,13 @@ pub enum Typed {
 
 /// Runs `text` when it is a command of an extension.
 pub fn Agent.plug_command(a: Agent, text: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Option<Typed>
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    needs { Working }
     fails { ChatError } {
     if !text.starts_with("/") || a.plugs.commands.len() == 0 { return .None }
     let name = head(text)[1..].clone()
     let i = a.plugs.commands.find_index({ c => c.name == name })?
     let got = a.use_plug(a.plugs.commands[i].plug, "command", name, text_json(text[name.len() + 1..].trim()), say, allow)
-    if got.why.len() > 0 { fail ChatError { message: if got.why == STOPPED { got.why.clone() } else { "/$name failed: ${got.why}" } } }
+    if got.why is .Some(e) { fail ChatError { message: e.within("/$name failed: "), kind: e.kind } }
     if given(got.value, "prompt") is .Some(next) { return .Some(.Prompt { text: next }) }
     .Some(.Shown { text: given(got.value, "text") ?? "" })
 }

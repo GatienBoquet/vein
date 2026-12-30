@@ -69,6 +69,6 @@ test "a Responses turn is collected and saved whole" {
 
 test "plan errors say what to do" {
     let limit = plan_error(429, r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#)
-    assert !limit.retry && limit.message.contains(USAGE_URL)
-    assert plan_error(503, "{}").retry && !plan_error(403, "{}").retry
+    assert !limit.passes() && limit.message.contains(USAGE_URL)
+    assert plan_error(503, "{}").passes() && !plan_error(403, "{}").passes()
 }

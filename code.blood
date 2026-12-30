@@ -28,7 +28,7 @@ const WORKERS: u64 = 16
 
 /// Runs a script to its end. Nothing it does takes a task except commands and MCP calls that are under way together.
 fn Agent.run_script(mut a: Agent, args: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> ToolOut
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     let bytes = std.bytes.of_str(args)
     let c = std.json.Cursor.new(bytes.view_of())
     let code = try { c.field("code")?.as_str()? } catch { std.json.Bad { .. } => { return ToolOut { text: "The arguments for codemode are not valid.", is_error: true } } }
@@ -50,10 +50,10 @@ fn Agent.run_script(mut a: Agent, args: str, say: Event -> (), allow: (str, str,
         }
     }
     out.text = shorten_output(std.text.join(lines, "\n"))
-    if why.len() > 0 {
+    if why is .Some(e) {
         out.is_error = true
         if out.text.len() > 0 { out.text.push("\n\n") }
-        out.text.push(if why == STOPPED { "[$why]" } else { "The script failed: $why" })
+        out.text.push(if e.is_stop() { "[${e.message}]" } else { "The script failed: ${e.message}" })
     } else {
         a.kept = kept
         if out.text.len() == 0 { out.text = "(no output)" }
@@ -66,8 +66,8 @@ priv struct Course {
     going: bool = true
     /// Calls that are with the workers.
     under_way: u64 = 0
-    /// Why it failed, or nothing.
-    why: str = ""
+    /// Why it failed.
+    why: Option<ChatError> = .None
     /// The extension that runs, or nothing for a script of the model, and the start of the ids of its calls.
     by: str = ""
     ids: str = ""
@@ -75,26 +75,21 @@ priv struct Course {
     seen: Map<u32, (str, str)> = Map.new()
 }
 
-/// Runs the script on and makes its calls until it is over. The answer is why it failed, or nothing. Most scripts never have
+/// Runs the script on and makes its calls until it is over. The answer is why it failed, if it did. Most scripts never have
 /// two slow calls under way together, so the workers only come with the first that does.
-fn Agent.drive(a: Agent, mut m: script.Machine, by: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> str
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
-    let ends = std.sync.Channel.unbounded<End>()
-    defer std.sync.Channel.release(ends)
-    let words = std.sync.Channel.unbounded<Word>()
-    defer std.sync.Channel.release(words)
-    let turn = std.sync.Channel.unbounded<bool>()
-    defer std.sync.Channel.release(turn)
-    let _ = turn.send(true)
+fn Agent.drive(a: Agent, mut m: script.Machine, by: str, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> Option<ChatError>
+    needs { Working } {
+    let booth = Booth.open()
+    defer booth.release()
     let jobs = std.sync.Channel.unbounded<web.Call>()
     defer std.sync.Channel.release(jobs)
     let c = Course { by: by.clone(), ids: if by.len() > 0 { "$INNER$by:" } else { INNER.clone() } }
-    while c.going && c.under_way == 0 { a.turn(mut m, mut c, jobs, ends, words, say, allow) }
+    while c.going && c.under_way == 0 { a.turn(mut m, mut c, jobs, booth, say, allow) }
     if !c.going { return c.why }
     let start = a.helper()
     scope {
-        let work = fork { work_all(jobs, start, ends, words, turn) }
-        a.finish(mut m, mut c, jobs, ends, words, say, allow)
+        let work = fork { work_all(jobs, start, booth) }
+        a.finish(mut m, mut c, jobs, booth, say, allow)
         std.sync.Channel.close(jobs)
         // A script that ended early leaves nothing running.
         if c.under_way > 0 { std.tasks.Task.cancel(move work) } else { std.tasks.Task.join_ok(move work) }
@@ -102,22 +97,22 @@ fn Agent.drive(a: Agent, mut m: script.Machine, by: str, say: Event -> (), allow
     c.why
 }
 
-priv fn Agent.finish(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.sync.Channel<web.Call>, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, say: Event -> (), allow: (str, str, Option<str>) -> Word)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
-    while c.going { a.turn(mut m, mut c, jobs, ends, words, say, allow) }
+priv fn Agent.finish(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.sync.Channel<web.Call>, booth: Booth, say: Event -> (), allow: (str, str, Option<str>) -> Word)
+    needs { Working } {
+    while c.going { a.turn(mut m, mut c, jobs, booth, say, allow) }
 }
 
 /// Runs the script on to where it waits, and sees to the calls it made meanwhile, or waits for one that is under way.
-priv fn Agent.turn(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.sync.Channel<web.Call>, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, say: Event -> (), allow: (str, str, Option<str>) -> Word)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn Agent.turn(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.sync.Channel<web.Call>, booth: Booth, say: Event -> (), allow: (str, str, Option<str>) -> Word)
+    needs { Working } {
     let waiting = false
     match m.run() {
         .Waiting => { waiting = true }
         .Done => {}
-        .Failed(why) => { c.why = why.clone() }
+        .Failed(why) => { c.why = .Some(ChatError { message: why.clone() }) }
     }
     let calls = m.take()
-    if c.why.len() > 0 { calls.clear() }
+    if c.why.is_some() { calls.clear() }
     let given = false
     for i in 0..calls.len() {
         if a.make_call(mut m, mut calls[i], mut c, calls.len() == 1 && c.under_way == 0, say, allow) {
@@ -128,12 +123,12 @@ priv fn Agent.turn(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.syn
         }
     }
     if std.tasks.scope_cancelled() {
-        c.why = STOPPED.clone()
+        c.why = .Some(stopped())
         c.going = false
     } else if given || (waiting && calls.len() > 0) {
         // On with the script, or with the workers for what it asked.
     } else if waiting && c.under_way > 0 {
-        c.under_way -= a.hand_in(mut m, mut c, ends, words, say, allow)
+        c.under_way -= a.hand_in(mut m, mut c, booth, say, allow)
     } else {
         c.going = false
     }
@@ -142,7 +137,7 @@ priv fn Agent.turn(a: Agent, mut m: script.Machine, mut c: Course, jobs: std.syn
 /// Makes a call of the script here and now. The answer is false when it is one for a worker: a command or an MCP call, unless
 /// it is `alone` and there is nothing to be done beside it.
 priv fn Agent.make_call(a: Agent, mut m: script.Machine, mut c: web.Call, mut o: Course, alone: bool, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> bool
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     if c.name == "read" && (o.by.len() > 0 || !(a.plugs.watches_calls() || a.plugs.watches_results())) {
         m.give(c.id, read_all(c.args, a.home))
         return true
@@ -176,7 +171,7 @@ priv fn Agent.make_call(a: Agent, mut m: script.Machine, mut c: web.Call, mut o:
 
 /// An answer once the extensions have seen it.
 priv fn Agent.seen_answer(a: Agent, name: str, args: str, answer: script.Answer, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> script.Answer
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    needs { Working } {
     match answer {
         .Text(s) => .Text(a.after_call(name, args, s, false, say, allow))
         .Failed(s) => .Failed(a.after_call(name, args, s, true, say, allow))
@@ -187,38 +182,38 @@ priv fn Agent.seen_answer(a: Agent, name: str, args: str, answer: script.Answer,
 
 /// Waits for a call to end, and gives the script what came of it and of all others that ended too. Answers how many. Subagents are heard
 /// meanwhile.
-priv fn Agent.hand_in(a: Agent, mut m: script.Machine, mut c: Course, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> u64
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn Agent.hand_in(a: Agent, mut m: script.Machine, mut c: Course, booth: Booth, say: Event -> (), allow: (str, str, Option<str>) -> Word) -> u64
+    needs { Working } {
     let n: u64 = 0
-    let got = (try ends.recv()).ok()
+    let got = (try booth.ends.recv()).ok()
     while move got is .Some(e) {
         if e is .Over { id, answer } {
             n += 1
             say(Event.ToolEnd { id: "${c.ids}$id", text: answer_text(answer), is_error: went_wrong(answer) })
             if c.seen.remove(id) is .Some(was) { m.give(id, a.seen_answer(was.0, was.1, answer, say, allow)) } else { m.give(id, answer) }
-        } else { let _ = pass_on(words, e, say, allow) }
+        } else { let _ = booth.pass_on(e, say, allow) }
         // What a subagent does is told as it comes; the script goes on once there is something for it.
-        got = if n == 0 { (try ends.recv()).ok() } else { ends.try_recv().ok() }
+        got = if n == 0 { (try booth.ends.recv()).ok() } else { booth.ends.try_recv().ok() }
     }
     n
 }
 
-priv fn work_all(jobs: std.sync.Channel<web.Call>, start: Agent, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn work_all(jobs: std.sync.Channel<web.Call>, start: Agent, booth: Booth)
+    needs { Working } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..WORKERS { tasks.push_linear(fork { work_calls(jobs, start, ends, words, turn) }) }
+        for _ in 0..WORKERS { tasks.push_linear(fork { work_calls(jobs, start, booth) }) }
         std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
 }
 
 /// Makes the calls that come in, until there will be no more.
-priv fn work_calls(jobs: std.sync.Channel<web.Call>, start: Agent, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, turn: std.sync.Channel<bool>)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn work_calls(jobs: std.sync.Channel<web.Call>, start: Agent, booth: Booth)
+    needs { Working } {
     while (try jobs.recv()).ok() is .Some(c) {
         if std.tasks.scope_cancelled() { return }
-        let answer = if c.name == AGENT { run_helper(start, "$INNER${c.id}", c.args, ends, words, turn) } else { run_quiet(c.name, c.args, start.hub) }
-        let _ = ends.send(End.Over { id: c.id, answer })
+        let answer = if c.name == AGENT { run_helper(start, "$INNER${c.id}", c.args, booth) } else { run_quiet(c.name, c.args, start.hub) }
+        let _ = booth.ends.send(End.Over { id: c.id, answer })
     }
 }
 
@@ -266,15 +261,13 @@ fn read_all(args: str, home: str) -> script.Answer needs { std.sys.Fs } {
 }
 
 /// Runs a command or an MCP call for a script, and tells what came of it.
-priv fn run_slow(call: ToolCall, args: str, hub: Hub, say: Event -> ()) -> script.Answer
-    needs { std.sys.Fs, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn run_slow(call: ToolCall, args: str, hub: Hub, say: Event -> ()) -> script.Answer needs { Serving, std.sys.Fs } {
     let answer = run_quiet(call.name, args, hub)
     say(Event.ToolEnd { id: call.id.clone(), text: answer_text(answer), is_error: went_wrong(answer) })
     answer
 }
 
-priv fn run_quiet(name: str, args: str, hub: Hub) -> script.Answer
-    needs { std.sys.Fs, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+priv fn run_quiet(name: str, args: str, hub: Hub) -> script.Answer needs { Serving, std.sys.Fs } {
     if name != "bash" {
         let out = hub.call(name, args)
         return if out.is_error { .Failed(out.text.clone()) } else if out.images.len() > 0 { .Picture { mime: out.images[0].mime.clone(), data: out.images[0].data.clone() } } else { .Text(out.text.clone()) }
