@@ -123,7 +123,10 @@ def main():
         todo.put(t)
     lock, stopping, failed, begun = threading.Lock(), threading.Event(), [], time.monotonic()
 
+    completed = 0
+
     def worker(port):
+        nonlocal completed
         while not stopping.is_set():
             try:
                 name, new, function = todo.get_nowait()
@@ -134,6 +137,7 @@ def main():
             if stopping.is_set():
                 return
             with lock:
+                completed += 1
                 print(f"{'FAIL' if wrong else 'pass'}  {name}  ({time.monotonic() - start:.1f} s)", flush=True)
                 if wrong:
                     failed.append((name, new))
@@ -163,7 +167,10 @@ def main():
     finally:
         bench.shut_down()
     old = [n for n, new in failed if not new]
-    print(f"\n{len(chosen) - len(failed)} of {len(chosen)} passed in {time.monotonic() - begun:.0f} s.")
+    print(f"\n{completed - len(failed)} of {len(chosen)} passed in {time.monotonic() - begun:.0f} s.")
+    if completed != len(chosen):
+        print(f"{len(chosen) - completed} tests did not finish.")
+        return 1
     if old:
         print(f"Broken, though it worked before: {', '.join(old)}")
     if len(failed) > len(old):
