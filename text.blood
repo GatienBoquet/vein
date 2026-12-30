@@ -59,11 +59,15 @@ pub fn keep_tail(s: str, max_lines: u64, max_bytes: u64) -> Cut {
             start = i + 1
         }
     }
-    // Empty lines alone say nothing of the huge one before them.
-    if lines < max_lines && s[start..s.len()].trim().len() == 0 {
+    if lines < max_lines && floor > 0 && floor < start && s.byte(floor - 1) == '\n' {
         start = floor
-        while start < s.len() && !s.is_char_boundary(start) { start += 1 }
         lines += 1
+    }
+    // Empty lines alone say nothing of the huge one before them.
+    if start > floor && lines < max_lines && s[start..s.len()].trim().len() == 0 {
+        let partial = floor
+        while partial < start && !s.is_char_boundary(partial) { partial += 1 }
+        if partial < start { start = partial; lines += 1 }
     }
     Cut { text: s[start..s.len()].clone(), kept_lines: lines, total_lines: total, truncated: true }
 }
