@@ -179,7 +179,8 @@ pub fn past_sessions(dir: str, cwd: str, most: u64) -> Vec<Past> needs { std.sys
 
 /// When a session file was made, by its name, on the user's clock.
 priv fn started(name: str) -> str needs { std.sys.Clock } {
-    if name.len() < 19 { return name.clone() }
+    let bytes: [u8] = name
+    if name.len() < 19 || std.bytes.find_non_ascii(bytes, 0, 19) < 19 { return name.clone() }
     try {
         let t = std.time.local(std.time.parse_rfc3339("${name[0..10]}T${name[11..13]}:${name[14..16]}:${name[17..19]}Z")?)?
         std.time.format_civil(t, "%Y-%m-%d %H:%M")
