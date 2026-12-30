@@ -230,8 +230,10 @@ class Bench:
     def entries(self, path=None):
         """The complete lines of a log."""
         path = path or self.log
-        text = path.read_text() if path.exists() else ""
-        return [json.loads(line) for line in text.splitlines(keepends=True) if line.endswith("\n")]
+        if not path.exists():
+            return []
+        with path.open("rb") as log:
+            return [json.loads(line) for line in log if line.endswith(b"\n")]
 
     def requests(self, kind="chat"):
         """The bodies of the requests so far. `kind` is chat, summary or overflow."""
