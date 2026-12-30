@@ -13,6 +13,7 @@ so that nothing can reach the real network. Ports 8120 to 8129, two for each job
 import argparse
 import fcntl
 import fnmatch
+import math
 import os
 import queue
 import signal
@@ -97,6 +98,8 @@ def main():
     p.add_argument("--port", type=int, default=8120, help="first port (default 8120)")
     p.add_argument("--patience", type=float, default=1.0, help="multiplies every timeout, for a slow machine")
     args = p.parse_args()
+    if not math.isfinite(args.patience) or args.patience <= 0:
+        p.error("--patience must be finite and positive")
 
     chosen = [
         t for t in sorted(bench.TESTS, key=lambda t: t[1])
