@@ -155,7 +155,7 @@ pub fn export_session(from: str, to: str, title: str) -> str needs { std.sys.Fs 
     let t = read_talk(raw.view_of(), title)
     if t.parts.len() == 0 { fail ChatError { message: "This session has no messages yet. Export it after the first answer." } }
     let ending = to.trim().clone()
-    let folder = ending.len() == 0 || ending.ends_with("/") || (try std.sys.Fs.list(ending)).is_ok()
+    let folder = ending.len() == 0 || ending.ends_with("/") || leads_to_folder(ending)
     if !folder {
         let text = if ending.ends_with(".md") || ending.ends_with(".markdown") { talk_markdown(t) } else { talk_html(t) }
         try { write_new(ending, text)? } catch { e => fail ChatError { message: export_error(e) } }
