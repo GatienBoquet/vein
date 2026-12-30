@@ -443,7 +443,8 @@ priv fn said_in(content: std.json.Cursor) -> str fails { std.json.Bad } {
 
 /// The sentence meant for people in an error body, or else its beginning.
 pub fn server_words(body: str) -> str {
-    let raw = keep_head(body, 40, 4000).text
+    let cut = keep_head(body, 40, 4000)
+    let raw = if cut.truncated && cut.kept_lines == 0 { body[0..std.text.floor_char_boundary(body, 4000)].clone() } else { cut.text.clone() }
     let bytes = std.bytes.of_str(body)
     let c = std.json.Cursor.new(bytes.view_of())
     try {
