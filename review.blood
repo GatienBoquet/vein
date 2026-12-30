@@ -129,17 +129,20 @@ pub fn review_request(said: Vec<str>, name: str, args: str, cwd: str) -> str {
 pub fn user_words(h: History) -> Vec<str> {
     let out: Vec<str> = []
     let array = h.array(if h.summary.len() > 0 { 1 } else { 0 }, h.len())
-    let items = std.json.Cursor.new(array.view_of())
-    try {
-        while items.next_elem()? is .Some(m) {
-            replay_item(m) { e =>
-                if e is .User { text, .. } {
-                    out.push(if read_shell_note(text) is .Some(ran) { "(ran this command: ${ran.0})" } else { text.clone() })
-                }
-            }?
-        }
-    } catch { std.json.Bad { .. } => {} }
+    // Vein wrote this list itself. Were it damaged, the reviewer would hear less from the user and doubt more.
+    add_user_words(std.json.Cursor.new(array.view_of()), mut out) ?? ()
     out
+}
+
+priv fn add_user_words(list: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    let items = list
+    while items.next_elem()? is .Some(m) {
+        replay_item(m) { e =>
+            if e is .User { text, .. } {
+                out.push(if read_shell_note(text) is .Some(ran) { "(ran this command: ${ran.0})" } else { text.clone() })
+            }
+        }?
+    }
 }
 
 /// Reads the reviewer's answer: nothing when the call may run, else the doubt.
@@ -173,7 +176,7 @@ pub fn review(m: Model, reviewer: str, said: Vec<str>, name: str, args: str, cwd
             }
         },
         {
-            let _ = try std.tasks.sleep(std.time.millis(REVIEW_MS))
+            std.tasks.sleep(std.time.millis(REVIEW_MS)) ?? ()
             "the review took too long"
         },
     }

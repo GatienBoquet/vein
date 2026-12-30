@@ -93,7 +93,7 @@ priv fn react(mut rt: Runtime, p: Value, ok: Value, err: Value, child: Value) {
     if state == 2 && rt.hidden(p, 4) != TRUE {
         if rt.hidden(p, 4) == FALSE { rt.unhandled.retain({ v => v != p }) }
         for i in 0..rt.unhandled.len() {
-            if rt.unhandled[i] == p { let _ = try rt.unhandled.remove(i); break }
+            if rt.unhandled[i] == p { let _ = rt.unhandled.remove(i) ?? p; break }
         }
     }
     rt.set_hidden(p, 4, TRUE)
@@ -391,7 +391,7 @@ priv fn combine(mut rt: Runtime, ctor: Value, id: u32, cap: Value, src: Value) f
         while rt.step(it)? is .Some(x) {
             let index = rt.array_len(values.ix())
             combine_one(mut rt, shared, resolve, ctor, x, Key.index(index)) catch {
-                Throw { v } => { let _ = try rt.close_iter(it); fail Throw { v } }
+                Throw { v } => { rt.close_iter(it) ?? (); fail Throw { v } }
             }
         }
     }

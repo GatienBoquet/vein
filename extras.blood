@@ -117,6 +117,7 @@ priv fn osc52(text: str, tmux: bool) -> str fails { ChatError } {
     if tmux { "\x1bPtmux;\x1b\x1b]52;c;$data\x07\x1b\\" } else { "\x1b]52;c;$data\x07" }
 }
 
+@derive(Copy)
 pub struct SessionStats {
     /// Messages from the user.
     pub users: u64 = 0
@@ -180,7 +181,7 @@ priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoE
     match done {
         .Ok(_) => {}
         .Err(e) => {
-            let _ = try std.sys.Fs.remove(path)
+            std.sys.Fs.remove(path) ?? ()
             fail std.sys.IoError { path: path.clone(), kind: e.kind }
         }
     }

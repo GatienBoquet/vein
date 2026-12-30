@@ -89,7 +89,7 @@ test "outside tools join both requests, and a bad spec can't spoil them" {
         r#"{"description":"no name"}"#, r#"{"name":"cut","param"#, "", "{}"
     ]
     let chat = std.json.Value.parse(request_body(model(""), "s", History.new(), kept_specs(extra)).to_str()?)?.get("tools")?
-    let plan = std.json.Value.parse(plan_request_body(model(""), "s", History.new(), kept_specs(extra)).to_str()?)?.get("tools")?
+    let plan = std.json.Value.parse(plan_request_body(Model { base_url: "", key: "", id: "m", responses: true }, "s", History.new(), kept_specs(extra)).to_str()?)?.get("tools")?
     assert chat.len() == 10 && plan.len() == 10
     for i in 0..10 {
         assert (chat.at(i)?.get("type")?.as_str() ?? "") == "function" && (plan.at(i)?.get("type")?.as_str() ?? "") == "function"
@@ -279,10 +279,10 @@ test "errors are told in the server's sentence, not its JSON" {
 
 test "read and edit point to codemode only where it is offered" {
     let with = std.bytes.Bytes.new()
-    push_tools(mut with, false, false, [CODE_SPEC.clone()])
+    push_tools(mut with, Model { base_url: "", key: "", id: "m" }, [CODE_SPEC.clone()])
     let text = std.text.from_utf8_lossy(with.view_of())
     assert text.contains("one codemode script that calls tools.edit") && text.contains("in one codemode script.\"")
     let without = std.bytes.Bytes.new()
-    push_tools(mut without, false, false, [])
+    push_tools(mut without, Model { base_url: "", key: "", id: "m" }, [])
     assert !std.text.from_utf8_lossy(without.view_of()).contains("codemode")
 }

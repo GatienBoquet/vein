@@ -38,7 +38,7 @@ pub fn Plan.load(path: str) -> Plan needs { std.sys.Fs } fails { ChatError } {
             expires: c.u64_or("expires_at", 0)?.to_i64()
         }
     } catch {
-        std.sys.IoError { path, kind } => fail ChatError { message: io_message(std.sys.IoError { path, kind }) }
+        std.sys.IoError { kind, .. } => fail ChatError { message: io_message(std.sys.IoError { path: path.clone(), kind }) }
         std.json.Bad { .. } => fail ChatError { message: "$path is damaged. Delete it and sign in again." }
     }
 }
@@ -158,7 +158,10 @@ pub fn id_token_matches(token: str, client: str, nonce: str) -> bool {
         let issuer = c.str_or("iss", "")?
         let audience = std.text.from_utf8_lossy(c.field("aud")?.raw()?)
         (issuer == ISSUER || issuer == "$ISSUER/") && audience.contains("\"$client\"") && c.str_or("nonce", "")? == nonce
-    } catch { _ => false }
+    } catch {
+        std.Malformed { .. } => false
+        std.json.Bad { .. } => false
+    }
 }
 
 /// A token good for the next few minutes, renewed when needed. The lock keeps two running copies
@@ -185,7 +188,7 @@ priv fn renew_locked(path: str) -> str
     fails { ChatError } {
     try { std.sys.Fs.with_lock("$path.lock", std.os.FlockMode.Exclusive, { => renew(path)? })? } catch {
         ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
-        std.sys.IoError { path, kind } => fail ChatError { message: io_message(std.sys.IoError { path, kind }) }
+        std.sys.IoError { kind, .. } => fail ChatError { message: io_message(std.sys.IoError { path: "$path.lock", kind }) }
     }
 }
 
@@ -214,9 +217,14 @@ priv fn renew(path: str) -> str
     p.access
 }
 
+/// What only this sign-in knows, so that no other answer passes for its own.
+pub struct SignIn { pub state: str, pub nonce: str, pub verifier: str }
+
+priv fn SignIn.new() -> SignIn needs { std.sys.Random } fails { ChatError } { SignIn { state: secret()?, nonce: secret()?, verifier: secret()? } }
+
 /// The page the user signs in on.
-pub fn authorize_url(p: Plan, redirect: str, state: str, nonce: str, verifier: str) -> str {
-    let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+pub fn authorize_url(p: Plan, redirect: str, s: SignIn) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s.verifier).view_of())
     let first = p.client.len() == 0
     let pairs: Vec<(str, str)> = [
         ("client_id", if first { FIRST_CLIENT.clone() } else { p.client.clone() }),
@@ -225,8 +233,8 @@ pub fn authorize_url(p: Plan, redirect: str, state: str, nonce: str, verifier: s
         ("redirect_uri", redirect.clone()),
         ("resource", PLAN_BASE_URL.clone()),
         ("scope", "openid profile email offline_access resource.invoke $PLAN_SCOPE"),
-        ("state", state.clone()),
-        ("nonce", nonce.clone()),
+        ("state", s.state.clone()),
+        ("nonce", s.nonce.clone()),
         ("code_challenge_method", "S256"),
         ("code_challenge", std.enc.base64_str(digest, std.enc.Base64.UrlNoPad))
     ]
@@ -245,17 +253,15 @@ pub fn login(path: str, paste: bool)
         p.host = "urn:uuid:$id"
         p.save(path)?
     }
-    let verifier = secret()?
-    let state = secret()?
-    let nonce = secret()?
+    let s = SignIn.new()?
     let redirect = "http://127.0.0.1:$CALLBACK_PORT/auth/callback"
-    let url = authorize_url(p, redirect, state, nonce, verifier)
+    let url = authorize_url(p, redirect, s)
     let query = if paste {
         std.sys.Stdio.eprintln("Open this address and sign in:\n\n$url\n\nThe browser then fails to load a 127.0.0.1 page. Paste that page's full address here:")
         let line = read_line()?
         let at = (try line.find("?")).ok() ?? fail ChatError { message: "That address has no sign-in answer in it." }
         let q = line[at + 1..line.len()].clone()
-        if query_value(q, "state") != Option.Some(state.clone()) { fail ChatError { message: "That address is not from this sign-in." } }
+        if query_value(q, "state") != Option.Some(s.state.clone()) { fail ChatError { message: "That address is not from this sign-in." } }
         q
     } else {
         let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(CALLBACK_PORT), std.sys.ListenOptions {})? } catch {
@@ -264,7 +270,7 @@ pub fn login(path: str, paste: bool)
         defer std.sys.Net.close_quiet(move listener)
         std.sys.Stdio.eprintln("Sign in to ChatGPT in your browser. If it did not open, use this address:\n\n$url\n")
         open_browser(url)
-        wait_for_callback(listener, state)?
+        wait_for_callback(listener, s.state)?
     }
     if query_value(query, "error") is .Some(e) { fail ChatError { message: "ChatGPT did not allow the sign-in: $e" } }
     let .Some(code) = query_value(query, "code") else { fail ChatError { message: "The sign-in came back without a code." } }
@@ -276,18 +282,18 @@ pub fn login(path: str, paste: bool)
     p.save(path)?
     let (status, body) = exchange(TOKEN_URL, form([
         ("grant_type", "authorization_code"), ("client_id", p.client.clone()), ("code", code),
-        ("code_verifier", verifier), ("redirect_uri", redirect), ("resource", PLAN_BASE_URL.clone())
+        ("code_verifier", s.verifier.clone()), ("redirect_uri", redirect), ("resource", PLAN_BASE_URL.clone())
     ]))?
     if status != 200 { fail ChatError { message: "Sign-in failed: HTTP $status: ${keep_head(body, 20, 1000).text}" } }
-    p.accept(body, unix_now(), nonce)?
+    p.accept(body, unix_now(), s.nonce)?
     p.save(path)?
 }
 
-/// Best effort: the address is on screen as well.
-priv fn open_browser(url: str) needs { std.sys.Process } {
+/// The address is on screen as well, for when no browser opens.
+priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
     let cmd = std.sys.command("sh")
     cmd.args = ["-c", "(wslview \"$1\" || xdg-open \"$1\" || open \"$1\") </dev/null >/dev/null 2>&1 &", "sh", url.clone()]
-    let _ = try std.sys.Process.run_status(cmd)
+    if (try std.sys.Process.run_status(cmd)).is_err() { std.sys.Stdio.eprintln("No program could be started to open it.") }
 }
 
 /// Serves the callback address until the browser brings an answer to this very sign-in.
@@ -302,7 +308,7 @@ priv fn wait_for_callback(listener: std.os.Fd, state: str) -> str
         let ours = match answer { .Some(q) => query_value(q, "state") == Option.Some(state.clone()), .None => false }
         let (status, text) = if ours { ("200 OK", "Vein got the answer. You can close this page and go back to the terminal.") } else { ("404 Not Found", "Nothing here.") }
         let page = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text"
-        let _ = try std.sys.Net.send(conn, std.bytes.of_str(page).view_of())
+        std.sys.Net.send(conn, std.bytes.of_str(page).view_of()) ?? ()
         if ours { return answer ?? "" }
     }
 }
@@ -350,7 +356,11 @@ pub fn logout(path: str) -> bool
             ("token", p.refresh.clone()), ("token_type_hint", "refresh_token"), ("client_id", p.client.clone())
         ]))?
         status == 200
-    } catch { _ => false }
+    } catch {
+        // The answer of this function tells the user.
+        ChatError { .. } => false
+        std.json.Bad { .. } => false
+    }
     p.access = ""
     p.refresh = ""
     p.expires = 0

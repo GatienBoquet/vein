@@ -17,20 +17,25 @@ const MAX_SKILL_DESCRIPTION: u64 = 1024
 
 pub fn Library.none() -> Library { Library { skills: [], templates: [], warnings: [] } }
 
-pub fn Library.load(config: str, home: str, cwd: str) -> Library needs { std.sys.Fs } {
-    Library.load_trusted(config, home, cwd, true)
+/// The folders that Vein goes by.
+pub struct Place {
+    /// Where the user's settings are kept.
+    pub config: str = ""
+    pub home: str = ""
+    /// Where it works.
+    pub cwd: str = ""
 }
 
 /// Without trust, only the user's own folders are read. When a name comes twice, the one nearest
 /// to `cwd` counts, and the user's own come last.
-pub fn Library.load_trusted(config: str, home: str, cwd: str, trusted: bool) -> Library needs { std.sys.Fs } {
+pub fn Library.load_trusted(at: Place, trusted: bool) -> Library needs { std.sys.Fs } {
     let s = SkillSearch { found: Library.none(), seen: Set.new() }
     if trusted {
-        for dir in Library.project_paths(cwd, config, home) {
+        for dir in Library.project_paths(at) {
             if dir.ends_with("/prompts") { find_templates(mut s, dir) } else { find_skills(mut s, dir) }
         }
     }
-    for dir in own_resource_folders(config, home) {
+    for dir in own_resource_folders(at) {
         if dir.ends_with("/prompts") { find_templates(mut s, dir) } else { find_skills(mut s, dir) }
     }
     s.found
@@ -39,19 +44,19 @@ pub fn Library.load_trusted(config: str, home: str, cwd: str, trusted: bool) -> 
 /// The project's skill and prompt folders that exist, nearest first: from `cwd` up to the root of
 /// its git repository. Given `config` and `home`, leaves out folders that are the user's own, as
 /// `.agents/skills` is when `cwd` is the home folder.
-pub fn Library.project_paths(cwd: str, config: str = "", home: str = "") -> Vec<str> needs { std.sys.Fs } {
-    let real = real_path(cwd)
-    Library.paths_between(real, git_root(real), config, home)
+pub fn Library.project_paths(at: Place) -> Vec<str> needs { std.sys.Fs } {
+    let real = real_path(at.cwd)
+    Library.paths_between(real, git_root(real), at)
 }
 
 /// `project_paths` for a `cwd` without links whose `project_root` is known.
-pub fn Library.paths_between(cwd: str, top: str, config: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn Library.paths_between(cwd: str, top: str, own: Place) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let at = cwd.clone()
     loop {
         for name in [".vein/skills", ".agents/skills", ".vein/prompts"] {
             let dir = std.path.join(at, name)
-            if path_present(dir) && !is_own_folder(dir, config, home) { out.push(dir) }
+            if path_present(dir) && !is_own_folder(dir, own) { out.push(dir) }
         }
         if at == top { break }
         at = std.path.parent(at) ?? top.clone()
@@ -78,7 +83,8 @@ priv fn path_present(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists
 /// `path` without links, or as it is when that cannot be told.
 pub fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
 
-priv fn own_resource_folders(config: str, home: str) -> Vec<str> {
+priv fn own_resource_folders(at: Place) -> Vec<str> {
+    let (config, home) = (at.config.clone(), at.home.clone())
     let out: Vec<str> = []
     if config.len() > 0 {
         out.push(std.path.join(config, "skills"))
@@ -88,9 +94,9 @@ priv fn own_resource_folders(config: str, home: str) -> Vec<str> {
     out
 }
 
-priv fn is_own_folder(dir: str, config: str, home: str) -> bool needs { std.sys.Fs } {
+priv fn is_own_folder(dir: str, at: Place) -> bool needs { std.sys.Fs } {
     let there = real_path(dir)
-    for own in own_resource_folders(config, home) {
+    for own in own_resource_folders(at) {
         if real_path(own) == there { return true }
     }
     false
@@ -542,15 +548,9 @@ priv fn trust_decisions(config: str) -> Map<str, bool> needs { std.sys.Fs } fail
     }
 }
 
-/// What the user decided about `cwd` or the nearest folder above it; `.None` when they have not,
+/// What the user decided about `cwd`, a path without links, or the nearest folder above it; `.None` when they have not,
 /// or when the file cannot be read, so that they are asked. A yes reaches no further than its own
-/// repository: one cloned into a trusted folder comes from someone else.
-pub fn is_trusted(config: str, cwd: str) -> Option<bool> needs { std.sys.Fs } {
-    let real = real_path(cwd)
-    is_trusted_within(config, real, git_root(real))
-}
-
-/// `is_trusted` for a `cwd` without links whose `project_root` is known.
+/// repository, whose root is `top`: one cloned into a trusted folder comes from someone else.
 pub fn is_trusted_within(config: str, cwd: str, top: str) -> Option<bool> needs { std.sys.Fs } {
     let known = trust_decisions(config) ?? Map.new()
     let at = cwd.clone()
@@ -564,7 +564,7 @@ pub fn is_trusted_within(config: str, cwd: str, top: str) -> Option<bool> needs 
     }
 }
 
-/// Keeps a decision for `cwd` and the folders below it, as `is_trusted` reads it.
+/// Keeps a decision for `cwd` and the folders below it, as `is_trusted_within` reads it.
 pub fn set_trusted(config: str, cwd: str, yes: bool) needs { std.sys.Fs } fails { ChatError } {
     let known = trust_decisions(config)?
     known.insert(real_path(cwd), yes)

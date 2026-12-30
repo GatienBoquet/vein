@@ -79,3 +79,15 @@ test "numbers no server should send do no harm" {
     let _ = r.take(r#"{"usage":{"prompt_tokens":18446744073709551615,"completion_tokens":18446744073709551615},"choices":[]}"#)?
     assert r.input + r.output == 2 * MOST_TOKENS
 }
+
+test "damaged lines of a session are counted and told" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = Session.create("/s", "/")?
+        s.save(text_message("user", "one").view_of())?
+        assert Session.open(s.path, mut History.new())?.trouble() == ""
+        std.sys.write_text(s.path, "${std.sys.Fs.read_text(s.path)?}{\"type\":\"mess\n")?
+        let h = History.new()
+        let back = Session.open(s.path, mut h)?
+        assert back.damaged == 1 && h.len() == 1 && back.trouble().starts_with("A line of /s/")
+    }
+}

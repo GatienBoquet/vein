@@ -171,7 +171,8 @@ pub fn effort_name(thinking: str) -> str { if thinking == "off" { "none" } else 
 
 /// The tools array: Vein's own, then `extra`, which went through `tool_spec` when they were found.
 /// The two APIs wrap a spec differently.
-pub fn push_tools(mut b: std.bytes.Bytes, plan: bool, web: bool, extra: Vec<str>) {
+pub fn push_tools(mut b: std.bytes.Bytes, m: Model, extra: Vec<str>) {
+    let plan = m.in_items()
     b.push_str(r#","tools":["#)
     let scripts = extra.any({ s => s == CODE_SPEC })
     for i in 0..TOOL_SPECS.len {
@@ -184,7 +185,7 @@ pub fn push_tools(mut b: std.bytes.Bytes, plan: bool, web: bool, extra: Vec<str>
             push_tool(mut b, plan, spec)
         }
     }
-    if web { b.push_str(r#",{"type":"web_search"}"#) }
+    if m.tools == .Web { b.push_str(r#",{"type":"web_search"}"#) }
     b.push_byte(']')
 }
 
@@ -313,7 +314,7 @@ pub fn cached_of(usage: std.json.Cursor, details: str) -> u64 {
 
 /// A field that other software filled in: anything but text counts as missing.
 priv fn opt_text(c: std.json.Cursor, key: str) -> str {
-    try { c.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+    c.str_or(key, "") ?? ""
 }
 
 /// More tokens than any model takes. A larger number is a mistake of whoever sent it, and sums of such numbers would not fit.
@@ -380,7 +381,7 @@ pub fn request_body(m: Model, system: str, h: History, extra: Vec<str>) -> std.b
     if h.wire.len() > 0 { b.push_byte(',') }
     b.push_bytes(h.wire.view_of())
     b.push_byte(']')
-    if m.tools != .None { push_tools(mut b, false, false, extra) }
+    if m.tools != .None { push_tools(mut b, m, extra) }
     b.push_byte('}')
     b
 }
@@ -432,7 +433,7 @@ priv fn said_in(content: std.json.Cursor) -> str fails { std.json.Bad } {
     if content.kind()? is .Str { return content.as_str()? }
     let out = ""
     if content.kind()? is .Array {
-        let parts = content.clone()
+        let parts = content
         while parts.next_elem()? is .Some(p) {
             if p.kind()? is .Object && opt_text(p, "type") == "text" { out.push(opt_text(p, "text")) }
         }
@@ -666,12 +667,9 @@ pub fn stream_error(data: str) -> Option<str> fails { std.json.Bad } {
     let bytes = std.bytes.of_str(data)
     let c = std.json.Cursor.new(bytes.view_of())
     let .Some(e) = c.opt_field("error")? else { return .None }
-    let raw = std.text.from_utf8_lossy(e.raw()?)
-    let text = raw.clone()
-    try {
-        if e.opt_str("message")? is .Some(m) { text = m }
-    } catch { std.json.Bad { .. } => {} }
-    .Some(text)
+    // Without a sentence for people, all of it is shown.
+    let message = e.opt_str("message") ?? .None
+    .Some(message ?? std.text.from_utf8_lossy(e.raw()?))
 }
 
 /// Asks the server which models it has: the quickest way to test an address and a key.

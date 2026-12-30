@@ -6,6 +6,10 @@ const HEAD: str = "{\"type\":\"session\",\"version\":1,\"id\":\"abc\",\"timestam
 
 priv fn line_of(id: str, text: str) -> str { "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":null,\"timestamp\":\"t\",\"message\":{\"role\":\"user\",\"content\":\"$text\"}}\n" }
 
+priv fn used_at(path: str, seconds: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: seconds * 1000000000 } })?
+}
+
 /// The path of the session that `-c` goes on with, and what was said in it.
 priv fn last_used(dir: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let h = History.new()
@@ -23,10 +27,10 @@ test "pi: the last session is the one used last, not the one made last" {
         std.sys.write_text("$d/file.json", "{}")?
         assert last_used(d)?.0 == ""
         std.sys.write_text("$d/2026-01-02_new.jsonl", "$HEAD${line_of("m1", "new")}")?
-        std.sys.Clock.sleep(std.time.millis(20))
+        used_at("$d/2026-01-02_new.jsonl", 1000)?
         std.sys.write_text("$d/2026-01-01_old.jsonl", "$HEAD${line_of("m1", "old")}")?
+        used_at("$d/2026-01-01_old.jsonl", 2000)?
         assert last_used(d)?.1.contains("old") && past_sessions(d, "/tmp", 5)[0].title == "old"
-        std.sys.Clock.sleep(std.time.millis(20))
         // A start without a word, a broken file and one that is something else.
         std.sys.write_text("$d/2026-01-03_silent.jsonl", HEAD)?
         std.sys.write_text("$d/2026-01-04_empty.jsonl", "")?

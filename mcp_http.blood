@@ -63,7 +63,7 @@ priv fn McpLink.take(mut l: McpLink, id: u64, text: [u8], deadline: u64) -> Opti
         match m {
             .Answer { id: of, result } => { if of == id { return .Some(result.clone()) } }
             .Refusal { id: of, message } => { if of == id || of == 0 { fail McpError { message: message.clone() } } }
-            .Ask { id: of, method } => { let _ = try l.http_send(answer_ask(of, method), std.num.min(deadline, seconds_from_now(5))) }
+            .Ask { id: of, method } => l.http_send(answer_ask(of, method), std.num.min(deadline, seconds_from_now(5))) ?? ()
             .Note(_) => {}
         }
     }

@@ -208,8 +208,7 @@ test "cancelling stops a clipboard program that hangs" {
         let first = race {
             fake_clip(host),
             {
-                let _ = try std.tasks.sleep(std.time.millis(300))
-                "stopped"
+                if appears("^sleep 9.41") { "stopped" } else { "never started" }
             },
         }
         assert first == "stopped" && std.sys.Clock.now() - start < 3000000000

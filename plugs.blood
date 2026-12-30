@@ -43,13 +43,22 @@ const PLUG_BYTES: u64 = 4194304
 /// The folder with a project's extensions.
 pub fn project_plugs(root: str) -> str { std.path.join(root, ".vein/extensions") }
 
+/// What the user allows extensions.
+@derive(Copy)
+pub struct PlugRights {
+    /// Those of the project may be loaded.
+    pub project: bool = false
+    /// The calls of the user's own run without a question.
+    pub free: bool = false
+}
+
 /// Loads the extensions of the user, and those of the project at `root` when it is trusted.
-pub fn Plugs.load(config: str, root: str, trusted: bool, free: bool) -> Plugs needs { std.sys.Fs, std.sys.Clock } {
-    let p = Plugs { free }
+pub fn Plugs.load(config: str, root: str, rights: PlugRights) -> Plugs needs { std.sys.Fs, std.sys.Clock } {
+    let p = Plugs { free: rights.free }
     let own = std.path.join(config, "extensions")
     p.add_folder(own, true)
     let theirs = project_plugs(root)
-    if trusted && theirs != own { p.add_folder(theirs, false) }
+    if rights.project && theirs != own { p.add_folder(theirs, false) }
     p
 }
 
@@ -262,7 +271,7 @@ priv fn Agent.use_plug(a: Agent, at: u64, kind: str, name: str, json: str, say: 
 priv fn given(value: str, key: str) -> Option<str> {
     let bytes = std.bytes.of_str(value)
     let c = std.json.Cursor.new(bytes.view_of())
-    try { if c.opt_field(key)? is .Some(v) { .Some(v.as_str()?) } else { .None } } catch { _ => .None }
+    try { if c.opt_field(key)? is .Some(v) { .Some(v.as_str()?) } else { .None } } catch { std.json.Bad { .. } => .None }
 }
 
 /// Runs the tool `name` of an extension.

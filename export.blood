@@ -23,10 +23,10 @@ priv struct Talk {
 /// Reads a session file, whose content is `raw`.
 priv fn read_talk(raw: [u8], title: str) -> Talk {
     let t = Talk { title: title.trim().clone(), label: "", when: "", place: "", parts: [] }
-    t.read_header(raw)
+    t.read_header(raw) ?? ()
     let sent = sent_pictures(raw)
     let next: u64 = 0
-    for (from, to) in whole_lines(raw) { tell_line(raw[from..to], { e => add_part(mut t.parts, e, sent, mut next) }) }
+    for (from, to) in whole_lines(raw) { tell_line(raw[from..to], { e => add_part(mut t.parts, e, sent, mut next) }) ?? () }
     if t.title.len() == 0 {
         for p in t.parts {
             if p is .User { text, .. } {
@@ -45,23 +45,21 @@ priv fn short(s: str) -> str {
     if line.len() <= 90 { line } else { "${line[0..line.floor_char_boundary(88)].trim_end()}…" }
 }
 
-priv fn Talk.read_header(mut t: Talk, raw: [u8]) {
+priv fn Talk.read_header(mut t: Talk, raw: [u8]) fails { std.json.Bad } {
     let end: u64 = 0
     while end < raw.len && raw[end] != '\n' { end += 1 }
     let c = std.json.Cursor.new(raw[0..end])
-    try {
-        if c.str_or("type", "")? != "session" { return }
-        let id = name_safe(c.str_or("id", "")?)
-        let time = name_safe(c.str_or("timestamp", "")?)
-        if time.len() >= 15 {
-            t.label = time[0..15].clone()
-            t.when = "${time[0..10]} ${time[11..13]}:${time[13..15]} UTC"
-        } else {
-            t.label = id[0..std.num.min(id.len(), 40)].clone()
-        }
-        let parts = c.str_or("cwd", "")?.split("/")
-        t.place = parts[parts.len() - 1].clone()
-    } catch { std.json.Bad { .. } => {} }
+    if c.str_or("type", "")? != "session" { return }
+    let id = name_safe(c.str_or("id", "")?)
+    let time = name_safe(c.str_or("timestamp", "")?)
+    if time.len() >= 15 {
+        t.label = time[0..15].clone()
+        t.when = "${time[0..10]} ${time[11..13]}:${time[13..15]} UTC"
+    } else {
+        t.label = id[0..std.num.min(id.len(), 40)].clone()
+    }
+    let parts = c.str_or("cwd", "")?.split("/")
+    t.place = parts[parts.len() - 1].clone()
 }
 
 /// The ASCII letters, digits and dashes of `s`.
@@ -115,30 +113,33 @@ priv struct Sent {
 priv fn sent_pictures(raw: [u8]) -> Vec<Sent> {
     let out: Vec<Sent> = []
     for (from, to) in whole_lines(raw) {
-        let c = std.json.Cursor.new(raw[from..to])
-        // Prompts are most often plain text, which is no array and ends up here too.
-        try {
-            if c.str_or("type", "")? != "message" { continue }
-            let m = c.field("message")?
-            if m.str_or("role", "")? != "user" { continue }
-            let s = Sent { text: "", images: 0, pictures: [] }
-            let list = m.field("content")?
-            while list.next_elem()? is .Some(p) {
-                let url = match p.str_or("type", "")? {
-                    "image_url" => p.field("image_url")?.str_or("url", "")?
-                    "input_image" => p.str_or("image_url", "")?
-                    _ => {
-                        if s.text.len() == 0 { s.text = p.str_or("text", "")? }
-                        continue
-                    }
-                }
-                s.images += 1
-                if is_picture(url) { s.pictures.push(url) }
-            }
-            if s.images > 0 { out.push(s) }
-        } catch { std.json.Bad { .. } => {} }
+        // Prompts are most often plain text, which is no list and fails.
+        if (pictures_on(raw[from..to]) ?? .None) is .Some(s) { out.push(s) }
     }
     out
+}
+
+/// The pictures that the user sent with the message on `line`.
+priv fn pictures_on(line: [u8]) -> Option<Sent> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    if c.str_or("type", "")? != "message" { return .None }
+    let m = c.field("message")?
+    if m.str_or("role", "")? != "user" { return .None }
+    let s = Sent { text: "", images: 0, pictures: [] }
+    let list = m.field("content")?
+    while list.next_elem()? is .Some(p) {
+        let url = match p.str_or("type", "")? {
+            "image_url" => p.field("image_url")?.str_or("url", "")?
+            "input_image" => p.str_or("image_url", "")?
+            _ => {
+                if s.text.len() == 0 { s.text = p.str_or("text", "")? }
+                continue
+            }
+        }
+        s.images += 1
+        if is_picture(url) { s.pictures.push(url) }
+    }
+    if s.images > 0 { .Some(s) } else { .None }
 }
 
 /// Whether `url` holds a picture itself: a kind that can't carry a script, in clean base64.

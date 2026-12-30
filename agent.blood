@@ -172,7 +172,7 @@ priv fn Agent.name_thread(mut a: Agent) needs { std.sys.Clock, std.sys.Random } 
     if a.session.path.len() > 0 {
         a.model.thread = a.session.id.clone()
     } else if a.model.thread.len() == 0 {
-        a.model.thread = try { std.Uuid.v7()?.text() } catch { _ => "${std.sys.Clock.wall().ns}" }
+        a.model.thread = try { std.Uuid.v7()?.text() } catch { std.os.Errno { .. } => "${std.sys.Clock.wall().ns}" }
     }
 }
 
@@ -187,9 +187,9 @@ pub fn Agent.prompt(mut a: Agent, input: Input, say: Event -> (), allow: (str, s
     let plan = a.model.in_items()
     a.name_thread()
     if a.said.is_none() && a.plugs.list.len() > 0 {
-        let more = a.tell_plugs("prompt", input.text, say, allow)
+        let hint = a.tell_plugs("prompt", input.text, say, allow)
         if std.tasks.scope_cancelled() { fail ChatError { message: STOPPED.clone() } }
-        a.remember(user_message(plan, if more.len() > 0 { Input { text: "${input.text}\n\n$more", images: input.images.clone() } } else { input.clone() }))?
+        a.remember(user_message(plan, if hint.len() > 0 { Input { text: "${input.text}\n\n$hint", images: input.images.clone() } } else { input.clone() }))?
     } else { a.remember(user_message(plan, input))? }
     let used = overhead(a.system, a.extra())
     let turn: u64 = 0

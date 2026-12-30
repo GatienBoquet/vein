@@ -134,7 +134,7 @@ test "read answers the same in pieces as from the whole file" {
                 raw.push(b)
             }
             if shape % 2 == 0 { raw.push('\n') }
-            std.sys.Fs.write("f", raw.clone())?
+            std.sys.Fs.write("f", raw)?
             for first in firsts {
                 for limit in limits {
                     let got = call("read", "{\"path\":\"f\",\"offset\":$first,\"limit\":$limit}").text

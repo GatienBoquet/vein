@@ -49,7 +49,7 @@ priv fn McpLink.next_line(mut l: McpLink) -> Option<std.bytes.Bytes> {
 }
 
 /// Waits up to `ms` for the server to write something.
-priv fn McpLink.read_more(mut l: McpLink, ms: u64) needs { std.sys.Clock, std.sys.Process } fails { McpError } {
+priv fn McpLink.read_more(mut l: McpLink, ms: u64) needs { std.sys.Process } fails { McpError } {
     if l.child.len() == 0 { fail McpError { message: "it is not running.", lost: true } }
     let got = try l.child[0].read_stdout_within(mut l.inbox, ms * 1000000)
     l.read_errors()
@@ -116,6 +116,6 @@ pub fn McpLink.stdio_goodbye(mut l: McpLink) needs { std.sys.Process } {
     if l.child.len() == 0 { return }
     l.child[0].close_stdin()
     if (l.child[0].wait_within(1000000000) ?? .None).is_some() { return }
-    let _ = try std.sys.Process.kill(l.child[0].pid().to_u64(), 15)
+    std.sys.Process.kill(l.child[0].pid().to_u64(), 15) ?? ()
     let _ = l.child[0].wait_within(500000000) ?? .None
 }

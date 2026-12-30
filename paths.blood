@@ -70,7 +70,7 @@ priv fn look_alike(path: str) -> Option<str> needs { std.sys.Fs } {
         if is_missing(next) {
             let want = name_shape(part)
             let found: Option<str> = .None
-            for e in try { std.sys.Fs.list(if at.len() == 0 { "." } else { at })? } catch { e => { return .None } } {
+            for e in try { std.sys.Fs.list(if at.len() == 0 { "." } else { at })? } catch { std.sys.IoError { .. } => { return .None } } {
                 if e.name.len() > 4 * part.len() || name_shape(e.name) != want { continue }
                 if found.is_some() { return .None }
                 found = .Some(e.name.clone())

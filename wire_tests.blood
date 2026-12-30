@@ -6,6 +6,7 @@ priv bundle Wired = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sy
 const SAYS_OK: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 
 /// What the server saw.
+@derive(Copy)
 priv struct Seen { conns: u64 = 0, asked: u64 = 0 }
 
 /// Does one step of `script` for each request, on whichever connection it comes: the newest one

@@ -34,7 +34,7 @@ pub fn Runtime.iterate_to_vec(mut rt: Runtime, v: Value) -> Vec<Value> fails { T
     defer { rt.no_gc -= 1 }
     while rt.step(it)? is .Some(x) {
         if items.len() >= rt.max_stack {
-            let _ = try rt.close_iter(it)
+            rt.close_iter(it) ?? ()
             fail rt.range_error("Too many iterator results")
         }
         items.push(x)

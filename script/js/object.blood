@@ -208,7 +208,7 @@ pub fn Runtime.get_own(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> fails 
         CLASS_HOST_EXOTIC | CLASS_HOST_ALL => {
             // Ordinary properties first (expandos and what the page defined); the hook decides
             // which names it wants to win.
-            if rt.exotic(EXOTIC_GET, o, key, EMPTY)? { return .Some(rt.desc) }
+            if rt.exotic(EXOTIC_GET, o, key, EMPTY) { return .Some(rt.desc) }
         }
         _ => {}
     }
@@ -314,7 +314,7 @@ pub fn Runtime.has_prop(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw
 /// no setter, not extensible.
 @inline(never)
 pub fn Runtime.set_prop(mut rt: Runtime, o: u32, key: Key, v: Value, receiver: Value) -> bool fails { Throw } {
-    if receiver == Value.object(o) && rt.kind_of(o) == CLASS_HOST_EXOTIC && rt.exotic(EXOTIC_SET, o, key, v)? {
+    if receiver == Value.object(o) && rt.kind_of(o) == CLASS_HOST_EXOTIC && rt.exotic(EXOTIC_SET, o, key, v) {
         return rt.ret != FALSE
     }
     let at = o
@@ -499,10 +499,10 @@ pub fn Runtime.define_own(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool fa
                 }
             }
         }
-        CLASS_ARGUMENTS => { return define_argument(mut rt, o, key, d)? }
+        CLASS_ARGUMENTS => { return define_argument(mut rt, o, key, d) }
         CLASS_HOST_EXOTIC | CLASS_HOST_ALL => {
             rt.desc = d
-            if rt.exotic(EXOTIC_DEFINE, o, key, d.value)? { return rt.ret.bits != FALSE.bits }
+            if rt.exotic(EXOTIC_DEFINE, o, key, d.value) { return rt.ret.bits != FALSE.bits }
         }
         _ => {}
     }
@@ -577,7 +577,7 @@ priv fn ordinary_define(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool {
     true
 }
 
-priv fn define_argument(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool fails { Throw } {
+priv fn define_argument(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool {
     let slot = arg_slot(rt, o, key)
     if slot == 0 { return ordinary_define(mut rt, o, key, d) }
     let e = d
@@ -692,7 +692,7 @@ pub fn Runtime.delete_own(mut rt: Runtime, o: u32, key: Key) -> bool fails { Thr
             }
             return true
         }
-        CLASS_HOST_EXOTIC | CLASS_HOST_ALL => { if rt.exotic(EXOTIC_DELETE, o, key, EMPTY)? { return rt.ret.bits != FALSE.bits } }
+        CLASS_HOST_EXOTIC | CLASS_HOST_ALL => { if rt.exotic(EXOTIC_DELETE, o, key, EMPTY) { return rt.ret.bits != FALSE.bits } }
         _ => {}
     }
     ordinary_delete(mut rt, o, key)
@@ -746,7 +746,7 @@ pub fn Runtime.own_keys(mut rt: Runtime, o: u32) -> Vec<Key> fails { Throw } {
         CLASS_STRING => out = index_keys(mut rt, rt.str_len(rt.val(o + 2)).to_u64())?
         CLASS_HOST_EXOTIC | CLASS_HOST_ALL => {
             rt.keys.clear()
-            let _ = rt.exotic(EXOTIC_KEYS, o, Key.index(0), EMPTY)?
+            let _ = rt.exotic(EXOTIC_KEYS, o, Key.index(0), EMPTY)
             out = std.mem.take(mut rt.keys)
         }
         _ => {}

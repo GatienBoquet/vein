@@ -30,6 +30,25 @@ priv fn ends(pid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
     false
 }
 
+/// Whether `pid`, a child of this program that nobody has asked about yet, comes to its end soon.
+priv fn exits(pid: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..250 {
+        let state = std.sys.Fs.read_text("/proc/$pid/stat") ?? ") Z"
+        if state.contains(") Z") { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// Whether a program with `text` in its command line starts soon.
+fn appears(text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for _ in 0..250 {
+        if !run_tool("bash", bash_args("pgrep -f '$text' | grep -qvx $$$$")).is_error { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
 priv fn since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
 
 test "a started server's tools can be called" {
@@ -95,8 +114,7 @@ test "a server that dies says why, and is started again for the next call" {
         let died = h.call("mcp__good__die", "{}")
         assert died.is_error && died.text == "MCP server good: it stopped with exit code 3. It said:\nfatal: out of cheese"
         assert h.call("mcp__good__echo", r#"{"text":"back"}"#).text == "back"
-        assert h.call("mcp__good__die_later", "{}").text == "bye"
-        std.sys.Clock.sleep(std.time.millis(500))
+        assert exits(h.call("mcp__good__die_later", "{}").text)
         assert h.call("mcp__good__echo", r#"{"text":"again"}"#).text == "again"
     }
 }
@@ -109,7 +127,8 @@ test "a call that takes too long is given up and the server told" {
         let late = h.call("mcp__good__slow", r#"{"ms":2500}"#)
         assert late.is_error && late.text == "MCP server good: it did not answer in time." && since(start) < 2400
         assert h.call("mcp__good__notes", "{}").text == "notifications/initialized,cancelled 3"
-        std.sys.Clock.sleep(std.time.millis(700))
+        // The answer nobody waits for comes during this one.
+        assert h.call("mcp__good__slow", r#"{"ms":900}"#).text == "slept"
         assert h.call("mcp__good__echo", r#"{"text":"new"}"#).text == "new"
         // This one stops reading, so a long message never gets through.
         let text = std.bytes.Bytes.new()
@@ -241,7 +260,7 @@ test "closing the hub leaves no process behind" {
         let slow = modes(["good", "mute"])
         scope {
             let open = fork { Hub.open(slow, 10) }
-            std.sys.Clock.sleep(std.time.millis(500))
+            assert appears("mcp_stdio_server.mjs mute")
             std.tasks.scope_token().cancel()
             let none = std.tasks.Task.join_ok(move open)
             assert none.report.len() == 0 && !none.has("mcp__good__echo") && since(start) < 6000

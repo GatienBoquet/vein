@@ -7,17 +7,13 @@ namespace vein
 pub struct Desk {
     /// Where this folder's sessions are kept.
     pub dir: str
-    pub cwd: str
-    pub config: str
-    pub home: str
+    pub at: Place
     pub save: bool
     /// Replay the session that is open when the screen starts.
     pub replay: bool
     /// Open the list of earlier sessions when the screen starts.
     pub list: bool
-    pub skills: bool
-    pub mcp: bool
-    pub plugs: bool
+    pub wanted: Wanted
     /// Run the calls of the user's own extensions without asking.
     pub free: bool
     /// Whether to load what the folder brings along, unless the screen asks first.
@@ -33,16 +29,16 @@ const FRAME: u64 = 16000000
 const TICK: u64 = 100000000
 
 /// Whether a call needs the user's word: any command, and changes that `leaves_work` tells of.
-pub fn needs_word(name: str, args: str, cwd: str, home: str = "") -> bool needs { std.sys.Fs } {
+pub fn needs_word(name: str, args: str, at: Place) -> bool needs { std.sys.Fs } {
     match name {
         // A script or a subagent does nothing by itself: each call it makes is asked about.
         "read" | "codemode" | "agent" => false
         "write" | "edit" => {
             // What the tool will open, however the model wrote it.
             let path = call_view(name, args).path
-            path = if name == "edit" { known_path(path, home) } else { plain_path(path, home) }
-            if path.starts_with("$cwd/") { path = path[cwd.len() + 1..].clone() }
-            path.len() == 0 || path.starts_with("/") || path.starts_with("~") || leaves_work(path, cwd)
+            path = if name == "edit" { known_path(path, at.home) } else { plain_path(path, at.home) }
+            if path.starts_with("${at.cwd}/") { path = path[at.cwd.len() + 1..].clone() }
+            path.len() == 0 || path.starts_with("/") || path.starts_with("~") || leaves_work(path, at.cwd)
         }
         _ => true
     }
@@ -67,16 +63,20 @@ priv fn leaves_work(path: str, cwd: str) -> bool needs { std.sys.Fs } {
 /// Whether the folder is trusted, and what it would load when nobody has decided that yet.
 pub struct Project { pub trusted: bool, pub ask: Vec<str>, pub root: str }
 
-pub fn project_of(config: str, home: str, cwd: str, skills: bool, mcp: bool, plugs: bool) -> Project needs { std.sys.Fs } {
-    let real = real_path(cwd)
+/// What of all that a folder can bring along is wanted at all.
+@derive(Copy)
+pub struct Wanted { pub skills: bool = true, pub mcp: bool = true, pub plugs: bool = true }
+
+pub fn project_of(at: Place, wanted: Wanted) -> Project needs { std.sys.Fs } {
+    let real = real_path(at.cwd)
     let root = git_root(real)
-    let brings: Vec<str> = if skills { Library.paths_between(real, root, config, home) } else { [] }
+    let brings: Vec<str> = if wanted.skills { Library.paths_between(real, root, at) } else { [] }
     let servers = std.path.join(root, ".vein/mcp.json")
-    if mcp && servers != std.path.join(config, "mcp.json") && (std.sys.Fs.exists(servers) ?? false) { brings.push(servers) }
+    if wanted.mcp && servers != std.path.join(at.config, "mcp.json") && (std.sys.Fs.exists(servers) ?? false) { brings.push(servers) }
     let theirs = project_plugs(root)
-    if plugs && theirs != std.path.join(config, "extensions") && plug_files(theirs).len() > 0 { brings.push(theirs) }
+    if wanted.plugs && theirs != std.path.join(at.config, "extensions") && plug_files(theirs).len() > 0 { brings.push(theirs) }
     if brings.len() == 0 { return Project { trusted: false, ask: [], root } }
-    match is_trusted_within(config, real, root) {
+    match is_trusted_within(at.config, real, root) {
         .Some(yes) => Project { trusted: yes, ask: [], root }
         .None => Project { trusted: false, ask: brings, root }
     }
@@ -247,17 +247,17 @@ priv fn prepare(desk: Desk, around: Around, trust: std.sync.Channel<(bool, bool)
     while trust.len() == 0 {
         if std.tasks.scope_cancelled() { return }
         tell(inbox, waker, Msg.Tick)
-        let _ = try std.tasks.sleep(std.time.millis(100))
+        std.tasks.sleep(std.time.millis(100)) ?? ()
     }
     let (trusted, keep) = try { trust.recv()? } catch { std.sync.ChannelClosed {} => return }
     if keep {
-        try { set_trusted(desk.config, project_root(desk.cwd), trusted)? } catch { e => tell(inbox, waker, Msg.Note { text: e.message.clone(), bad: true }) }
+        try { set_trusted(desk.at.config, project_root(desk.at.cwd), trusted)? } catch { e => tell(inbox, waker, Msg.Note { text: e.message.clone(), bad: true }) }
     }
-    let library = if desk.skills { Library.load_trusted(desk.config, desk.home, desk.cwd, trusted) } else { Library.none() }
+    let library = if desk.wanted.skills { Library.load_trusted(desk.at, trusted) } else { Library.none() }
     tell(inbox, waker, Msg.Library { library: library.clone() })
-    let plugs = if desk.plugs { Plugs.load(desk.config, project_root(desk.cwd), trusted, desk.free) } else { Plugs {} }
+    let plugs = if desk.wanted.plugs { Plugs.load(desk.at.config, project_root(desk.at.cwd), PlugRights { project: trusted, free: desk.free }) } else { Plugs {} }
     tell(inbox, waker, Msg.Plugs { report: plugs.report.clone(), problems: plugs.problems.clone(), commands: plugs.menu(), again: false })
-    let hub = if desk.mcp { open_hub(desk.config, desk.cwd, trusted, around.env) } else { Hub.none() }
+    let hub = if desk.wanted.mcp { open_hub(desk.at.config, desk.at.cwd, trusted, around.env) } else { Hub.none() }
     tell(inbox, waker, Msg.Servers { report: hub.report.clone() })
     let _ = kits.send(Kit { library, hub, plugs, trusted })
 }
@@ -294,7 +294,7 @@ priv fn work(crew: std.sync.Mutex<Crew>, desk: Desk, jobs: std.sync.Channel<Job>
             }
             .New => {
                 try {
-                    let session = if desk.save { Session.create(desk.dir, desk.cwd)? } else { Session.none() }
+                    let session = if desk.save { Session.create(desk.dir, desk.at.cwd)? } else { Session.none() }
                     turn_to(crew, session, History.new(), inbox, waker)
                 } catch { e => tell(inbox, waker, Msg.Note { text: io_message(e), bad: true }) }
             }
@@ -307,12 +307,12 @@ priv fn work(crew: std.sync.Mutex<Crew>, desk: Desk, jobs: std.sync.Channel<Job>
                 } catch { e => tell(inbox, waker, Msg.Note { text: io_message(e), bad: true }) }
             }
             .Reload => crew.with { mut c =>
-                if !c.ready && kits.len() > 0 { let _ = try c.settle(kits) }
+                if !c.ready && kits.len() > 0 { c.settle(kits) ?? () }
                 if !c.ready {
                     tell(inbox, waker, Msg.Note { text: "Vein is still getting ready. Try again in a moment.", bad: false })
                 } else {
                     c.agent.plugs.close()
-                    c.agent.plugs = if desk.plugs { Plugs.load(desk.config, project_root(desk.cwd), c.trusted, desk.free) } else { Plugs {} }
+                    c.agent.plugs = if desk.wanted.plugs { Plugs.load(desk.at.config, project_root(desk.at.cwd), PlugRights { project: c.trusted, free: desk.free }) } else { Plugs {} }
                     let p = c.agent.plugs
                     tell(inbox, waker, Msg.Plugs { report: p.report.clone(), problems: p.problems.clone(), commands: p.menu(), again: true })
                 }
@@ -338,6 +338,8 @@ priv fn retell(crew: std.sync.Mutex<Crew>, path: str, inbox: std.sync.Channel<Ms
     let events: Vec<Event> = []
     replay(path) { e => events.push(e.clone()) }
     tell(inbox, waker, Msg.Replayed { events })
+    let trouble = crew.with { c => c.agent.session.trouble() }
+    if trouble.len() > 0 { tell(inbox, waker, Msg.Note { text: trouble, bad: true }) }
     tell(inbox, waker, Msg.Used { tokens: crew.with { c => c.agent.context() } })
 }
 
@@ -368,7 +370,7 @@ priv fn Pace.keep(p: Pace, ns: u64, waker: terminal.Waker) needs { std.sys.Clock
     if p.late.recv_timeout(ns).is_err() { return }
     let due = p.drawn.load(.SeqCst) + FRAME
     let now = std.sys.Clock.now()
-    if due > now { let _ = try std.tasks.sleep(std.time.nanos(due - now)) }
+    if due > now { std.tasks.sleep(std.time.nanos(due - now)) ?? () }
     p.drawn.store(std.sys.Clock.now(), .SeqCst)
     let _ = waker.wake()
 }
@@ -498,7 +500,7 @@ priv fn mode_number(c: Consent) -> u64 {
 priv fn ask(name: str, args: str, doubt: Option<str>, desk: Desk, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Word
     needs { std.sys.Fs, terminal.TermWakeSys } {
     if doubt.is_none() {
-        if !needs_word(name, args, desk.cwd, desk.home) { return .Yes }
+        if !needs_word(name, args, desk.at) { return .Yes }
         if mode.load(.SeqCst) == 1 { return .Review }
     }
     // An answer that came too late for an earlier question is not one to this.
@@ -522,7 +524,7 @@ priv fn help(model: Model, desk: Desk, around: Around, aids: std.sync.Channel<Ai
         if std.tasks.scope_cancelled() && !(aid is .Keep { .. }) { continue }
         if aid is .Files && !listed {
             listed = true
-            let soon = indexed_files(desk.cwd, FILES)
+            let soon = indexed_files(desk.at.cwd, FILES)
             if soon.len() > 0 { tell(inbox, waker, Msg.Files { list: FileIndex.of(soon), final: false }) }
         }
         let answer = try { aid.run(model, desk, around)? } catch { e => .Some(Msg.Note { text: e.message.clone(), bad: true }) }
@@ -535,9 +537,9 @@ priv fn Aid.run(aid: Aid, model: Model, desk: Desk, around: Around) -> Option<Ms
     fails { ChatError } {
     let answer = match aid {
         .Models(show) => try { Msg.Models { names: list_models(model)?, error: "", show } } catch { e => Msg.Models { names: [], error: e.message.clone(), show } }
-        .Pasts => Msg.Pasts { list: past_sessions(desk.dir, desk.cwd, 50) }
-        .Files => Msg.Files { list: FileIndex.of(list_files(desk.cwd, FILES)), final: true }
-        .Paths(query) => Msg.Paths { query: query.clone(), list: list_dir_matches(desk.cwd, desk.home, query, 50) }
+        .Pasts => Msg.Pasts { list: past_sessions(desk.dir, desk.at.cwd, 50) }
+        .Files => Msg.Files { list: FileIndex.of(list_files(desk.at.cwd, FILES)), final: true }
+        .Paths(query) => Msg.Paths { query: query.clone(), list: list_dir_matches(desk.at.cwd, desk.at.home, query, 50) }
         .Clipboard => try {
             match clipboard_image(around.clip)? {
                 .Some(i) => Msg.Pictures { images: [i.clone()], error: "", pasted: "" }
@@ -551,18 +553,18 @@ priv fn Aid.run(aid: Aid, model: Model, desk: Desk, around: Around) -> Option<Ms
         } catch { e => Msg.Pictures { images: [], error: e.message.clone(), pasted: pasted.clone() } }
         .Keep(what) => {
             // Read again first: another Vein may have changed the file since.
-            let s = Settings.load(desk.config)?
+            let s = Settings.load(desk.at.config)?
             what.apply(mut s)
-            s.save(desk.config)?
+            s.save(desk.at.config)?
             return .None
         }
         .Pause => {
-            let _ = try std.tasks.sleep(NUDGE)
+            std.tasks.sleep(NUDGE) ?? ()
             Msg.Nudge
         }
         .Copy(text) => Msg.Copied { terminal: copy_text(around.copy, text)? }
         .Export { from, to, title } => {
-            let path = if to.starts_with("~/") { "${desk.home}/${to[2..]}" } else { to.clone() }
+            let path = if to.starts_with("~/") { "${desk.at.home}/${to[2..]}" } else { to.clone() }
             Msg.Note { text: "Written to ${export_session(from, path, title)?}", bad: false }
         }
         .Stats(path) => Msg.Stats { stats: session_stats(path) }

@@ -193,7 +193,7 @@ priv fn on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
 /// `AGENTS.md`, or else `CLAUDE.md`, from the config folder and then from the root down to `cwd`,
 /// so the nearest file has the last word. Only ordinary files count: one that links to a device would
 /// never end.
-priv fn context_files(config: str, cwd: str) -> str needs { std.sys.Fs } {
+priv fn context_files(config: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
     let dirs: Vec<str> = [cwd.clone()]
     let at = cwd.clone()
     while (try std.path.parent(at)).ok() is .Some(up) {
@@ -207,7 +207,11 @@ priv fn context_files(config: str, cwd: str) -> str needs { std.sys.Fs } {
     for d in dirs {
         for name in ["AGENTS.md", "CLAUDE.md"] {
             let path = std.path.join(d, name)
-            let text = try { std.text.from_utf8_lossy(read_plain(path, MAX_READ)?.view_of()) } catch { ChatError { .. } => "" }
+            if !(std.sys.Fs.exists(path) ?? false) { continue }
+            let text = try { std.text.from_utf8_lossy(read_plain(path, MAX_READ)?.view_of()) } catch { ChatError { message, .. } => {
+                complain("the instructions are left out: $message")
+                ""
+            } }
             if text.len() > 0 {
                 out.push("\n<instructions file=\"$path\">\n$text\n</instructions>\n")
                 break
@@ -331,8 +335,11 @@ priv fn run(args: Args)
     let resumed = old.is_some()
     let session = if !args.save { Session.none() } else { old ?? Session.create(dir, cwd)? }
     if args.name.len() > 0 { session.rename(args.name)? }
+    if !screen && session.damaged > 0 { complain(session.trouble()) }
     let agent = Agent { model, system, history, session, max_turns: args.max_turns, hub: Hub.none(), auto_compact: saved.auto_compact, reviewer: saved.reviewer.clone(), home: home.clone(), cwd: cwd.clone(), codemode: args.codemode && saved.codemode, agents: args.agents && saved.agents, agent_model: saved.agent_model.clone() }
-    let project = project_of(config, home, cwd, args.skills, args.mcp, args.plugs)
+    let at = Place { config: config.clone(), home: home.clone(), cwd: cwd.clone() }
+    let wanted = Wanted { skills: args.skills, mcp: args.mcp, plugs: args.plugs }
+    let project = project_of(at, wanted)
     if screen {
         let place = if home.len() > 0 && cwd.starts_with(home) { "~${cwd[home.len()..cwd.len()]}" } else { cwd.clone() }
         let s = Screen.new(agent.model.id, place, chatgpt)
@@ -349,7 +356,7 @@ priv fn run(args: Args)
         s.images = given.images.clone()
         for path in given.others { let _ = s.input.insert("$path ") }
         s.trust = project.ask.clone()
-        let desk = Desk { dir, cwd, config, home, save: args.save, replay: resumed, list: args.resume, skills: args.skills, mcp: args.mcp, plugs: args.plugs, free: saved.trust_extensions, trusted: project.trusted }
+        let desk = Desk { dir, at, save: args.save, replay: resumed, list: args.resume, wanted, free: saved.trust_extensions, trusted: project.trusted }
         let status = run_screen(move agent, mut s, desk)
         if status != 0 { std.sys.Stdio.eprintln("vein: the terminal could not be used; try vein --plain") }
         return
@@ -358,15 +365,15 @@ priv fn run(args: Args)
         complain("leaving out what this folder brings along (${std.text.join(project.ask, ", ")}). Open vein here once to say whether you trust it.")
     }
     if agent.model.window == 0 { agent.model.window = known_window(agent.model.id) }
-    let library = if args.skills { Library.load_trusted(config, home, cwd, project.trusted) } else { Library.none() }
+    let library = if args.skills { Library.load_trusted(at, project.trusted) } else { Library.none() }
     for w in library.warnings { complain(w) }
     agent.system.push(library.prompt())
-    if args.plugs { agent.plugs = Plugs.load(config, project.root, project.trusted, saved.trust_extensions) }
+    if args.plugs { agent.plugs = Plugs.load(config, project.root, PlugRights { project: project.trusted, free: saved.trust_extensions }) }
     for p in agent.plugs.problems { complain("extension $p") }
     let first = Input { text: given.text.clone(), images: given.images.clone() }
     if !live { first.text.push(library.expand(prompt)? ?? prompt.clone()) }
     if args.permission == "ask" { fail Usage { message: "--permission ask needs the full screen; without it nobody is asked" } }
-    let guard = Guard { review: consent == .Review, cwd, home }
+    let guard = Guard { review: consent == .Review, at }
     let mode = if live { Output.Live } else if args.json { Output.Json } else { Output.Text }
     if live { std.sys.Stdio.eprintln("vein: ${agent.model.id} ${if chatgpt { "using your ChatGPT plan (usage: $USAGE_URL)" } else { "at $base" }}. Ctrl-D or /exit leaves.") }
     let servers = if args.mcp { load_mcp(config, project.root, project.trusted, std.sys.Env.vars()) } else { McpConfig { servers: [], problems: [] } }
@@ -376,11 +383,11 @@ priv fn run(args: Args)
 }
 
 /// Who decides about calls without a screen, where nobody can be asked.
-priv struct Guard { review: bool, cwd: str, home: str }
+priv struct Guard { review: bool, at: Place }
 
 priv fn Guard.word(g: Guard, name: str, args: str, doubt: Option<str>) -> Word needs { std.sys.Fs } {
     match doubt {
-        .None => if g.review && needs_word(name, args, g.cwd, g.home) { .Review } else { .Yes }
+        .None => if g.review && needs_word(name, args, g.at) { .Review } else { .Yes }
         .Some(why) => .No { why: "Not run. The reviewer of calls had a doubt: $why. Nobody is here to be asked, so find a safer way, or finish and tell the user what is left to run." }
     }
 }
@@ -455,7 +462,7 @@ priv fn converse_watched(move a: Agent, first: Input, library: Library, mode: Ou
             over.store(true, .SeqCst)
             // The watcher sleeps until a signal comes, so it gets one. All threads leave it to the
             // watcher, so it ends nothing.
-            let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 1)
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), 1) ?? ()
             wrong
         }
         let stopped = false

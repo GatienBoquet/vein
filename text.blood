@@ -73,7 +73,7 @@ pub struct Edit {
     pub new: str
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum EditError {
     NoEdits
     EmptyOld { index: u64 }
@@ -94,6 +94,7 @@ pub fn EditError.message(e: EditError, path: str) -> str {
     }
 }
 
+@derive(Copy)
 priv struct Span {
     at: u64
     len: u64

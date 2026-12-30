@@ -41,9 +41,9 @@ test "what goes wrong is said with its place" {
     assert play("console.log(1)\nnope()", { c => echo(c) }).contains("line 2:")
     assert play("let = = 3", { c => echo(c) }).starts_with("! SyntaxError")
     assert play("await new Promise(() => {})", { c => echo(c) }).contains("never comes")
-    assert play("await tools.read({path: 'x'})", { c => .Failed("no such file") }).starts_with("! Error: no such file")
-    assert play("try { await tools.read({path: 'x'}) } catch (e) { return e.message }", { c => .Failed("no such file") }) == "no such file"
-    assert play("tools.read({path: 'x'})", { c => .Failed("no such file") }).contains("not awaited")
+    assert play("await tools.read({path: 'x'})", { _ => .Failed("no such file") }).starts_with("! Error: no such file")
+    assert play("try { await tools.read({path: 'x'}) } catch (e) { return e.message }", { _ => .Failed("no such file") }) == "no such file"
+    assert play("tools.read({path: 'x'})", { _ => .Failed("no such file") }).contains("not awaited")
     assert play("setTimeout(() => {}, 1)", { c => echo(c) }).contains("sleep")
     assert play("return typeof require + typeof process + typeof fetch", { c => echo(c) }) == "undefinedundefinedundefined"
 }
@@ -54,7 +54,7 @@ test "exit ends it well, and forgotten calls still happen" {
 }
 
 test "pictures" {
-    assert play("image(await tools.read({path: 'x'}))", { c => .Picture { mime: "image/png", data: "QUJD" } }) == "<image/png QUJD>"
+    assert play("image(await tools.read({path: 'x'}))", { _ => .Picture { mime: "image/png", data: "QUJD" } }) == "<image/png QUJD>"
     assert play("image('data:image/png;base64,QQ==')", { c => echo(c) }) == "<image/png QQ==>"
 }
 

@@ -209,7 +209,7 @@ test "pi: random edits of mixed line endings change what they name and nothing e
         let new = news[roll(mut seed, 5)].clone()
         // A lone CR and a line feed after it become one line end, which is what those bytes say.
         if plain[..start].ends_with("\r") && "$new${plain[end..]}".starts_with("\n") { continue }
-        let done = try { apply_edits(original, [Edit { old: plain[start..end].clone(), new: new.clone() }])? } catch { _ => continue }
+        let done = try { apply_edits(original, [Edit { old: plain[start..end].clone(), new: new.clone() }])? } catch { EditError.NoEdits | EditError.EmptyOld(_) | EditError.Missing(_) | EditError.Ambiguous { .. } | EditError.Overlap(_) | EditError.NoChange => continue }
         applied += 1
         assert done.replace("\r\n", "\n") == "${plain[..start]}$new${plain[end..]}".replace("\r\n", "\n")
     }
@@ -334,11 +334,11 @@ test "who is asked about a change goes by the file it reaches" {
         keep_file("/w/a.txt", "")?
         keep_file("/etc/x", "")?
         for path in ["file:///etc/x", "~/x", "~", "@/etc/x", "file:///w/../etc/x"] {
-            assert needs_word("edit", "{\"path\":\"$path\",\"edits\":[]}", "/w", "/home/me")
+            assert needs_word("edit", "{\"path\":\"$path\",\"edits\":[]}", Place { cwd: "/w", home: "/home/me" })
         }
-        for path in ["file:///etc/x", "~/x", "file:///w/.git/config"] { assert needs_word("write", "{\"path\":\"$path\",\"content\":\"\"}", "/w", "/home/me") }
-        assert !needs_word("write", r#"{"path":"file:///w/a.txt","content":""}"#, "/w", "/home/me")
-        assert !needs_word("write", r#"{"path":"~/w/a.txt","content":""}"#, "/home/me/w", "/home/me")
+        for path in ["file:///etc/x", "~/x", "file:///w/.git/config"] { assert needs_word("write", "{\"path\":\"$path\",\"content\":\"\"}", Place { cwd: "/w", home: "/home/me" }) }
+        assert !needs_word("write", r#"{"path":"file:///w/a.txt","content":""}"#, Place { cwd: "/w", home: "/home/me" })
+        assert !needs_word("write", r#"{"path":"~/w/a.txt","content":""}"#, Place { cwd: "/home/me/w", home: "/home/me" })
     }
 }
 

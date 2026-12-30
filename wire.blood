@@ -214,6 +214,7 @@ priv layer LineTls(held: std.sync.Mutex<Held>): http.Tls needs { http.Tls, std.s
 // --- one request
 
 /// How a request uses its line.
+@derive(Copy)
 pub struct Reuse {
     pub line: u64 = 0
     /// Whether the request may go out a second time when an idle connection turns out to be dead.

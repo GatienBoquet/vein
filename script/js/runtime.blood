@@ -695,7 +695,7 @@ pub fn Runtime.add_mod(mut rt: Runtime, m: NativeMod) -> u32 {
         rt.mod_next += 1
         return rt.mod_next - 1
     }
-    rt.mods.push(m.clone())
+    rt.mods.push(m)
     rt.mods.len().to_u32() - 1
 }
 
@@ -869,7 +869,7 @@ pub const EXOTIC_KEYS: u32 = 3
 /// A legacy named setter can handle an own assignment before prototype lookup.
 pub const EXOTIC_SET: u32 = 4
 
-pub fn Runtime.exotic(mut rt: Runtime, _op: u32, _o: u32, _key: Key, _v: Value) -> bool fails { Throw } {
+pub fn Runtime.exotic(mut rt: Runtime, _op: u32, _o: u32, _key: Key, _v: Value) -> bool {
     rt.exc = EMPTY
     rt.ret = TRUE
     false

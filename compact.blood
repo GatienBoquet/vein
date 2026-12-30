@@ -81,24 +81,27 @@ pub fn squeeze(s: str, most: u64) -> str {
 pub fn transcript(h: History, to: u64) -> str {
     let out = ""
     let array = h.array(if h.summary.len() > 0 { 1 } else { 0 }, to)
-    let items = std.json.Cursor.new(array.view_of())
-    try {
-        while items.next_elem()? is .Some(m) {
-            replay_item(m) { e =>
-                match e {
-                    .User { text, images } => {
-                        out.push("[User] ${squeeze(text, MESSAGE_BYTES)}\n")
-                        if images > 0 { out.push("[The user added $images picture(s)]\n") }
-                    }
-                    .Text(delta) => out.push("[Agent] ${squeeze(delta, MESSAGE_BYTES)}\n")
-                    .ToolStart { name, args, .. } => out.push("[Call] $name ${squeeze(args, ARGS_BYTES)}\n")
-                    .ToolEnd { text, .. } => if text.len() > 0 { out.push("[Result] ${squeeze(text, RESULT_BYTES)}\n") }
-                    _ => {}
-                }
-            }?
-        }
-    } catch { std.json.Bad { .. } => {} }
+    // Vein wrote this list itself, so it can be read to its end.
+    tell_items(std.json.Cursor.new(array.view_of()), mut out) ?? ()
     out
+}
+
+priv fn tell_items(list: std.json.Cursor, mut out: str) fails { std.json.Bad } {
+    let items = list
+    while items.next_elem()? is .Some(m) {
+        replay_item(m) { e =>
+            match e {
+                .User { text, images } => {
+                    out.push("[User] ${squeeze(text, MESSAGE_BYTES)}\n")
+                    if images > 0 { out.push("[The user added $images picture(s)]\n") }
+                }
+                .Text(delta) => out.push("[Agent] ${squeeze(delta, MESSAGE_BYTES)}\n")
+                .ToolStart { name, args, .. } => out.push("[Call] $name ${squeeze(args, ARGS_BYTES)}\n")
+                .ToolEnd { text, .. } => if text.len() > 0 { out.push("[Result] ${squeeze(text, RESULT_BYTES)}\n") }
+                _ => {}
+            }
+        }?
+    }
 }
 
 /// What the model is asked, in at most about `budget` bytes. An `earlier` summary is worked into
