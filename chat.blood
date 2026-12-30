@@ -389,8 +389,8 @@ pub fn request_body(m: Model, system: str, h: History, extra: Vec<str>) -> std.b
 /// Folds one stream event into `r` and returns the text it added. Thinking text, which some servers
 /// send beside `content`, is left out.
 pub fn Reply.take(mut r: Reply, data: str) -> str fails { std.json.Bad } {
-    let bytes = std.bytes.of_str(data)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let bytes: [u8] = data
+    let c = std.json.Cursor.new(bytes)
     let added = ""
     if c.opt_field("usage")? is .Some(u) {
         r.input = opt_number(u, "prompt_tokens")
@@ -662,8 +662,8 @@ pub fn Reply.check_end(mut r: Reply, window: u64) fails { ChatError } {
 
 /// The error a server put in the stream after it had already answered 200.
 pub fn stream_error(data: str) -> Option<str> fails { std.json.Bad } {
-    let bytes = std.bytes.of_str(data)
-    let c = std.json.Cursor.new(bytes.view_of())
+    let bytes: [u8] = data
+    let c = std.json.Cursor.new(bytes)
     let .Some(e) = c.opt_field("error")? else { return .None }
     // Without a sentence for people, all of it is shown.
     let message = e.opt_str("message") ?? .None
