@@ -213,6 +213,10 @@ test "errors that a shorter conversation would not cure" {
     }
 }
 
+test "a negative millisecond hint falls back to seconds" {
+    assert wait_of(.Some("-1"), .Some("3")) == 3000
+}
+
 test "a refused thinking level says how to change it" {
     let refused = [
         chat_error(400, r#"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'max' with this model.","param":"reasoning_effort","code":"unsupported_value"}}"#),
