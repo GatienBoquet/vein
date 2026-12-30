@@ -13,6 +13,14 @@ test "options and prompt words are told apart" {
     assert (try parse_args(["--max-turns", "x"])).is_err()
 }
 
+test "the config folder can also be an ancestor" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/cfg/sub")?
+        std.sys.write_text("/cfg/AGENTS.md", "unique")?
+        assert context_files("/cfg", "/cfg/sub").split("unique").len() == 2
+    }
+}
+
 test "the nearest instructions come last" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/a/b")?
