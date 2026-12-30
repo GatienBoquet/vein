@@ -45,6 +45,13 @@ test "a saved sign-in comes back" {
     }
 }
 
+test "an incomplete turn keeps no executable calls" {
+    let r = Reply.new()
+    let _ = r.take_plan(r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"a","name":"read","arguments":"{}"}}"#)?
+    let _ = r.take_plan(r#"{"type":"response.incomplete","response":{}}"#)?
+    assert r.calls.len() == 0 && r.items.len() == 0
+}
+
 test "a Responses turn is collected and saved whole" {
     let r = Reply.new()
     let _ = r.take_plan(r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"r1","encrypted_content":"zz"}}"#)?

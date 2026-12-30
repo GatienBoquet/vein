@@ -17,6 +17,8 @@ For another server that speaks OpenAI's API, a local one included, name it:
 export OPENAI_BASE_URL=http://localhost:11434/v1
 ```
 
+If a Responses reply hits its output limit, Vein keeps the text and skips tool calls from that incomplete reply.
+
 OpenAI itself is asked through its Responses API, every other server through Chat Completions. If one refuses `stream_options` or `max_completion_tokens`, add `--legacy`.
 
 ## With a ChatGPT plan
