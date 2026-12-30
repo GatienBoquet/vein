@@ -2,6 +2,29 @@
 
 ## The results in short
 
+### Vein 0.4.3 and pi 1.12.0
+
+Milliseconds, launch included, median of 11 checked runs on Linux with 2 cores, on 30 December 2026. The machine was slower that day than for the older tables below, so compare within a table only.
+
+| | Vein | pi |
+|---|---|---|
+| Ready to type | **4.6** | 439 |
+| Edit a file | **4.4** | 466 |
+| Search 300 files | **9.6** | 478 |
+| Search, read, edit, write, run | **31** | 508 |
+| 100 tool calls | **152** | 1347 |
+| Open 2,000 messages | **8.9** | 596 |
+| Codemode, 300 tool calls | **9.4** | 1012 |
+| Codemode, sort 20,000 lines | **64** | 676 |
+| Codemode, CPU loop | **533** | 3309 |
+| Processor time for an answer that streams for 5 s | **112** | 1004 |
+| Memory for the five steps, MB | **11** | 124 |
+| Memory of 10 open sessions, MB | **17** | 688 |
+
+The first request of a short prompt is 6.3 KB with Vein and 5.5 KB with pi; with project rules and 50 skills it is 18.7 KB and 21.2 KB. Everything measured is in `seven/results-0.4.3.json` and `duel/results-0.4.3.txt`.
+
+### Seven agents
+
 What the agent itself costs, with a scripted model that answers at once. Milliseconds, launch included:
 
 | | Vein | fx | Crush | Claude Code | Codex | pi | OpenCode |

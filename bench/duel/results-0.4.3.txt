@@ -1,0 +1,166 @@
+{"load": 0.5830078125}
+load 0.6
+
+Ready to type  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 4.58 [3.83-4.97]
+                      first drawn ms 4.45 [3.83-4.87]
+                      MB 5.32 [5.20-5.43]
+                      peak MB 7.07 [6.95-7.17]
+                      page-ins 0.00 [0.00-0.00]
+                      key ms 0.45 [0.44-0.47]
+                      slow key ms 0.65 [0.60-0.66]
+  pi                  ms 439 [425-446]
+                      first drawn ms 439 [421-446]
+                      MB 113 [113-114]
+                      peak MB 119 [119-120]
+                      page-ins 0.00 [0.00-0.00]
+                      key ms 1.48 [1.44-1.48]
+                      slow key ms 3.75 [3.35-4.04]
+
+Ready to type, terminal answers no queries  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 4.75 [4.28-5.07]
+                      first drawn ms 4.61 [4.24-4.98]
+                      MB 5.06 [4.70-5.09]
+                      peak MB 6.80 [6.45-6.83]
+                      page-ins 0.00 [0.00-0.00]
+  pi                  ms 430 [422-456]
+                      first drawn ms 427 [421-452]
+                      MB 115 [113-116]
+                      peak MB 118 [118-119]
+                      page-ins 0.00 [0.00-0.00]
+
+Print a reply  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 4.48 [4.29-4.77]
+                      cpu ms 3.86 [3.48-3.92]
+                      peak MB 5.73 [5.68-5.78]
+                      request bytes 6279 [6279-6279]
+  pi                  ms 345 [336-351]
+                      cpu ms 392 [390-403]
+                      peak MB 106 [106-106]
+                      request bytes 5494 [5494-5494]
+
+Print a reply in a git project with rules and 50 skills  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 5.41 [4.80-5.68]
+                      cpu ms 4.40 [4.04-4.80]
+                      peak MB 6.89 [6.83-7.04]
+                      request bytes 18694 [18694-18694]
+  pi                  ms 396 [386-412]
+                      cpu ms 451 [434-466]
+                      peak MB 107 [107-108]
+                      request bytes 21237 [21237-21237]
+
+Print a reply after 2,000 messages  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 10.1 [9.37-10.5]
+                      cpu ms 7.23 [6.54-7.66]
+                      peak MB 8.39 [8.37-8.58]
+  pi                  ms 428 [411-476]
+                      cpu ms 522 [511-577]
+                      peak MB 117 [113-117]
+
+Open 2,000 messages in the terminal  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 8.92 [8.42-10.5]
+                      first drawn ms 7.18 [6.25-8.62]
+                      MB 9.16 [9.09-9.23]
+                      peak MB 10.9 [10.8-11.0]
+                      page-ins 0.00 [0.00-0.00]
+                      key ms 0.51 [0.50-0.52]
+                      slow key ms 0.66 [0.66-0.72]
+  pi                  ms 596 [567-632]
+                      first drawn ms 354 [334-363]
+                      MB 144 [143-144]
+                      peak MB 146 [145-146]
+                      page-ins 0.00 [0.00-0.00]
+                      key ms 3.94 [3.69-4.12]
+                      slow key ms 5.77 [4.96-6.43]
+
+20 bash calls  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 46.3 [44.0-49.6]
+                      cpu ms 39.3 [37.7-43.1]
+                      peak MB 5.88 [5.83-5.98]
+                      connections 1.00 [1.00-1.00]
+  pi                  ms 624 [587-651]
+                      cpu ms 757 [732-793]
+                      peak MB 125 [123-125]
+                      connections 1.00 [1.00-1.00]
+
+10 reads and 10 edits  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 15.3 [14.8-17.7]
+                      cpu ms 7.35 [6.69-7.82]
+                      peak MB 6.35 [6.21-6.55]
+  pi                  ms 574 [534-585]
+                      cpu ms 677 [647-698]
+                      peak MB 124 [123-125]
+
+A command that prints 6.9 MB  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 31.6 [29.8-33.9]
+                      cpu ms 36.0 [34.5-38.2]
+                      peak MB 19.0 [18.9-19.0]
+  pi                  ms 472 [462-480]
+                      cpu ms 566 [549-576]
+                      peak MB 131 [130-131]
+
+Codemode: CPU loop  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 533 [523-565]
+                      cpu ms 531 [522-562]
+                      peak MB 6.89 [6.68-6.96]
+  pi                  ms 3309 [3226-3465]
+                      cpu ms 3487 [3371-3626]
+                      peak MB 150 [149-150]
+
+Codemode: sort 20,000 lines of text  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 64.1 [58.8-93.2]
+                      cpu ms 62.3 [56.5-91.7]
+                      peak MB 22.9 [22.9-23.1]
+  pi                  ms 676 [637-700]
+                      cpu ms 853 [808-892]
+                      peak MB 157 [156-158]
+
+Codemode: 300 tool calls  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 9.43 [9.18-9.66]
+                      cpu ms 8.20 [8.03-8.36]
+                      peak MB 8.14 [8.07-8.22]
+  pi                  ms 1012 [984-1092]
+                      cpu ms 1177 [1161-1253]
+                      peak MB 162 [150-163]
+
+Stream an answer for 5 s  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                cpu ms 112 [98.2-125]
+                      last delta to screen ms 0.58 [0.50-0.65]
+                      peak MB 8.53 [8.50-8.56]
+                      key ms 0.40 [0.38-0.46]
+                      slow key ms 0.60 [0.52-0.78]
+  pi                  cpu ms 1004 [917-1199]
+                      last delta to screen ms 13.2 [11.9-14.9]
+                      peak MB 133 [132-134]
+                      key ms 1.24 [1.19-1.45]
+                      slow key ms 2.94 [2.49-3.81]
+
+Draw a 120 kB answer that arrives at once  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 64.0 [62.7-67.3]
+                      cpu ms 27.4 [24.8-32.9]
+                      peak MB 10.9 [10.8-10.9]
+  pi                  ms 564 [540-573]
+                      cpu ms 790 [774-806]
+                      peak MB 168 [167-169]
+
+Idle for 10 s  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                cpu ms -0.08 [-0.11--0.04]
+                      wakeups 0.00 [0.00-0.75]
+  pi                  cpu ms 110 [27.3-116]
+                      wakeups 51.5 [14.0-59.0]
+
+10 open sessions  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                MB 16.8 [16.7-16.9]
+  pi                  MB 688 [686-689]
+
+One rejected HTTPS request to https://localhost:41045  (waited 0 s for a quiet machine, 0 runs without one)
+  vein                ms 31.0 [27.9-32.1]
+                      cpu ms 26.1 [23.2-27.3]
+                      peak MB 9.21 [9.14-9.28]
+                      connections 1.00 [1.00-1.00]
+  pi                  ms 572 [559-591]
+                      cpu ms 702 [678-712]
+                      peak MB 126 [125-127]
+                      connections 11.0 [11.0-11.0]
+
+load 2.5
