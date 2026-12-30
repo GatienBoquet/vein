@@ -15,3 +15,4 @@ npm/bin/
 npm/LICENSE
 npm/THIRD-PARTY.md
 npm/*.tgz
+__pycache__/
