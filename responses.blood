@@ -109,6 +109,7 @@ pub fn Reply.take_plan(mut r: Reply, data: str) -> Option<Piece> fails { std.jso
                 fail ChatError { message: if why == "content_filter" { "The server's content filter stopped the reply." } else { "The server broke off the reply: $why." } }
             }
             r.finish = "length"
+            r.calls.clear()
             r.items = History.new()
             if r.text.len() > 0 { r.items.add(text_message("assistant", std.text.from_utf8_lossy(r.text.view_of())).view_of()) }
         }
