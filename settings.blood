@@ -109,6 +109,7 @@ priv fn settings_damaged(path: str, bytes: Vec<u8>, at: u64) -> ChatError {
 pub fn Settings.save(s: Settings, config: str) needs { std.sys.Fs } fails { ChatError } {
     let path = std.path.join(config, "settings.json")
     if !thinking_ok(s.thinking) { fail setting_wrong(path, "thinking", thinking_choices()) }
+    if consent_of(s.permission).is_none() { fail setting_wrong(path, "permission", "one of \"ask\", \"review\", \"auto\"") }
     let plain = Settings {}
     let fields = setting_fields(path)?
     put_setting(mut fields, "model", setting_text(s.model), setting_text(plain.model))
