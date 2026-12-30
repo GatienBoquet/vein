@@ -123,7 +123,7 @@ vein.on("done", async ({ text }) => {});
 | Ctrl-W, Alt-D, Ctrl-U, Ctrl-K, then Ctrl-Y | cut a word back or on, or to the start or end of the line, and put it back |
 | Ctrl-Z | undoes the last change |
 | `@`, Tab | find a file |
-| Alt-V, Ctrl-V | attach the picture on the clipboard; Backspace in an empty input removes it |
+| Alt-V, Ctrl-V | attach the picture on the clipboard. On Linux, Vein tries other offered formats if the first fails. Backspace in an empty input removes the picture. |
 | Ctrl-L, Shift-Tab | the model; how hard it thinks |
 | Ctrl-O | long output, prompts and summaries in full |
 | Page Up, Page Down, wheel | scroll |

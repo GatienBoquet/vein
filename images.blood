@@ -178,7 +178,8 @@ priv fn from_linux(program: str, list: Vec<str>, get: Vec<str>) -> Option<Image>
         let args = get.clone()
         args.push(mime.clone())
         let ran = run_quietly(program, args)?
-        return if ran.ok { picture_of(ran.out.view_of(), "clipboard")? } else { .None }
+        if !ran.ok { continue }
+        if picture_of(ran.out.view_of(), "clipboard")? is .Some(image) { return .Some(image) }
     }
     if !offered.contains("text/uri-list") { return .None }
     let args = get.clone()
