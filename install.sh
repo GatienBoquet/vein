@@ -15,7 +15,8 @@ for tool in curl tar sha256sum; do
 done
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+stage=
+trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -f -- "$stage"; fi' EXIT
 say "Downloading Vein..."
 curl -fsSL "$base/$name" -o "$tmp/$name" || stop "the download failed."
 curl -fsSL "$base/$name.sha256" -o "$tmp/$name.sha256" || stop "the checksum could not be downloaded."
@@ -24,9 +25,11 @@ tar -xzf "$tmp/$name" -C "$tmp"
 "$tmp/vein/vein" --version >/dev/null 2>&1 || stop "it does not run here. It needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12)."
 mkdir -p "$bin"
 # A new file and a rename, so that a Vein that is running is not disturbed.
-cp "$tmp/vein/vein" "$bin/.vein.new"
-chmod 755 "$bin/.vein.new"
-mv "$bin/.vein.new" "$bin/vein"
+stage=$(mktemp -- "$bin/.vein.XXXXXXXX")
+cp -- "$tmp/vein/vein" "$stage"
+chmod 755 -- "$stage"
+mv -T -- "$stage" "$bin/vein"
+stage=
 say "Installed $("$bin/vein" --version) in $bin."
 case ":$PATH:" in
   *":$bin:"*) ;;
