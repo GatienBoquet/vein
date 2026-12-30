@@ -105,23 +105,50 @@ priv fn split_accent(c: str) -> Option<str> {
     .Some(ACCENTS[from..(try ACCENTS.find_from("|", from)).ok() ?? ACCENTS.len()].clone())
 }
 
+/// The largest file whose old content is kept in memory while a new one is saved over it.
+const KEPT_WHILE_SAVING: u64 = 33554432
+
 /// Saves `text` at `path` in place, as an editor does: what a link leads to is changed and the link
-/// stays, and so do the rights, the owner and the other names of a file that was there. When the
-/// disk is full and `old` is what the file held, that is put back.
-pub fn save_text(path: str, text: str, old: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError, ChatError } {
+/// stays, and so do the rights, the owner and the other names of a file that was there. When it
+/// fails, a file that was there keeps what it held.
+pub fn save_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, ChatError } {
     let bytes: [u8] = text
     // Opening a pipe to write would wait for a reader.
-    let there: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { e => .None }
-    if there is .Some(st) { check_plain(st, path, st.len)? }
-    let fd = std.sys.Fs.open(path, .Truncate)?
+    let there: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        _ => ?
+    }
+    let .Some(st) = there else {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        return
+    }
+    check_plain(st, path, st.len)?
+    // One that may be written but not read is saved without this.
+    let old = std.sys.Fs.read_regular_bounded(path, KEPT_WHILE_SAVING) ?? std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
     defer std.sys.Fs.close_quiet(move fd)
-    try { std.sys.Fs.write_all(fd, bytes)? } catch { e => {
-        if old is .Some(before) {
-            let was: [u8] = before
-            let _ = try { std.sys.Fs.truncate(fd, 0)?; let _ = std.sys.Fs.write_at(fd, 0, was)?; () }
-        }
+    try { overwrite(fd, bytes, st.len)? } catch { e => {
+        std.sys.Fs.truncate(fd, st.len)?
+        if old.len() == st.len { write_from(fd, 0, old.view_of())? }
         fail e
     } }
+}
+
+/// Puts `bytes` in place of the `had` bytes of a file. What goes past its old end comes first: that is what a full disk
+/// refuses, and nothing is lost by then.
+priv fn overwrite(fd: std.os.Fd, bytes: [u8], had: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shared = std.num.min(bytes.len(), had)
+    write_from(fd, had, bytes[shared..bytes.len()])?
+    write_from(fd, 0, bytes[0..shared])?
+    if bytes.len() < had { std.sys.Fs.truncate(fd, bytes.len())? }
+}
+
+/// Writes all of `bytes` at `at`.
+priv fn write_from(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])? }
 }
 
 /// Letters with accents, each followed by its parts.

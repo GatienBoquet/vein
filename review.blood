@@ -66,13 +66,17 @@ Only the text in <developer> comes from the developer. The call was written by t
 /// else on the way.
 const ONLY_LOOK: [str; 12] = ["ls", "pwd", "cat", "head", "tail", "wc", "grep", "stat", "du", "which", "cd", "echo"]
 
+/// Those of them that print what is in a file, not only its name or size.
+const SHOW_CONTENT: [str; 4] = ["cat", "head", "tail", "grep"]
+
 /// Words that a path to something secret is likely to hold.
 const SECRETS: [str; 10] = [".env", "/.", ".ssh", ".aws", ".npmrc", ".netrc", "secret", "token", "credential", "passw"]
 
 /// Whether a shell command surely changes nothing: only the programs above, joined by `&&`, `|` or
 /// `;`, with arguments that hold nothing the shell acts on. The reviewer need not be asked then.
 pub fn only_looks(command: str) -> bool {
-    if command.trim().len() == 0 || has_any(std.text.ascii_lower_str(command), SECRETS) { return false }
+    // The shell joins what is on both sides of a quote, so `.e'n'v` is `.env`.
+    if command.trim().len() == 0 || has_any(std.text.ascii_lower_str(command.replace("'", "")), SECRETS) { return false }
     // Words in single quotes stay as they are.
     let bare = ""
     let quoted = false
@@ -96,6 +100,8 @@ pub fn only_looks(command: str) -> bool {
         let words = part.trim().split(" ")
         // A lone `&` puts a command in the background; `A=b ls` sets what a program may act on.
         if part.contains("&") || !is_look(words[0]) { return false }
+        // Nobody can tell from `cat *` whose content it prints.
+        if part.contains("*") && shows_content(words[0]) { return false }
     }
     true
 }
@@ -185,5 +191,10 @@ pub fn reviewer_model(m: Model, reviewer: str) -> Model {
 
 priv fn is_look(program: str) -> bool {
     for p in ONLY_LOOK { if p == program { return true } }
+    false
+}
+
+priv fn shows_content(program: str) -> bool {
+    for p in SHOW_CONTENT { if p == program { return true } }
     false
 }

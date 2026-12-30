@@ -316,9 +316,12 @@ priv fn opt_text(c: std.json.Cursor, key: str) -> str {
     try { c.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
 }
 
-/// The same for a whole number.
+/// More tokens than any model takes. A larger number is a mistake of whoever sent it, and sums of such numbers would not fit.
+pub const MOST_TOKENS: u64 = 1099511627776
+
+/// The same for a number of tokens.
 priv fn opt_number(c: std.json.Cursor, key: str) -> u64 {
-    try { c.u64_or(key, 0)? } catch { std.json.Bad { .. } => 0 }
+    try { std.num.min(c.u64_or(key, 0)?, MOST_TOKENS) } catch { std.json.Bad { .. } => 0 }
 }
 
 /// Whether OpenAI finds the cached beginning of a conversation better with a `prompt_cache_key`:
@@ -562,8 +565,16 @@ pub fn with_advice(m: Model, e: ChatError) -> ChatError {
 
 /// How long a server that refused asks to be left alone, in milliseconds.
 fn asked_wait(s: Exchange) -> u64 {
-    if s.header("retry-after-ms") is .Some(ms) { if (try std.num.parse_f64(ms.trim())) is .Ok(n) { return std.num.max(n, 0.0).to_u64() } }
-    if s.header("retry-after") is .Some(raw) { return (http.parse_retry_after_secs(raw) ?? 0) * 1000 }
+    wait_of(s.header("retry-after-ms"), s.header("retry-after"))
+}
+
+/// A year in seconds, for servers that name a time without end.
+const LONGEST_ASKED: u64 = 31536000
+
+/// The wait that the two headers name, in milliseconds.
+pub fn wait_of(ms: Option<str>, secs: Option<str>) -> u64 {
+    if ms is .Some(raw) { if (try std.num.parse_f64(raw.trim())) is .Ok(n) { return std.num.clamp(n, 0.0, LONGEST_ASKED.to_f64() * 1000.0).to_u64() } }
+    if secs is .Some(raw) { return std.num.min(http.parse_retry_after_secs(raw) ?? 0, LONGEST_ASKED) * 1000 }
     0
 }
 

@@ -117,9 +117,10 @@ pub fn Session.rename(mut s: Session, name: str) needs { std.sys.Fs, std.sys.Clo
 }
 
 /// The session in `dir` that was used last, with its messages put back into `h`. One where nothing
-/// was said is passed over, and so is a file that is something else.
-pub fn Session.latest(dir: str, mut h: History) -> Option<Session> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// was said is passed over, and so are a file that is something else and one of another folder.
+pub fn Session.latest(dir: str, cwd: str, mut h: History) -> Option<Session> needs { std.sys.Fs } fails { std.sys.IoError } {
     for name in session_files(dir) {
+        if !made_in(std.path.join(dir, name), cwd)? { continue }
         let past = History.new()
         let s = Session.open(std.path.join(dir, name), mut past)?
         if s.count == 0 { continue }
@@ -141,14 +142,32 @@ priv fn session_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
     names.map { n => n.1.clone() }
 }
 
+/// How much of a file is read to learn where it was made.
+const HEADER: u64 = 16384
+
+/// Whether the session at `path` belongs to the folder `cwd`. The sessions of `/a/b` and of `/a-b` lie together, as the name
+/// of their folder is the same. Only the header tells them apart; one that says nothing counts.
+priv fn made_in(path: str, cwd: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.bytes.Bytes.new()
+    {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, HEADER, mut start)?
+    }
+    let end = std.bytes.find_byte(start.view_of(), 0, start.len(), '\n')
+    let c = std.json.Cursor.new(start.view_of()[0..end])
+    try { c.str_or("type", "")? != "session" || c.str_or("cwd", cwd)? == cwd } catch { std.json.Bad { .. } => true }
+}
+
 pub struct Past { pub path: str, pub when: str, pub title: str }
 
-/// The last sessions in `dir` that have a name or a prompt, newest first, titled by either.
-pub fn past_sessions(dir: str, most: u64) -> Vec<Past> needs { std.sys.Fs, std.sys.Clock } {
+/// The last sessions of `cwd` in `dir` that have a name or a prompt, newest first, titled by either.
+pub fn past_sessions(dir: str, cwd: str, most: u64) -> Vec<Past> needs { std.sys.Fs, std.sys.Clock } {
     let out: Vec<Past> = []
     for name in session_files(dir) {
         if out.len() >= most { break }
         let path = std.path.join(dir, name)
+        if !(made_in(path, cwd) ?? false) { continue }
         let title = title_of(path)
         if title.len() > 0 {
             out.push(Past { path, when: started(name), title: title.trim().replace("\n", " ") })

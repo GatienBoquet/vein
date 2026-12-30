@@ -789,7 +789,7 @@ test "a saved session replays as it was" {
         r.calls.push(ToolCall { id: "c", name: "bash", args: text_bytes(r#"{"command":"ls"}"#) })
         s.save(reply_message(r).view_of())?
         s.save(tool_message("c", "a.txt").view_of())?
-        let past = past_sessions("/s", 9)
+        let past = past_sessions("/s", "/", 9)
         assert past.len() == 1 && past[0].title == "fix it"
         let screen = fresh()
         replay(past[0].path) { e => let _ = screen.update(Msg.Agent { event: e.clone() }) }

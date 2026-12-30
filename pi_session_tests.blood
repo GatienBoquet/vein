@@ -9,7 +9,7 @@ priv fn line_of(id: str, text: str) -> str { "{\"type\":\"message\",\"id\":\"$id
 /// The path of the session that `-c` goes on with, and what was said in it.
 priv fn last_used(dir: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let h = History.new()
-    let found = Session.latest(dir, mut h)?
+    let found = Session.latest(dir, "/tmp", mut h)?
     match found { .Some(s) => (s.path.clone(), std.text.from_utf8_lossy(h.wire.view_of())), .None => ("", "") }
 }
 
@@ -25,7 +25,7 @@ test "pi: the last session is the one used last, not the one made last" {
         std.sys.write_text("$d/2026-01-02_new.jsonl", "$HEAD${line_of("m1", "new")}")?
         std.sys.Clock.sleep(std.time.millis(20))
         std.sys.write_text("$d/2026-01-01_old.jsonl", "$HEAD${line_of("m1", "old")}")?
-        assert last_used(d)?.1.contains("old") && past_sessions(d, 5)[0].title == "old"
+        assert last_used(d)?.1.contains("old") && past_sessions(d, "/tmp", 5)[0].title == "old"
         std.sys.Clock.sleep(std.time.millis(20))
         // A start without a word, a broken file and one that is something else.
         std.sys.write_text("$d/2026-01-03_silent.jsonl", HEAD)?

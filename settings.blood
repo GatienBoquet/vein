@@ -47,7 +47,7 @@ priv fn Settings.set(mut s: Settings, path: str, key: str, value: str) fails { C
             s.thinking = c.as_str() ?? fail setting_wrong(path, key, thinking_choices())
             if !thinking_ok(s.thinking) { fail setting_wrong(path, key, thinking_choices()) }
         }
-        "window" => { s.window = c.as_u64() ?? fail setting_wrong(path, key, "a whole number of tokens, or 0") }
+        "window" => { s.window = std.num.min(c.as_u64() ?? fail setting_wrong(path, key, "a whole number of tokens, or 0"), MOST_TOKENS) }
         "auto_compact" => { s.auto_compact = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
         "web_search" => { s.web_search = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }
         "codemode" => { s.codemode = c.as_bool() ?? fail setting_wrong(path, key, "true or false") }

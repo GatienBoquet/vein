@@ -535,7 +535,7 @@ priv fn Aid.run(aid: Aid, model: Model, desk: Desk, around: Around) -> Option<Ms
     fails { ChatError } {
     let answer = match aid {
         .Models(show) => try { Msg.Models { names: list_models(model)?, error: "", show } } catch { e => Msg.Models { names: [], error: e.message.clone(), show } }
-        .Pasts => Msg.Pasts { list: past_sessions(desk.dir, 50) }
+        .Pasts => Msg.Pasts { list: past_sessions(desk.dir, desk.cwd, 50) }
         .Files => Msg.Files { list: FileIndex.of(list_files(desk.cwd, FILES)), final: true }
         .Paths(query) => Msg.Paths { query: query.clone(), list: list_dir_matches(desk.cwd, desk.home, query, 50) }
         .Clipboard => try {
