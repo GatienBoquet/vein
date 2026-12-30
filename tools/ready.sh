@@ -1,6 +1,6 @@
 #!/bin/sh
 # Everything that has to pass before a pull request is opened or changed: the quick checks, all tests, and the program itself
-# against a scripted model. About four minutes. Needs Blood 0.0.22, python3, node, git and tmux.
+# against a scripted model. About four minutes. Needs Blood 0.0.28, python3, node, git and tmux.
 set -eu
 cd "$(dirname "$0")/.."
 

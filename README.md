@@ -118,7 +118,7 @@ Something does not work? [Open an issue](https://github.com/GatienBoquet/vein/is
 
 ## Build it yourself
 
-With [Blood](https://github.com/anomalyco/blood) 0.0.22:
+With [Blood](https://github.com/anomalyco/blood) 0.0.28:
 
 ```sh
 blood pkg fetch
