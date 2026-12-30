@@ -15,11 +15,8 @@ pub struct Cut {
 /// Lines in `s`, where a final newline does not open another line.
 pub fn count_lines(s: str) -> u64 {
     if s.len() == 0 { return 0 }
-    let n: u64 = 1
-    for i in 0..s.len() - 1 {
-        if s.byte(i) == '\n' { n += 1 }
-    }
-    n
+    let bytes: [u8] = s
+    1 + std.bytes.count_byte(bytes[0..s.len() - 1], '\n')
 }
 
 /// The first whole lines of `s` that fit both limits.
