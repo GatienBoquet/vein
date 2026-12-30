@@ -18,6 +18,15 @@ test "settings come back, and no file means the defaults" {
     }
 }
 
+test "invalid permissions leave the saved settings alone" {
+    provide { std.sys.MemFs } {
+        Settings { permission: "review" }.save("/cfg")?
+        let bad = Settings { permission: "unknown" }
+        assert (try bad.save("/cfg")).is_err()
+        assert Settings.load("/cfg")?.permission == "review"
+    }
+}
+
 test "saving keeps what this version does not know" {
     provide { std.sys.MemFs } {
         assert settings_error("{\"theme\": {\"a\": [1, 2.50, null]}, \"model\": \"old\", \"n\": 12345678901234567890123, \"é\\u0041\": \"x\"}")? == ""
