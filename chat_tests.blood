@@ -261,6 +261,11 @@ test "a plan's list gives its levels by Vein's names" {
     assert (try read_models("[]", false)).is_err()
 }
 
+test "a model size is not a snapshot date" {
+    assert known_window("gpt-5.4-20b") == 0
+    assert known_window("gpt-5.4-2026-03-17") == 922000
+}
+
 test "known models and their snapshots have a size, others none" {
     assert known_window("gpt-6.2-sol") == 922000 && known_window("gpt-5.4-mini-2026-03-17") == 272000
     assert known_window("gpt-6.2-sol-pro") == 0 && known_window("openai/gpt-oss-20b") == 0 && known_window("") == 0

@@ -752,6 +752,15 @@ const KNOWN_272K: [str; 2] = ["gpt-5.4-mini", "gpt-5.2"]
 /// A dated snapshot counts as its model.
 pub fn known_window(id: str) -> u64 {
     let at = (try id.find("-20")).ok() ?? id.len()
+    if at < id.len() {
+        if id.len() - at != 11 { return 0 }
+        for i in 1..11 {
+            let b = id.byte(at + i)
+            if i == 5 || i == 8 {
+                if b != '-' { return 0 }
+            } else if b < '0' || b > '9' { return 0 }
+        }
+    }
     let name = id[0..at]
     for known in KNOWN_922K { if name == known { return 922000 } }
     for known in KNOWN_272K { if name == known { return 272000 } }
