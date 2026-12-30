@@ -1,0 +1,491 @@
+/// What a key does: in the input, in the menu under it, and in answer to a question.
+namespace vein
+
+priv fn is_key(ev: terminal.Event, code: u32, mods: u8) -> bool { tui.matches_chord(tui.chord(code, mods), ev) }
+
+/// What a key, a paste or the wheel does. `rx` holds the pasted bytes.
+pub fn Screen.on(mut s: Screen, came: terminal.Event, rx: [u8]) -> Vec<Do> {
+    let ev = latin_shortcut(came)
+    let out: Vec<Do> = []
+    if ev is .Mouse { kind, button, col, row, .. } {
+        s.mouse(kind, button, col.to_u64(), row.to_u64(), mut out)
+        return out
+    }
+    if ev is .Paste(span) {
+        if span.off + span.len <= rx.len { s.pasted(std.text.from_utf8_lossy(rx[span.off..span.off + span.len]), mut out) }
+    } else if ev is .Key { kind, .. } {
+        if kind != terminal.KEY_RELEASE {
+            if s.is_line_feed(ev, rx) { let _ = s.input.insert("\n") } else { s.key(ev, mut out) }
+        }
+    }
+    s.look(false, mut out)
+    out
+}
+
+/// A shortcut by the letter its key has on a US keyboard, when the keyboard in use has none of ours
+/// there: Ctrl with the key of the Russian с is Ctrl-C.
+priv fn latin_shortcut(ev: terminal.Event) -> terminal.Event {
+    if ev is .Key { code, mods, kind, us_key: .Some(at), .. } {
+        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 && code > 0x7f && at >= 'a' && at <= 'z' {
+            return terminal.Event.Key { code: at, mods, kind, key: at, us_key: .Some(at) }
+        }
+    }
+    ev
+}
+
+/// Whether this Enter was really Ctrl-J. Older terminals send a line feed for it, which the decoder
+/// reports as Enter too, so the bytes have to tell. They hold everything that arrived at once.
+priv fn Screen.is_line_feed(mut s: Screen, ev: terminal.Event, rx: [u8]) -> bool {
+    if !is_key(ev, terminal.KEY_ENTER, 0) { return false }
+    let all = enter_bytes(rx)
+    if s.enters >= all.len() || !s.enter_rx.view_of().eq(rx) {
+        s.enters = 0
+        s.enter_rx.clear()
+        s.enter_rx.push_bytes(rx)
+    }
+    s.enters += 1
+    s.enters <= all.len() && all[s.enters - 1] == '\n' && !s.picking()
+}
+
+/// The bytes in `rx` that the decoder makes a plain Enter of, in order.
+pub fn enter_bytes(rx: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < rx.len() {
+        if rx[i] == '\r' || rx[i] == '\n' { out.push(rx[i]) }
+        if rx[i] != 27 {
+            i += 1
+            continue
+        }
+        let rest = rx[i..]
+        if rest.len() >= 3 && rest[1] == 'O' && rest[2] == 'M' { out.push('\r') }
+        // A paste is one event, whatever it holds. After Escape, a byte is part of another key.
+        let paste = rest.len() >= 6 && rest[0..6].eq(b"\x1b[200~")
+        i += 2
+        while paste && i < rx.len() && !(rx[i] == 27 && rx.len() - i >= 6 && rx[i..i + 6].eq(b"\x1b[201~")) { i += 1 }
+    }
+    out
+}
+
+/// Whether the keys go to a picker. The question about the folder comes before it.
+fn Screen.picking(s: Screen) -> bool { s.picker.is_some() && s.trust.len() == 0 }
+
+/// A paste is text, unless it is nothing but the paths of pictures.
+priv fn Screen.pasted(mut s: Screen, raw: str, mut out: Vec<Do>) {
+    // Terminals send the line ends of a paste as Enter does, Windows Terminal among them.
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    s.leaving = false
+    if s.picking() {
+        if s.picker is .Some(p) {
+            let q = p.clone()
+            q.query.push(clean(text.trim().replace("\n", " ")))
+            q.at = 0
+            s.picker = .Some(q)
+        }
+        return
+    }
+    s.unreply()
+    let paths = dropped_paths(text)
+    if paths.len() == 0 {
+        let _ = s.input.paste(text)
+        return
+    }
+    s.fetching += 1
+    out.push(Do.Aid { aid: .Pictures { paths, pasted: text.clone() } })
+}
+
+priv fn Screen.key(mut s: Screen, ev: terminal.Event, mut out: Vec<Do>) {
+    let .Key { code, mods, kind, .. } = ev else { return }
+    let leaving = std.mem.replace(mut s.leaving, false)
+    s.flash = ""
+    // Scrolling with the keys is for looking at more of it, or for getting back.
+    if code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN {
+        // The habit from other programs. While the agent works, stopping it goes first.
+        if s.mark.is_some() && !s.busy && is_key(ev, 'c', terminal.MOD_CTRL) {
+            s.copy_mark(mut out)
+            return
+        }
+        s.unmark()
+    }
+    if is_key(ev, 'c', terminal.MOD_CTRL) {
+        s.held = 0
+        s.reply = 0
+        if s.busy {
+            s.ask = false
+            out.push(Do.Stop)
+        } else if s.picking() {
+            s.picker = .None
+        } else if s.input.is_empty() && s.images.len() == 0 {
+            // It may have been meant for an agent that was done a moment before.
+            if leaving { out.push(Do.Quit) } else { s.leaving = true }
+        } else {
+            // Up brings it back.
+            s.remember(s.input.text())
+            s.input.clear()
+            s.images.clear()
+        }
+        return
+    }
+    if code == terminal.KEY_PAGE_UP { s.scroll(-(s.rows.to_i64() - 2)); return }
+    if code == terminal.KEY_PAGE_DOWN { s.scroll(s.rows.to_i64() - 2); return }
+    if is_key(ev, 'o', terminal.MOD_CTRL) {
+        s.unmark()
+        s.full = !s.full
+        for item in mut s.items { if item.kind != .Say && item.kind != .Note { item.width = 0 } }
+        return
+    }
+    s.grab = false
+    if s.picking() {
+        s.pick(ev, mut out)
+        return
+    }
+    if (s.ask || s.trust.len() > 0) && s.reply_key(code, mut out) { return }
+    if s.trust.len() > 0 {
+        // Text can be prepared, but goes nowhere before the answer.
+        if code == terminal.KEY_ESCAPE {
+            s.trust.clear()
+            out.push(Do.Trust { yes: false, keep: false })
+        } else if code != terminal.KEY_ENTER {
+            let _ = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+        }
+        return
+    }
+    if is_key(ev, 'l', terminal.MOD_CTRL) { s.ask_models(mut out); return }
+    if is_key(ev, terminal.KEY_TAB, terminal.MOD_SHIFT) { s.cycle_thinking(mut out); return }
+    // Windows Terminal keeps Ctrl-V for itself.
+    if is_key(ev, 'v', terminal.MOD_CTRL) || is_key(ev, 'v', terminal.MOD_ALT) {
+        s.fetching += 1
+        out.push(Do.Aid { aid: .Clipboard })
+        return
+    }
+    if s.in_menu(code, mods, mut out) { return }
+    if code == terminal.KEY_ESCAPE {
+        if s.asking || s.held > 0 {
+            s.asking = false
+            s.held = 0
+        } else if s.busy {
+            s.ask = false
+            out.push(Do.Stop)
+        }
+        return
+    }
+    // Windows Terminal takes Alt-Enter to fill the screen, so Ctrl-Q does the same.
+    if is_key(ev, terminal.KEY_ENTER, terminal.MOD_ALT) || is_key(ev, 'q', terminal.MOD_CTRL) { s.submit(true, mut out); return }
+    if is_key(ev, 'd', terminal.MOD_CTRL) && s.input.is_empty() { out.push(Do.Quit); return }
+    if code == terminal.KEY_TAB && mods == 0 {
+        s.tabbed = true
+        s.hushed = false
+        s.look(true, mut out)
+        if s.menu.len() == 1 && !s.more_files_come() { s.choose(mut out) } else { s.grab = true }
+        return
+    }
+    if code == terminal.KEY_BACKSPACE && s.input.is_empty() {
+        let _ = s.images.try_pop()
+        return
+    }
+    if s.edit_key(ev) { return }
+    if mods == 0 && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) {
+        if !s.step_row(code == terminal.KEY_UP) { s.recall(code == terminal.KEY_UP) }
+        return
+    }
+    if code == terminal.KEY_ENTER && mods == 0 {
+        // Many terminals send the same for Shift-Enter and Enter, so a backslash makes a new line too.
+        let caret = s.input.caret()
+        if caret > 0 && s.input.text().byte(caret - 1) == '\\' {
+            let _ = s.input.replace_range(caret - 1, caret, "\n")
+            return
+        }
+    }
+    if s.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Submit { s.submit(false, mut out) }
+}
+
+/// The keys of shells and editors that the input itself does not know. Returns whether `ev` was one.
+priv fn Screen.edit_key(mut s: Screen, ev: terminal.Event) -> bool {
+    let .Key { code, mods, .. } = ev else { return false }
+    if code != terminal.KEY_UP && code != terminal.KEY_DOWN { s.goal = .None }
+    let went = std.mem.replace(mut s.cutting, false)
+    // Shift is often still down from the capital before.
+    if (code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE) && mods == terminal.MOD_SHIFT { s.tap(code, 0); return true }
+    if is_key(ev, 'b', terminal.MOD_CTRL) { s.tap(terminal.KEY_LEFT, 0); return true }
+    if is_key(ev, 'f', terminal.MOD_CTRL) { s.tap(terminal.KEY_RIGHT, 0); return true }
+    if is_key(ev, 'd', terminal.MOD_CTRL) { s.tap(terminal.KEY_DELETE, 0); return true }
+    if is_key(ev, 'b', terminal.MOD_ALT) { s.tap(terminal.KEY_LEFT, terminal.MOD_CTRL); return true }
+    if is_key(ev, 'f', terminal.MOD_ALT) { s.tap(terminal.KEY_RIGHT, terminal.MOD_CTRL); return true }
+    if is_key(ev, '_', terminal.MOD_CTRL) || is_key(ev, '-', terminal.MOD_CTRL) { s.tap('z', terminal.MOD_CTRL); return true }
+    if is_key(ev, terminal.KEY_HOME, terminal.MOD_CTRL) { s.put_caret(0); return true }
+    if is_key(ev, terminal.KEY_END, terminal.MOD_CTRL) { s.put_caret(s.input.text().len()); return true }
+    if is_key(ev, 'y', terminal.MOD_CTRL) && s.cut.len() > 0 {
+        let _ = s.input.insert(s.cut)
+        return true
+    }
+    let from = s.input.caret()
+    let before = s.input.text()
+    let back = is_key(ev, 'w', terminal.MOD_CTRL) || (code == terminal.KEY_BACKSPACE && (mods == terminal.MOD_CTRL || mods == terminal.MOD_ALT))
+    if back {
+        s.tap('w', terminal.MOD_CTRL)
+    } else if is_key(ev, 'd', terminal.MOD_ALT) || is_key(ev, terminal.KEY_DELETE, terminal.MOD_CTRL) || is_key(ev, terminal.KEY_DELETE, terminal.MOD_ALT) {
+        s.tap(terminal.KEY_RIGHT, terminal.MOD_CTRL)
+        let to = s.input.caret()
+        if to > from { let _ = s.input.replace_range(from, to, "") }
+    } else if is_key(ev, 'u', terminal.MOD_CTRL) || is_key(ev, 'k', terminal.MOD_CTRL) {
+        s.tap(code, mods)
+    } else { return false }
+    let at = s.input.caret()
+    let gone = before.len() - std.num.min(s.input.text().len(), before.len())
+    // Cuts in a row make one piece.
+    let kept = if went { s.cut.clone() } else { "" }
+    if gone > 0 { s.cut = if at < from { "${before[at..at + gone]}$kept" } else { "$kept${before[from..from + gone]}" } }
+    s.cutting = gone > 0 || went
+    true
+}
+
+priv fn Screen.tap(mut s: Screen, code: u32, mods: u8) { let _ = s.input.handle_key(tui.KeyEvent { code, mods }) }
+
+/// Moves the caret one row up or down as the input is shown. False on its first or last row.
+priv fn Screen.step_row(mut s: Screen, up: bool) -> bool {
+    let text = s.input.text()
+    s.wrapped.fit(text, s.input_width)
+    let rows = s.wrapped.rows
+    let caret = s.input.caret()
+    let at = row_of(rows, caret)
+    if (if up { at == 0 } else { at + 1 >= rows.len() }) { return false }
+    let col = s.goal ?? cells(text[rows[at].from..std.num.max(rows[at].from, std.num.min(caret, rows[at].end))])
+    s.goal = .Some(col)
+    let r = rows[if up { at - 1 } else { at + 1 }]
+    let to = r.from
+    while to < r.end {
+        let next = std.text.next_grapheme(text, to)
+        if next >= r.limit || cells(text[r.from..next]) > col { break }
+        to = next
+    }
+    s.put_caret(to)
+    true
+}
+
+/// Moves the caret to `to`, a boundary between characters.
+priv fn Screen.put_caret(mut s: Screen, to: u64) {
+    loop {
+        let at = s.input.caret()
+        if at == to { break }
+        let _ = s.input.handle_key(tui.KeyEvent { code: if at > to { terminal.KEY_LEFT } else { terminal.KEY_RIGHT } })
+        if s.input.caret() == at || (s.input.caret() < to) != (at < to) { break }
+    }
+}
+
+/// Puts the prompt before or after the one in the input there. What was being written, or changed
+/// in an earlier prompt, comes back after the last one.
+priv fn Screen.recall(mut s: Screen, older: bool) {
+    let text = s.input.text()
+    if s.past_at >= s.past.len() || text != s.past[s.past_at] {
+        s.past_at = s.past.len()
+        s.draft = text
+    }
+    if older {
+        if s.past_at == 0 { return }
+        s.past_at -= 1
+    } else {
+        if s.past_at == s.past.len() { return }
+        s.past_at += 1
+    }
+    let next = if s.past_at < s.past.len() { s.past[s.past_at].clone() } else { s.draft.clone() }
+    s.input.set_text(next.clone())
+    if !older { return }
+    // On the first row, so that the next Up goes on to the prompt before.
+    s.wrapped.fit(next, s.input_width)
+    s.put_caret(s.wrapped.rows[0].end)
+}
+
+/// Keeps a prompt for Up.
+priv fn Screen.remember(mut s: Screen, text: str) {
+    if text.trim().len() > 0 && (s.past.len() == 0 || s.past[s.past.len() - 1] != text) { s.past.push(text.clone()) }
+    s.past_at = s.past.len()
+    s.draft = ""
+}
+
+/// Puts a letter that was not an answer after all in the input.
+priv fn Screen.unreply(mut s: Screen) {
+    if s.reply != 0 { let _ = s.input.insert(std.text.from_scalar(s.reply)) }
+    s.reply = 0
+}
+
+/// Takes a key as the answer to the question that is open, and says whether it did. While there is
+/// text in the input, letters are part of it.
+priv fn Screen.reply_key(mut s: Screen, code: u32, mut out: Vec<Do>) -> bool {
+    if s.reply != 0 {
+        if code == terminal.KEY_ENTER {
+            s.answer(mut out)
+            return true
+        }
+        if code == terminal.KEY_ESCAPE { s.reply = 0 }
+        s.unreply()
+        return false
+    }
+    let lower = if code >= 'A' && code <= 'Z' { code + 32 } else { code }
+    if !s.input.is_empty() || (lower != 'y' && lower != 'n' && (lower != 'a' || s.trust.len() > 0)) { return false }
+    s.reply = code
+    s.reply_age = 0
+    true
+}
+
+/// Shows the start of a call in question that is too long for the screen. Its end alone could look
+/// harmless, while the start says that more is below.
+fn Screen.look_at_call(mut s: Screen) {
+    if !s.show_call { return }
+    s.show_call = false
+    for i in 0..s.items.len() {
+        let at = s.items.len() - 1 - i
+        if s.items[at].kind != .Tool || s.items[at].done { continue }
+        if s.height(at) > s.rows {
+            s.at_item = at
+            s.at_line = 0
+            s.follow = false
+            s.moved = true
+        }
+        return
+    }
+}
+
+/// Follows the conversation again after `look_at_call`.
+fn Screen.look_back(mut s: Screen) {
+    s.show_call = false
+    if s.moved { s.follow = true }
+    s.moved = false
+}
+
+fn Screen.answer(mut s: Screen, mut out: Vec<Do>) {
+    let always = s.reply == 'a' || s.reply == 'A'
+    let yes = always || s.reply == 'y' || s.reply == 'Y'
+    s.reply = 0
+    s.look_back()
+    if s.trust.len() > 0 {
+        s.trust.clear()
+        if !yes { s.note("Left out. To be asked again, take this folder out of trust.json in Vein's folder.", false) }
+        out.push(Do.Trust { yes, keep: true })
+        return
+    }
+    s.ask = false
+    let n = s.items.len()
+    // The question of a subagent: the call goes on among its steps.
+    for i in 0..n {
+        let at = n - 1 - i
+        if s.items[at].kind != .Tool || s.items[at].done { continue }
+        if s.items[at].id.starts_with(SUB) {
+            s.items[at].done = true
+            s.items[at].width = 0
+            s.items[at].bad = !yes
+            if !yes { s.items[at].text = "Not allowed." }
+            s.open -= 1
+            break
+        }
+        if i > 20 { break }
+    }
+    if always { s.set_consent(.Auto, mut out) }
+    out.push(Do.Answer { yes })
+}
+
+/// Keys the open menu takes. The answer is whether it took this one.
+priv fn Screen.in_menu(mut s: Screen, code: u32, mods: u8, mut out: Vec<Do>) -> bool {
+    let n = s.menu.len()
+    if s.hushed || n == 0 || mods != 0 { return false }
+    if code == terminal.KEY_UP {
+        s.menu_at = if s.menu_at == 0 { n - 1 } else { s.menu_at - 1 }
+    } else if code == terminal.KEY_DOWN {
+        s.menu_at = if s.menu_at + 1 == n { 0 } else { s.menu_at + 1 }
+    } else if code == terminal.KEY_ESCAPE {
+        s.hushed = true
+    } else if code == terminal.KEY_TAB {
+        s.choose(mut out)
+    } else if code == terminal.KEY_ENTER {
+        if s.token.is_some() {
+            s.choose(mut out)
+        } else {
+            s.input.set_text(s.menu[s.menu_at].name.clone())
+            s.submit(false, mut out)
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// Puts the chosen row of the menu in the input.
+fn Screen.choose(mut s: Screen, mut out: Vec<Do>) {
+    let name = s.menu[s.menu_at].name.clone()
+    if s.token is .Some(t) {
+        let old = s.input.text()
+        // The agent's tools don't know `~`.
+        if name.starts_with("~/") && s.home.len() > 0 { name = "${s.home}/${name[2..]}" }
+        let (text, caret) = complete(old, t, name)
+        // Only what is before the caret changes, and replacing it leaves the caret there.
+        let after = text.len() - std.num.min(caret, text.len())
+        let _ = s.input.replace_range(0, old.len() - std.num.min(after, old.len()), text[0..text.len() - after])
+    } else {
+        s.input.set_text("$name ")
+    }
+    // A folder goes on being looked in; a file is done, and Enter sends again.
+    if !name.ends_with("/") { s.tabbed = false }
+    s.look(false, mut out)
+}
+
+/// Enter. `later` is for a message that waits until the agent is done.
+fn Screen.submit(mut s: Screen, later: bool, mut out: Vec<Do>) {
+    let text = s.input.text().trim().clone()
+    s.held = 0
+    if text.len() == 0 && s.images.len() == 0 && s.fetching == 0 { return }
+    let plain = text.starts_with("!") || (text.starts_with("/") && is_command(head(text)))
+    if s.fetching > 0 && !plain {
+        s.held = if later { 2 } else { 1 }
+        return
+    }
+    s.remember(text)
+    s.input.clear()
+    s.follow = true
+    if text.starts_with("!") {
+        s.shell(text, mut out)
+    } else if text.starts_with("/") && !s.is_prompt(text) && !head(text)[1..].contains("/") && (is_command(head(text)) || !text.contains("\n")) {
+        s.command(text, mut out)
+    } else {
+        let input = Input { text, images: std.mem.take(mut s.images) }
+        if !s.busy {
+            s.send(input, mut out)
+        } else if later || s.is_plug(head(input.text)) {
+            s.queue.push(input)
+        } else {
+            s.waiting.push(input.clone())
+            out.push(Do.Steer { input })
+        }
+    }
+}
+
+/// Starts the agent on `input`.
+fn Screen.send(mut s: Screen, input: Input, mut out: Vec<Do>) {
+    if s.model.len() == 0 {
+        s.give_back([input.clone()])
+        s.ask_models(mut out)
+        return
+    }
+    s.items.push(Item { kind: .User, text: input.text.clone(), pictures: input.images.len(), lines: [] })
+    s.busy = true
+    s.follow = true
+    s.sent = input.clone()
+    out.push(Do.Job { job: .Prompt { input: input.clone(), setup: s.setup() } })
+}
+
+/// `!command` and `!!command`.
+priv fn Screen.shell(mut s: Screen, text: str, mut out: Vec<Do>) {
+    let tell = !text.starts_with("!!")
+    let command = text[if tell { 1 } else { 2 }..].trim().clone()
+    if command.len() == 0 { return }
+    if !s.idle(text) { return }
+    s.busy = true
+    s.follow = true
+    out.push(Do.Job { job: .Shell { command, tell } })
+}
+
+/// Whether the agent is idle; if not, says so and leaves `text` in the input for later.
+fn Screen.idle(mut s: Screen, text: str) -> bool {
+    if !s.busy { return true }
+    s.input.set_text(text.clone())
+    s.note("Esc stops the agent first, then try ${head(text)} again.", true)
+    false
+}

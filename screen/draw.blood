@@ -1,0 +1,407 @@
+/// What the screen looks like.
+namespace vein
+
+/// Lines of a long prompt that are shown before Ctrl-O shows the rest.
+const PROMPT_LINES: u64 = 12
+
+priv fn Item.outcome(it: Item) -> CallState {
+    if !it.done { return .Open }
+    if it.bad { .Failed { text: it.text.clone() } } else { .Done { text: it.text.clone() } }
+}
+
+fn Item.layout(mut it: Item, width: u64, full: bool) {
+    if it.width == width { return }
+    // Only an answer grows from what is there. What `p` holds is then its own `lines`.
+    let p = Page { lines: if it.kind == .Say { std.mem.take(mut it.lines) } else { [] }, width }
+    match it.kind {
+        .User => {
+            let text = clean(it.text)
+            if it.pictures > 0 { text.push("${if text.len() > 0 { "\n" } else { "" }}[${it.pictures} ${if it.pictures == 1 { "picture" } else { "pictures" }}]") }
+            let total = count_lines(text)
+            let n: u64 = 0
+            for row in text.split("\n") {
+                if !full && n == PROMPT_LINES && total > PROMPT_LINES + 1 {
+                    p.para([seg("${total - n} more lines (Ctrl-O shows all)", .Faint)], "  ", "  ", .Accent, .User)
+                    break
+                }
+                p.para([seg(row, .Text)], if n == 0 { "› " } else { "  " }, "  ", .Accent, .User)
+                n += 1
+            }
+        }
+        .Say => p.grow(it.text, mut it.grown)
+        .Tool => if it.name == AGENT {
+            p.helper(HelperCall { args: it.args.clone(), steps: it.steps.clone(), tokens: it.tokens, came: it.outcome(), inner: it.id.starts_with(INNER) }, full)
+        } else if it.done && !full && (it.id.starts_with(INNER) || it.id.starts_with(SUB)) { p.inner_tool(it.name, it.args, it.text, it.bad) } else { p.tool(it.name, it.args, it.outcome(), full) }
+        .Note => for row in clean(it.text).split("\n") { p.para([seg(row, if it.bad { .Danger } else { .Quiet })], "", "", .Faint, .None) }
+        .Help => for row in it.text.split("\n") {
+            let cut = (try row.find("\t")).ok() ?? row.len()
+            let text = row[std.num.min(cut + 1, row.len())..].clone()
+            p.para([seg(text, .Quiet)], "${row[0..cut]}${spaces(HELP_COLUMN - std.num.min(cells(row[0..cut]), HELP_COLUMN))}", spaces(HELP_COLUMN), .Text, .None)
+        }
+        .Summary => {
+            p.para([seg("${it.args}${if full { "" } else { " Ctrl-O shows the summary." }}", .Quiet)], "", "", .Faint, .None)
+            if full {
+                p.blank()
+                p.markdown(it.text)
+            }
+        }
+    }
+    p.blank()
+    it.lines = p.lines
+    it.width = width
+}
+
+priv fn Ink.style(i: Ink, th: tui.Theme) -> tui.Style {
+    let pen = match i {
+        .Text => th.text
+        .Strong | .Em | .Code => th.title
+        .Quiet | .Struck => th.quiet
+        .Faint => th.faint
+        .Keyword => th.accent
+        .Accent | .Link | .Type => th.link
+        .Ok | .Quoted => th.ok
+        .Warn | .Number => th.warn
+        .Danger => th.danger
+    }
+    let st = tui.Style.from_pen(pen)
+    if i is .Strong { st.bold = true }
+    if i is .Em { st.italic = true }
+    if i is .Struck { st.strike = true }
+    if i is .Code { st.foreground = th.link.foreground }
+    st
+}
+
+priv fn Back.color(b: Back, th: tui.Theme) -> tui.Color {
+    match b {
+        .None => tui.Color {}
+        .User => th.raised
+        .Code => th.sunken
+        .Added => tui.Color.tint(th.base, th.ok.foreground, 34)
+        .Removed => tui.Color.tint(th.base, th.danger.foreground, 34)
+    }
+}
+
+priv fn row(mut v: tui.View<Msg>, line: Line, th: tui.Theme) { marked_row(mut v, line, .None, th) }
+
+/// A line of the conversation, with the cells that the mouse has marked standing out.
+priv fn marked_row(mut v: tui.View<Msg>, line: Line, mark: Option<(u64, u64)>, th: tui.Theme) {
+    v.row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1), background: line.back.color(th), clip: true }) { mut v =>
+        v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+            // Text from servers and files is cleaned where it is made; this is for any that was missed.
+            match mark {
+                .None => for s in line.segs { v.span(if terminal.has_term_hazard(s.text) { clean(s.text) } else { s.text }, s.ink.style(th)) }
+                .Some((lo, hi)) => for (s, on) in line.parted(lo, hi) {
+                    let style = s.ink.style(th)
+                    if on { style.background = tui.Color.tint(th.base, th.link.foreground, 90) }
+                    v.span(if terminal.has_term_hazard(s.text) { clean(s.text) } else { s.text }, style)
+                }
+            }
+            if line.segs.len() == 0 { v.span(" ") }
+        }
+    }
+}
+
+/// A row of the input as it is shown: `from..end` of the text. A caret before `limit` is on it.
+@derive(Copy)
+priv struct InputRow { from: u64, end: u64, limit: u64 }
+
+/// A text and the rows it takes at a width. A long input is wrapped once, and after a change only
+/// from there to where the rows are the old ones again.
+pub struct Wrapped {
+    priv text: str = ""
+    priv width: u64 = 0
+    priv rows: Vec<InputRow>
+}
+
+pub fn Wrapped.fit(mut w: Wrapped, text: str, width: u64) {
+    if w.width == width && w.text == text { return }
+    let old = std.mem.take(mut w.rows)
+    let (was, now) = (w.text.len(), text.len())
+    let head = if w.width == width { common_start(w.text, text) } else { 0 }
+    let tail = if w.width == width { common_end(w.text, text, head) } else { 0 }
+    let at: u64 = 0
+    // Where a row breaks depends on the word after it, which can take up the row below.
+    if head > 0 {
+        let first = row_of(old, head)
+        for i in 0..first - std.num.min(first, 3) { w.rows.push(old[i]) }
+        at = old[w.rows.len()].from
+    }
+    let next: u64 = 0
+    loop {
+        let end = (try text.find_from("\n", at)).ok() ?? text.len()
+        loop {
+            // The same row as before starts here, and all after it is the same text.
+            if tail > 0 && at + tail >= now {
+                while next < old.len() && old[next].from + now < at + was { next += 1 }
+                if next < old.len() && old[next].from + now == at + was {
+                    for i in next..old.len() {
+                        let r = old[i]
+                        w.rows.push(InputRow { from: r.from + now - was, end: r.end + now - was, limit: r.limit + now - was })
+                    }
+                    w.text = text.clone()
+                    return
+                }
+            }
+            let cut = ui.tokens.wrap_break_with(text, at, end, width, ui.tokens.WidthMethod.Unicode)
+            let last = cut.next <= at || cut.next >= end
+            w.rows.push(InputRow { from: at, end: cut.end, limit: if last { end + 1 } else { cut.next } })
+            if last { break }
+            at = cut.next
+        }
+        if end >= text.len() { break }
+        at = end + 1
+    }
+    w.text = text.clone()
+    w.width = width
+}
+
+/// Bytes `a` and `b` start with alike.
+priv fn common_start(a: [u8], b: [u8]) -> u64 {
+    let most = std.num.min(a.len(), b.len())
+    let n: u64 = 0
+    // Whole blocks first: comparing those is what makes this cheap.
+    while n + 1024 <= most && a[n..n + 1024].eq(b[n..n + 1024]) { n += 1024 }
+    while n < most && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// Bytes `a` and `b` end with alike, apart from the first `start` of each.
+priv fn common_end(a: [u8], b: [u8], start: u64) -> u64 {
+    let most = std.num.min(a.len(), b.len()) - start
+    let n: u64 = 0
+    while n + 1024 <= most && a[a.len() - n - 1024..a.len() - n].eq(b[b.len() - n - 1024..b.len() - n]) { n += 1024 }
+    while n < most && a[a.len() - n - 1] == b[b.len() - n - 1] { n += 1 }
+    n
+}
+
+/// The row the caret is on.
+priv fn row_of(rows: Vec<InputRow>, caret: u64) -> u64 {
+    for i in 0..rows.len() { if caret < rows[i].limit { return i } }
+    rows.len() - 1
+}
+
+/// The column and row of the caret.
+pub fn Wrapped.place(w: Wrapped, caret: u64) -> (u64, u64) {
+    let line = row_of(w.rows, caret)
+    let r = w.rows[line]
+    (cells(w.text[r.from..std.num.max(r.from, std.num.min(caret, r.end))]), line)
+}
+
+/// `n` rows from the row `first`, as the text of so many lines.
+pub fn Wrapped.shown(w: Wrapped, first: u64, n: u64) -> str {
+    let out = ""
+    for i in first..std.num.min(first + n, w.rows.len()) {
+        if i > first { out.push("\n") }
+        out.push(w.text[w.rows[i].from..w.rows[i].end])
+    }
+    out
+}
+
+pub fn draw(mut s: Screen, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let width = std.num.max(v.width().to_u64(), 20)
+    let height = std.num.max(v.height().to_u64(), 8)
+    s.input_width = width - 7
+    s.wrapped.fit(s.input.text(), s.input_width)
+    let (col, line) = s.wrapped.place(s.input.caret())
+    let input = std.num.min(s.wrapped.rows.len(), height / 3)
+    let first = if line >= input { line + 1 - input } else { 0 }
+    let shown = s.wrapped.shown(first, input)
+    // The frame of the input, the status above it and the line below it. The rest shares what is
+    // left, and three rows stay for the conversation.
+    let spare = if height > input + 7 { height - input - 7 } else { 0 }
+    let above = s.above(spare, width - 2)
+    let below = input + 4 + above.len()
+    s.rows = if height > below { height - below } else { 1 }
+    s.widen(width - 2)
+    s.look_at_call()
+    s.settle()
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(1) }) { mut v =>
+        v.col(tui.Box { width: .Fill, height: tui.Sizing.fixed(s.rows.to_u16()), clip: true }) { mut v =>
+            if s.items.len() == 0 {
+                row(mut v, Line { segs: [seg("vein", .Strong)], back: .None }, th)
+                row(mut v, Line { segs: [seg("Say what to change. / lists commands, /help the keys.", .Quiet)], back: .None }, th)
+            }
+            let left = s.rows
+            let skip = s.at_line
+            for i in s.at_item..s.items.len() {
+                if left == 0 { break }
+                let item = s.items[i]
+                for k in skip..std.num.min(item.lines.len(), skip + left) {
+                    marked_row(mut v, item.lines[k], if s.mark is .Some(m) { m.on_line(i, k) } else { .None }, th)
+                }
+                left -= std.num.min(left, item.lines.len() - skip)
+                skip = 0
+            }
+        }
+        for l in above { row(mut v, l, th) }
+        row(mut v, s.status(), th)
+        // The frame is a box of its own: a focused input would draw its own in the accent colour.
+        let frame = if s.ask || s.trust.len() > 0 { th.warn.foreground } else { th.border }
+        v.col(tui.Box { width: .Fill, height: tui.Sizing.fixed((input + 2).to_u16()), border: .Rounded, border_color: frame, padding: tui.Insets.x(1) }) { mut v =>
+            let empty = s.input.is_empty()
+            v.input_box("input", if empty { "Message" } else { shown }, tui.InputOptions {
+                foreground: th.text.foreground, placeholder_color: th.faint.foreground, is_placeholder: empty, multiline: true
+                cursor_col: col.to_u32(), cursor_row: (line - first).to_u32()
+                height: tui.Sizing.fixed(input.to_u16())
+            })
+        }
+        row(mut v, s.footer(width - 2), th)
+    }
+    if s.trust.len() == 0 && s.picker is .Some(p) { draw_picker(mut v, p, width, height, th) }
+}
+
+/// A token count in few characters.
+pub fn roughly(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (unit, mark) = if n < 1000000 { (1000u64, "k") } else { (1000000u64, "M") }
+    let tenth = n % unit * 10 / unit
+    if tenth == 0 { "${n / unit}$mark" } else { "${n / unit}.$tenth$mark" }
+}
+
+/// The start of `text` that fits `most` cells, on one line.
+priv fn fit(text: str, most: u64) -> str {
+    let line = clean(text.replace("\n", " "))
+    if cells(line) <= most { return line }
+    let out = ""
+    let used: u64 = 1
+    for c in line.chars() {
+        let next = std.text.from_scalar(c)
+        used += cells(next)
+        if used > most { break }
+        out.push(next)
+    }
+    "$out…"
+}
+
+/// The end of `text` that fits `most` cells: of a path, the part that tells folders apart.
+priv fn fit_end(text: str, most: u64) -> str {
+    let line = clean(text)
+    if cells(line) <= most || most < 8 { return line }
+    let from: u64 = 0
+    while cells(line[from..]) + 1 > most { from = std.text.next_grapheme(line, from) }
+    "…${line[from..]}"
+}
+
+/// Whether the menu above the input shows.
+priv fn Screen.has_menu(s: Screen) -> bool { s.menu.len() > 0 && !s.hushed && s.picker.is_none() && s.trust.len() == 0 }
+
+/// What stands between the conversation and the input, in at most `room` rows: the menu or else the
+/// messages that wait, then the pictures for the next message.
+priv fn Screen.above(s: Screen, room: u64, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let pictures = if s.images.len() + s.fetching > 0 { 1u64 } else { 0u64 }
+    let most = if room > pictures { room - pictures } else { 0 }
+    if s.has_menu() {
+        let rows = std.num.min(std.num.min(most, MENU_ROWS), s.menu.len())
+        let first = if s.menu_at >= rows { s.menu_at + 1 - rows } else { 0 }
+        let column: u64 = 0
+        for e in s.menu { if e.what.len() > 0 { column = std.num.max(column, std.num.min(cells(e.name), 24)) } }
+        for i in first..first + rows {
+            let on = i == s.menu_at
+            let e = s.menu[i]
+            let name = fit(e.name, width - 2)
+            if cells(name) < column { name.push(spaces(column - cells(name))) }
+            let segs: Vec<Seg> = [seg(if on { "› " } else { "  " }, .Accent), seg(name, if on { .Strong } else { .Text })]
+            if e.what.len() > 0 && cells(name) + 14 < width { segs.push(seg("  ${fit(e.what, width - cells(name) - 4)}", .Quiet)) }
+            out.push(Line { segs, back: .None })
+        }
+    } else if s.files_asked && s.files.is_none() && s.token.is_some() && !s.hushed && most > 0 {
+        out.push(Line { segs: [seg("  Looking at the files…", .Faint)], back: .None })
+    } else {
+        let all = s.waiting.len() + s.queue.len()
+        let rows = std.num.min(std.num.min(most, 4), all)
+        for i in 0..rows {
+            let now = i < s.waiting.len()
+            let input = if now { s.waiting[i] } else { s.queue[i - s.waiting.len()] }
+            let label = if now { "next step  " } else { "afterwards " }
+            let text = if input.images.len() > 0 { "${input.text} [${input.images.len()} pictures]" } else { input.text.clone() }
+            if i + 1 == rows && all > rows { text = "and ${all - i} more" }
+            out.push(Line { segs: [seg(label, .Accent), seg(fit(text, width - 11), .Quiet)], back: .None })
+        }
+    }
+    if pictures > 0 {
+        let text = ""
+        for i in 0..s.images.len() { text.push("[picture ${i + 1}: ${last_part(s.images[i].name)}] ") }
+        if s.fetching > 0 { text.push("Fetching a picture…") }
+        out.push(Line { segs: [seg(fit(text, width), .Link)], back: .None })
+    }
+    out
+}
+
+/// The file's own name in a path of Linux or Windows.
+priv fn last_part(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 } }
+    path[from..].clone()
+}
+
+/// The model and the folder on the left, and how full the conversation is on the right.
+pub fn Screen.footer(s: Screen, width: u64) -> Line {
+    let left = if s.model.len() == 0 { "no model" } else { s.model.clone() }
+    if s.thinking.len() > 0 { left.push(" ${s.thinking}") }
+    if s.plan { left.push(" · ChatGPT plan") }
+    left.push(" · ")
+    let size = s.size()
+    let auto = match s.consent {
+        .Ask => ""
+        .Review => "commands are reviewed · "
+        .Auto => "runs without asking · "
+    }
+    let used = "${roughly(s.used)}${if size > 0 { "/${roughly(size)}" } else { "" }} tokens"
+    let right = cells(auto) + cells(used)
+    let room = if width > right + 1 { width - right - 1 } else { 0 }
+    let place = fit_end(s.place, room - std.num.min(room, cells(left)))
+    let shown = fit("$left$place", room)
+    let gap = width - std.num.min(width, cells(shown) + right)
+    let full = size > 0 && s.used * 100 >= size * NEARLY_FULL
+    Line { segs: [seg("$shown${spaces(gap)}$auto", .Quiet), seg(used, if full { .Warn } else { .Quiet })], back: .None }
+}
+
+priv fn Screen.status(s: Screen) -> Line {
+    let segs: Vec<Seg> = []
+    if s.trust.len() > 0 {
+        segs.push(seg("Load them? ", .Warn))
+        segs.push(seg(if s.input.is_empty() { "y yes, always here · n no, never · Esc not now" } else { "Clear your text to answer · Esc not now" }, .Text))
+    } else if s.ask {
+        segs.push(seg("Run this? ", .Warn))
+        segs.push(seg(if s.input.is_empty() { "y yes · a always · n no · Esc stop" } else { "Send or clear your text to answer · Esc stop" }, .Text))
+    } else if s.busy {
+        segs.push(seg("${tui.kit.spinner_glyph(s.spin)} ", .Accent))
+        let helpers = s.helpers()
+        let what = if s.doing.len() > 0 { s.doing.clone() } else if helpers > 0 { "$helpers ${if helpers == 1 { "subagent" } else { "subagents" }} at work" } else { "Working" }
+        segs.push(seg("$what. Esc stops.", .Quiet))
+    } else if s.held > 0 {
+        segs.push(seg("Sends when the picture is there. Esc keeps it here.", .Quiet))
+    } else if s.asking {
+        segs.push(seg("Asking for the models. Esc cancels.", .Quiet))
+    } else if s.leaving {
+        segs.push(seg("Ctrl-C again leaves.", .Quiet))
+    } else if s.has_menu() && s.menu.len() > 1 {
+        segs.push(seg("  ${s.menu_at + 1} of ${s.menu.len()}", .Faint))
+    }
+    if s.flash.len() > 0 { segs.push(seg("${if segs.len() > 0 { "  " } else { "" }}${s.flash}", .Ok)) }
+    if !s.follow { segs.push(seg("${if segs.len() > 0 { "  " } else { "" }}↓ more below", .Accent)) }
+    Line { segs, back: .None }
+}
+
+priv fn draw_picker(mut v: tui.View<Msg>, p: Picker, width: u64, height: u64, th: tui.Theme) {
+    let shown = p.shown()
+    let most = std.num.max(std.num.min(height - 6, 16), 1)
+    let first = if p.at >= most { p.at + 1 - most } else { 0 }
+    let wide = std.num.min(width - 4, 90)
+    let aside = if shown.len() > most { " ${p.at + 1} of ${shown.len()}" } else if p.query.len() == 0 { " Enter chooses, Esc closes" } else { "" }
+    tui.kit.modal(mut v, "picker", p.title, tui.Overlay { width: tui.Sizing.fixed(wide.to_u16()), trap_focus: false }) { mut v =>
+        row(mut v, Line { segs: [seg("Filter: ", .Quiet), seg(p.query, .Text), seg("▏", .Accent), seg(aside, .Faint)], back: .None }, th)
+        for i in first..std.num.min(shown.len(), first + most) {
+            let c = p.choices[shown[i]]
+            let on = i == p.at
+            let segs: Vec<Seg> = [seg(if on { "› " } else { "  " }, .Accent)]
+            if c.detail.len() > 0 && p.kind == .Past { segs.push(seg("${c.detail}  ", .Faint)) }
+            segs.push(seg(c.label, if on { .Strong } else { .Text }))
+            if c.detail.len() > 0 && p.kind != .Past { segs.push(seg("  ${c.detail}", .Faint)) }
+            row(mut v, Line { segs, back: .None }, th)
+        }
+        if shown.len() == 0 { row(mut v, Line { segs: [seg("Nothing matches.", .Quiet)], back: .None }, th) }
+    }
+}

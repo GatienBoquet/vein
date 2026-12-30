@@ -1,0 +1,268 @@
+/// The commands of the input, and the lists that some of them open.
+namespace vein
+
+fn Screen.command(mut s: Screen, text: str, mut out: Vec<Do>) {
+    let name = head(text)
+    let rest = text[name.len()..].trim().clone()
+    match name {
+        "/quit" | "/exit" => out.push(Do.Quit)
+        "/help" => s.items.push(Item { kind: .Help, text: HELP.trim().clone(), lines: [] })
+        "/auto" => {
+            let kept = consent_of(s.settings.permission) ?? Consent.Ask
+            let next: Consent = if s.consent != .Auto { .Auto } else if kept == .Auto { .Ask } else { kept }
+            s.set_consent(next, mut out)
+            s.note(consent_note(next), false)
+        }
+        "/permissions" => if rest.len() == 0 {
+            s.pick_consent()
+        } else if consent_of(rest) is .Some(c) {
+            s.choose_consent(c, mut out)
+        } else {
+            s.note("/permissions takes ask, review or auto.", true)
+        }
+        "/new" => if s.idle(text) { out.push(Do.Job { job: .New }) }
+        "/resume" => if s.idle(text) { out.push(Do.Aid { aid: .Pasts }) }
+        "/compact" => if s.idle(text) {
+            if s.model.len() == 0 { s.ask_models(mut out); return }
+            s.busy = true
+            s.doing = "Compacting the conversation"
+            out.push(Do.Job { job: .Compact { focus: rest, setup: s.setup() } })
+        }
+        "/model" => if rest.len() == 0 { s.ask_models(mut out) } else { s.use_model(rest, 0, mut out) }
+        "/thinking" => if rest.len() == 0 {
+            s.pick_thinking()
+        } else if rest == "default" {
+            s.think("", true, mut out)
+        } else if is_level(rest) {
+            s.think(rest, true, mut out)
+        } else {
+            s.note("The levels are default, ${std.text.join(s.levels(), ", ").trim()[2..]}.", true)
+        }
+        "/settings" => s.pick_settings(0)
+        "/mcp" => if s.servers is .Some(report) {
+            s.note(if report.len() == 0 { "No MCP server is set up." } else { clean(std.text.join(report, "\n")) }, false)
+        } else {
+            s.note("The MCP servers are still being connected.", false)
+        }
+        "/extensions" => if s.plugs is .Some(all) {
+            s.note(if all.len() == 0 { "No extension is loaded. They are .js files in ${if s.home.len() > 0 { "~/.vein/extensions" } else { "the folder extensions of Vein's folder" }}." } else { clean(std.text.join(all, "\n")) }, false)
+        } else {
+            s.note("The extensions are still being loaded.", false)
+        }
+        "/reload" => if s.idle(text) { out.push(Do.Job { job: .Reload }) }
+        "/copy" => if rest == "all" {
+            let all = s.whole()
+            if all.len() == 0 { s.note("There is nothing to copy yet.", true) } else { s.send_copy(all, "the whole conversation, ${lines_in(all)}", mut out) }
+        } else if rest.len() > 0 {
+            s.note("/copy takes the last answer, /copy all the whole conversation.", true)
+        } else {
+            let last = ""
+            for item in s.items { if item.kind == .Say { last = item.text.clone() } }
+            if last.len() == 0 { s.note("There is no answer to copy yet.", true) } else { s.send_copy(last.trim(), "the last answer", mut out) }
+        }
+        "/export" => if s.saved() { out.push(Do.Aid { aid: .Export { from: s.session.clone(), to: rest, title: s.name.clone() } }) }
+        "/name" => if rest.len() == 0 {
+            s.note(if s.name.len() == 0 { "This session has no name. /name NAME gives it one." } else { "Name: ${clean(s.name)}" }, false)
+        } else if s.saved() {
+            s.name = rest.replace("\n", " ")
+            s.note("Name: ${clean(s.name)}", false)
+            out.push(Do.Job { job: .Name { name: s.name.clone() } })
+        }
+        "/session" => out.push(Do.Aid { aid: .Stats { path: s.session.clone() } })
+        _ => {
+            s.input.set_text(text.clone())
+            s.note(if s.plugs.is_none() { "There is no command ${clean(name)} yet: the extensions are still being loaded." } else { "There is no command ${clean(name)}. /help lists them." }, true)
+        }
+    }
+}
+
+priv fn Screen.saved(mut s: Screen) -> bool {
+    if s.session.len() > 0 { return true }
+    s.note("This session is not being saved, as Vein was started with --no-session.", true)
+    false
+}
+
+fn Screen.stats(s: Screen, saved: SessionStats) -> str {
+    let out = if s.name.len() > 0 { "Name: ${clean(s.name)}\n" } else { "" }
+    if s.session.len() > 0 {
+        out.push("File: ${clean(s.session)} (${roughly(saved.bytes)} bytes)\n")
+        out.push("Messages: ${saved.users} from you, ${saved.answers} from the model, ${saved.calls} tool calls\n")
+    } else {
+        out.push("This session is not being saved.\n")
+    }
+    out.push("Context: ${roughly(s.used)}${if s.size() > 0 { " of ${roughly(s.size())}" } else { "" }} tokens")
+    // A share that stays low in a long conversation means that it is paid for in full every time.
+    if s.kept_tokens > 0 { out.push("\nSent since the start: ${roughly(s.sent_tokens)} tokens, ${s.kept_tokens * 100 / s.sent_tokens} % of them from the server's cache") }
+    out
+}
+
+priv fn Screen.use_model(mut s: Screen, id: str, window: u64, mut out: Vec<Do>) {
+    s.model = id.clone()
+    s.window = if s.fixed_window > 0 { s.fixed_window } else { window }
+    s.efforts.clear()
+    s.note("Model: ${clean(id)}", false)
+    s.keep(Keep.Model { id: id.clone(), window }, mut out)
+    // Tells the levels it has, and its size when that is not known.
+    out.push(Do.Aid { aid: .Models { show: false } })
+}
+
+/// Saves `what` as a default, and keeps `/settings` in step.
+fn Screen.keep(mut s: Screen, what: Keep, mut out: Vec<Do>) {
+    what.apply(mut s.settings)
+    out.push(Do.Aid { aid: .Keep { what: what.clone() } })
+}
+
+/// The thinking levels to choose from. The empty one leaves it to the server.
+priv fn Screen.levels(s: Screen) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for l in THINKING { if s.efforts.len() == 0 || s.efforts.contains(l) { out.push(l.clone()) } }
+    out
+}
+
+fn Screen.cycle_thinking(mut s: Screen, mut out: Vec<Do>) {
+    let all = s.levels()
+    let at = (try all.index_of(s.thinking)).ok() ?? 0
+    s.think(all[(at + 1) % all.len()].clone(), false, mut out)
+}
+
+priv fn Screen.think(mut s: Screen, level: str, say: bool, mut out: Vec<Do>) {
+    s.thinking = level.clone()
+    if say { s.note("Thinking: ${level_name(level)}", false) }
+    s.keep(Keep.Thinking { level: level.clone() }, mut out)
+}
+
+pub fn is_level(name: str) -> bool {
+    for l in THINKING { if l == name { return true } }
+    false
+}
+
+priv fn level_name(level: str) -> str { if level.len() == 0 { "default" } else { level.clone() } }
+
+priv fn Screen.pick_thinking(mut s: Screen) {
+    let choices: Vec<Choice> = []
+    let at: u64 = 0
+    for l in s.levels() {
+        if l == s.thinking { at = choices.len() }
+        let what = if l == s.thinking { "current" } else if l.len() == 0 { "what the model does by itself" } else { "" }
+        choices.push(Choice { label: level_name(l), detail: what, value: l.clone() })
+    }
+    s.picker = .Some(Picker { title: "Thinking", kind: .Thinking, choices, at })
+}
+
+priv fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
+
+priv fn Screen.pick_settings(mut s: Screen, at: u64) {
+    let choices: Vec<Choice> = [
+        Choice { label: "ChatGPT plan", detail: "${on_off(s.settings.chatgpt)}, from the next start", value: "chatgpt" }
+        Choice { label: "Compact long conversations", detail: on_off(s.auto_compact), value: "compact" }
+        Choice { label: "Permissions", detail: consent_name(s.consent), value: "permission" }
+        Choice { label: "Web search", detail: if s.plan { on_off(s.web) } else { "only with a ChatGPT plan" }, value: "web" }
+        Choice { label: "Thinking", detail: level_name(s.thinking), value: "thinking" }
+        Choice { label: "Model", detail: if s.model.len() == 0 { "none" } else { s.model.clone() }, value: "model" }
+    ]
+    s.picker = .Some(Picker { title: "Settings", kind: .Settings, choices, at })
+}
+
+priv fn Screen.pick_consent(mut s: Screen) {
+    let choices: Vec<Choice> = [
+        Choice { label: "ask", detail: "you answer before every command", value: "ask" }
+        Choice { label: "review", detail: "a small model reads each command; you answer when it has doubts", value: "review" }
+        Choice { label: "auto", detail: "everything runs, for this run of Vein only", value: "auto" }
+    ]
+    s.picker = .Some(Picker { title: "Permissions", kind: .Permission, choices, at: mode_number(s.consent) })
+}
+
+/// A choice from the list is kept for the next start, but not the one to ask about nothing.
+priv fn Screen.choose_consent(mut s: Screen, c: Consent, mut out: Vec<Do>) {
+    s.set_consent(c, mut out)
+    s.note(consent_note(c), false)
+    if c != .Auto { s.keep(Keep.Permission { consent: c }, mut out) }
+}
+
+fn Screen.set_consent(mut s: Screen, c: Consent, mut out: Vec<Do>) {
+    s.consent = c
+    out.push(Do.Consent { consent: c })
+}
+
+priv fn consent_note(c: Consent) -> str {
+    match c {
+        .Ask => "Commands ask first."
+        .Review => "A second model reads each command first. You are asked when it has doubts. It can be wrong: this is no sandbox."
+        .Auto => "Commands now run without asking."
+    }
+}
+
+/// Choices the query matches, by position in `choices`.
+fn Picker.shown(p: Picker) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = std.text.lower(p.query)
+    for i in 0..p.choices.len() {
+        if q.len() == 0 || std.text.lower(p.choices[i].label).contains(q) { out.push(i) }
+    }
+    out
+}
+
+/// Whether a key is a character to type. Those without one have codes from the private range.
+priv fn is_letter(code: u32) -> bool {
+    (code >= 32 && code < 127) || (code >= 0xA0 && code < 0xD800) || (code > 0xF8FF && code <= 0x10FFFF && !terminal.is_term_hazard(code))
+}
+
+fn Screen.pick(mut s: Screen, ev: terminal.Event, mut out: Vec<Do>) {
+    let .Some(p) = s.picker.clone() else { return }
+    let .Key { code, mods, .. } = ev else { return }
+    let shown = p.shown()
+    if code == terminal.KEY_ESCAPE {
+        s.picker = .None
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        if p.at >= shown.len() { return }
+        s.picker = .None
+        s.picked(p.kind, p.choices[shown[p.at]].value, shown[p.at], mut out)
+        return
+    }
+    if code == terminal.KEY_UP {
+        if p.at > 0 { p.at -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        if p.at + 1 < shown.len() { p.at += 1 }
+    } else if code == terminal.KEY_BACKSPACE {
+        p.query = p.query[0..std.text.floor_char_boundary(p.query, p.query.len() - std.num.min(p.query.len(), 1))].clone()
+        p.at = 0
+    } else if is_letter(code) && (mods & terminal.MOD_CTRL) == 0 {
+        p.query.push(std.text.from_scalar(code))
+        p.at = 0
+    }
+    s.picker = .Some(p)
+}
+
+priv fn Screen.picked(mut s: Screen, kind: Pick, value: str, at: u64, mut out: Vec<Do>) {
+    match kind {
+        .Model => {
+            let size = head(value)
+            s.use_model(value[size.len() + 1..].clone(), std.num.parse_u64(size) ?? 0, mut out)
+        }
+        // The agent may have been set to work while the list was open.
+        .Past => if s.idle("/resume") { out.push(Do.Job { job: .Resume { path: value.clone() } }) }
+        .Thinking => s.think(value, true, mut out)
+        .Permission => s.choose_consent(consent_of(value) ?? Consent.Ask, mut out)
+        .Settings => match value {
+            "chatgpt" => {
+                s.keep(Keep.ChatGpt { on: !s.settings.chatgpt }, mut out)
+                s.pick_settings(at)
+            }
+            "compact" => {
+                s.auto_compact = !s.auto_compact
+                s.keep(Keep.AutoCompact { on: s.auto_compact }, mut out)
+                s.pick_settings(at)
+            }
+            "web" => {
+                s.web = !s.web
+                s.keep(Keep.Web { on: s.web }, mut out)
+                s.pick_settings(at)
+            }
+            "permission" => s.pick_consent()
+            "thinking" => s.pick_thinking()
+            _ => s.ask_models(mut out)
+        }
+    }
+}

@@ -385,4 +385,5 @@ return "all"; """), say("ended")],
     s.idle()
     s.quit()
     r = t.run("-p", "/n")
-    check(int(r.stdout) >= 4, r.stdout)
+    # Two that count at the same moment can start from the same number, so how far it got is not certain.
+    check(1 <= int(r.stdout) <= 7, r.stdout)

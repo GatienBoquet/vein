@@ -1,0 +1,451 @@
+/// Compiles statements and classes.
+namespace js
+
+priv fn statements(mut b: Builder, u: Unit, list: u32) {
+    let cleanup = ResourceScope {}
+    for x in u.tree.list(list) {
+        let n = u.tree.nodes[x]
+        if n.op is .VarDecl && n.flags >= 3 && cleanup.at == NIL {
+            cleanup = begin_resources(mut b)
+        }
+        stmt(mut b, u, x)
+    }
+    end_resources(mut b, cleanup)
+}
+
+priv fn stmt(mut b: Builder, u: Unit, id: u32) {
+    if id == NIL || !b.error.is_empty() { return }
+    if b.depth >= 384 { b.error = "Statement nesting limit"; return }
+    b.depth += 1
+    let saved = b.next
+    let n = u.tree.nodes[id]
+    match n.op {
+        .ExportDefault => {
+            let r = b.reg()
+            expr(mut b, u, n.a, r)
+            write_ref(mut b, u, n.b, r, true)
+        }
+        .ExprStmt => {
+            if b.script { expr(mut b, u, n.a, 0) } else { effect(mut b, u, n.a) }
+        }
+        .Empty | .Debugger => {}
+        .Block => {
+            enter_scope(mut b, u, n.b)
+            hoist(mut b, u, n.b)
+            statements(mut b, u, n.a)
+            leave_scope(mut b, u, n.b)
+        }
+        .VarDecl => {
+            let r = b.reg()
+            for item in u.tree.list(n.a) {
+                let d = u.tree.nodes[item]
+                if n.flags == 0 && d.b == NIL { continue }
+                let lhs = u.tree.nodes[d.a]
+                if n.flags < 3 && lhs.op is .Ident && !u.tree.refs[lhs.b].dynamic && d.b != NIL && u.tree.nodes[d.b].op is .Class && anonymous(u, d.b) {
+                    let before = b.next
+                    compile_class(mut b, u, u.tree.nodes[d.b].a, r, lhs.a)
+                    b.next = before
+                    write_ref(mut b, u, lhs.b, r, n.flags != 0)
+                    continue
+                }
+                if n.flags < 3 && lhs.op is .Ident && u.tree.refs[lhs.b].dynamic {
+                    let p = place(mut b, u, d.a)
+                    expr(mut b, u, d.b, r)
+                    infer_binding_name(mut b, u, d.a, d.b, r)
+                    write_place(mut b, u, p, r, n.flags != 0)
+                    b.next = r + 1
+                    continue
+                }
+                if n.flags < 3 && lhs.op is .Ident && b.locals.lookup(u.tree.refs[lhs.b].binding) is .Some(local) && into_local(mut b, u, d.b, local) {
+                    infer_binding_name(mut b, u, d.a, d.b, local)
+                    b.next = r + 1
+                    continue
+                }
+                expr(mut b, u, d.b, r)
+                infer_binding_name(mut b, u, d.a, d.b, r)
+                if n.flags >= 3 {
+                    if b.resource == NIL { b.error = "Missing disposal scope"; break }
+                    b.emit(ACQUIRE, b.resource, r, n.flags.to_u32())
+                }
+                pattern(mut b, u, d.a, r, n.flags != 0)
+            }
+        }
+        .ClassDecl => {
+            let r = b.reg()
+            compile_class(mut b, u, n.a, r, NIL)
+            write_ref(mut b, u, n.b, r, true)
+        }
+        .FunctionDecl => {
+            if n.c != NIL {
+                let r = b.reg()
+                read_ref(mut b, u, n.b, r, false)
+                // Annex B copies the block binding into a different var binding
+                // with the same spelling. A lookup starting at the block would
+                // just assign the function to itself.
+                let outside = u.tree.refs[n.c]
+                if !b.locals.contains(outside.binding) && !b.locals.contains(u.tree.refs[n.b].binding) && address(b, u, outside.binding).0 == NIL {
+                    b.emit(WRITE, r, outside.name, 3)
+                } else { write_ref(mut b, u, n.c, r, false) }
+            } else { assign_implicit_arguments(mut b, u, n) }
+        }
+        .If => {
+            // A chain of `else if` is a list, however long.
+            let ends: Vec<u32> = []
+            let at = n
+            loop {
+                b.next = saved
+                let r = b.reg()
+                if b.script { b.load(0, UNDEFINED) }
+                let other: Vec<u32> = []
+                branch(mut b, u, at.a, r, false, mut other)
+                stmt(mut b, u, at.b)
+                if at.c == NIL || !b.error.is_empty() { for j in other { b.patch(j) }; break }
+                ends.push(b.jump(JMP, 0))
+                for j in other { b.patch(j) }
+                if u.tree.nodes[at.c].op is .If { at = u.tree.nodes[at.c]; continue }
+                stmt(mut b, u, at.c)
+                break
+            }
+            for end in ends { b.patch(end) }
+        }
+        .Return | .Throw => {
+            let r = if n.a == NIL || b.async_gen { NIL } else { local_read(b, u, u.tree.nodes[n.a]) }
+            if r == NIL {
+                r = b.reg()
+                expr(mut b, u, n.a, r)
+            }
+            if b.async_gen && n.op is .Return && n.a != NIL { await_value(mut b, r) }
+            b.emit(if n.op is .Throw { RAISE } else { RET }, r, 0, 0)
+        }
+        .While | .DoWhile | .For | .ForOf | .ForIn => loop_stmt(mut b, u, n, NIL)
+        .Switch => switch_stmt(mut b, u, n)
+        .Break | .Continue => jump_out(mut b, n.a, n.op is .Continue)
+        .With => {
+            let r = b.reg()
+            expr(mut b, u, n.a, r)
+            b.emit(DYNAMIC, 1, r, 0)
+            b.load(0, UNDEFINED)
+            b.scopes += 1
+            b.envs.push(NIL)
+            stmt(mut b, u, n.b)
+            b.emit(LEAVE, 1, 0, 0)
+            b.scopes -= 1
+            b.envs.truncate(b.envs.len() - 1)
+        }
+        .Try => try_stmt(mut b, u, n)
+        .Labeled => {
+            let saved_labels = b.aliases.len()
+            let target = n.b
+            while u.tree.nodes[target].op is .Labeled {
+                b.aliases.push((u.tree.nodes[target].a, n.a))
+                target = u.tree.nodes[target].b
+            }
+            let item = u.tree.nodes[target]
+            if item.op is .While | .DoWhile | .For | .ForOf | .ForIn { loop_stmt(mut b, u, item, n.a) }
+            else {
+                push_target(mut b, n.a, false)
+                stmt(mut b, u, target)
+                finish_target(mut b)
+            }
+            b.aliases.truncate(saved_labels)
+        }
+        _ => { b.error = "Unsupported statement ${n.op}" }
+    }
+    b.next = saved
+    b.depth -= 1
+}
+
+/// Annex B.3.2: an existing implicit arguments binding needs no new var
+/// (hence no second declaration ref), but the block still copies into it.
+/// A formal parameter or intervening declaration vetoes the copy.
+priv fn assign_implicit_arguments(mut b: Builder, u: Unit, n: js.ast.Node) {
+    let ref = u.tree.refs[n.b]
+    if ref.binding == NIL { return }
+    let scope = u.tree.bindings[ref.binding].scope
+    let s = u.tree.scopes[scope]
+    if !(s.kind is .Block | .Switch) { return }
+    let f = u.tree.funcs[s.func]
+    if f.strict || !f.uses_arguments || !u.tree.str(ref.name).eq("arguments") { return }
+    let parent = s.parent
+    while parent != NIL {
+        for ix in u.tree.list(u.tree.scopes[parent].bindings) {
+            let outer = u.tree.bindings[ix]
+            if outer.name != ref.name { continue }
+            if !(outer.kind is .Arguments) { return }
+            let r = b.reg()
+            read_ref(mut b, u, n.b, r, false)
+            let (levels, slot) = address(b, u, ix)
+            if b.locals.lookup(ix) is .Some(dst) { b.emit(MOV, dst, r, 0) }
+            else if levels != NIL { b.emit(SET_SCOPED, r, levels * 2 + 1, slot) }
+            else { b.emit(WRITE, r, ref.name, if u.tree.bindings[ref.binding].captured { 3 } else { 0 }) }
+            return
+        }
+        if parent == f.scope { break }
+        parent = u.tree.scopes[parent].parent
+    }
+}
+
+priv fn try_stmt(mut b: Builder, u: Unit, n: js.ast.Node) {
+    let r = b.reg()
+    if n.c != NIL {
+        // Four registers carry the pending completion through one shared finally body.
+        for _ in 0u32..4 { let _ = b.reg() }
+    }
+    let outer = if n.c != NIL { b.tries += 1; b.jump(FINALLY, r) } else { NIL }
+    let handler = if n.b != NIL { b.tries += 1; b.jump(TRY, r) } else { NIL }
+    b.load(0, UNDEFINED)
+    stmt(mut b, u, n.a)
+    if n.b != NIL {
+        b.tries -= 1
+        b.emit(END_TRY, 0, 0, 0)
+        let end = b.jump(JMP, 0)
+        b.patch(handler)
+        let c = u.tree.nodes[n.b]
+        enter_scope(mut b, u, c.c)
+        if c.a != NIL { pattern(mut b, u, c.a, r, true) }
+        b.load(0, UNDEFINED)
+        stmt(mut b, u, c.b)
+        leave_scope(mut b, u, c.c)
+        b.patch(end)
+    }
+    if n.c != NIL {
+        b.tries -= 1
+        b.emit(END_TRY, 0, 0, 0)
+        b.emit(MOV, r, 0, 0)
+        b.load(r + 1, UNDEFINED)
+        b.patch(outer)
+        b.load(0, UNDEFINED)
+        stmt(mut b, u, n.c)
+        b.emit(RESUME, r, 0, 0)
+    }
+}
+
+priv fn push_target(mut b: Builder, label: u32, iteration: bool) {
+    b.loops.push(Target { level: b.scopes, tries: b.tries, label, iteration })
+}
+
+priv fn jump_out(mut b: Builder, label: u32, again: bool) {
+    let actual = label
+    for alias in b.aliases { if alias.0 == label { actual = alias.1 } }
+    let i = b.loops.len()
+    while i != 0 {
+        i -= 1
+        let t = b.loops[i]
+        if (again && !t.iteration) || (actual != NIL && t.label != actual) { continue }
+        let count = b.scopes - t.level
+        let saved = b.reg()
+        b.emit(MOV, saved, 1, 0)
+        for _ in 0u32..count { b.emit(LEAVE, saved, 0, 0) }
+        b.emit(EXIT, saved, NIL, t.tries)
+        let at = b.code.len().to_u32() - 2
+        b.jumps.push(Jump { at, target: i.to_u32(), again })
+        return
+    }
+    b.error = "Invalid jump"
+}
+
+priv fn patch_jumps(mut b: Builder, again: bool) {
+    let i: u64 = 0
+    while i < b.jumps.len() {
+        let j = b.jumps[i]
+        if j.target == b.loops.len() - 1 && j.again == again {
+            b.patch(j.at)
+            let _ = b.jumps.swap_remove(i) ?? j
+        } else { i += 1 }
+    }
+}
+
+priv fn finish_target(mut b: Builder) {
+    patch_jumps(mut b, false)
+    b.loops.truncate(b.loops.len() - 1)
+}
+
+priv fn switch_stmt(mut b: Builder, u: Unit, n: js.ast.Node) {
+    let value = b.reg()
+    expr(mut b, u, n.a, value)
+    b.load(0, UNDEFINED)
+    enter_scope(mut b, u, n.c)
+    hoist(mut b, u, n.c)
+    push_target(mut b, NIL, false)
+    let jumps: Vec<u32> = []
+    let tmp = b.reg()
+    for arm in u.tree.list(n.b) {
+        let item = u.tree.nodes[arm]
+        if item.a == NIL { jumps.push(NIL); continue }
+        expr(mut b, u, item.a, tmp)
+        b.emit(BIN + 14, tmp, value, tmp)
+        jumps.push(b.jump(JT, tmp))
+    }
+    let other = b.jump(JMP, 0)
+    let i: u64 = 0
+    for arm in u.tree.list(n.b) {
+        if jumps[i] == NIL { b.patch(other); other = NIL } else { b.patch(jumps[i]) }
+        statements(mut b, u, u.tree.nodes[arm].b)
+        i += 1
+    }
+    if other != NIL { b.patch(other) }
+    finish_target(mut b)
+    leave_scope(mut b, u, n.c)
+}
+
+/// Keep the same five registers used by finally. An abrupt completion while
+/// closing replaces any completion except an existing throw.
+priv fn iterator_guard(mut b: Builder, pending: u32) -> u32 {
+    for _ in 0u32..4 { let _ = b.reg() }
+    b.tries += 1
+    b.jump(FINALLY, pending)
+}
+
+priv fn iterator_cleanup(mut b: Builder, pending: u32, it: u32, close: u32) {
+    b.tries -= 1
+    b.emit(END_TRY, 0, 0, 0)
+    b.emit(MOV, pending, 0, 0)
+    b.load(pending + 1, UNDEFINED)
+    b.patch(close)
+    b.emit(CLOSE_ITER, it, pending + 1, 1)
+    b.emit(RESUME, pending, 0, 0)
+}
+
+priv fn loop_stmt(mut b: Builder, u: Unit, n: js.ast.Node, label: u32) {
+    if n.op is .ForOf {
+        let lhs = u.tree.nodes[u.tree.nodes[n.a].a]
+        if b.resumable || n.flags & js.ast.F_AWAIT != 0 || (lhs.op is .VarDecl && lhs.flags >= 3) {
+            for_await(mut b, u, n, label)
+            return
+        }
+    }
+    let cleanup = ResourceScope {}
+    let scope = if n.op is .For | .ForIn | .ForOf { n.c } else { NIL }
+    let iter = n.op is .ForIn | .ForOf
+    enter_scope(mut b, u, scope)
+    let cond_reg = b.reg()
+    let cond = n.a
+    let body = n.b
+    let step = NIL
+    let it = b.reg()
+    let source = if n.op is .ForIn { b.reg() } else { cond_reg }
+    if n.op is .For {
+        let head = u.tree.nodes[n.a]
+        if head.a != NIL {
+            if u.tree.nodes[head.a].op is .VarDecl {
+                if u.tree.nodes[head.a].flags >= 3 { cleanup = begin_resources(mut b) }
+                stmt(mut b, u, head.a)
+            }
+            else { expr(mut b, u, head.a, cond_reg) }
+        }
+        if scope != NIL && u.tree.scopes[scope].heap { b.emit(REENV, 1, 0, 0) }
+        cond = head.b
+        step = head.c
+    } else if iter {
+        let head = u.tree.nodes[n.a]
+        if n.op is .ForIn && u.tree.nodes[head.a].op is .VarDecl && u.tree.nodes[head.a].flags == 0 {
+            stmt(mut b, u, head.a)
+        }
+        expr(mut b, u, head.b, source)
+        b.emit(if n.op is .ForIn { FOR_KEYS } else { ITER }, it, source, 0)
+    } else if n.op is .DoWhile {
+        body = n.a
+        cond = n.b
+    }
+    b.load(0, UNDEFINED)
+    let start = b.here()
+    let end = NIL
+    let ends: Vec<u32> = []
+    let close = NIL
+    let pending = b.next
+    if iter {
+        let target = u.tree.nodes[n.a].a
+        let lhs = u.tree.nodes[target]
+        if lhs.op is .VarDecl { target = u.tree.nodes[u.tree.list(lhs.a)[0]].a }
+        let direct = NIL
+        if n.op is .ForIn {
+            let item = u.tree.nodes[target]
+            if item.op is .Ident {
+                direct = if lhs.op is .VarDecl { local_read(b, u, item) } else { mutable_local(b, u, item) }
+            }
+            // ENUM_NEXT owns the forward exit. it-1 is scratch for the
+            // general enumerator and it+1 keeps the original receiver.
+            b.emit(ENUM_NEXT, if direct == NIL { cond_reg } else { direct }, NIL, it)
+            end = b.code.len().to_u32() - 2
+        } else {
+            b.emit(NEXT, cond_reg, it, 0)
+            end = b.jump(JEMPTY, cond_reg)
+            pending = b.reg()
+            close = iterator_guard(mut b, pending)
+        }
+        if scope != NIL && u.tree.scopes[scope].heap { b.emit(REENV, 1, 0, 0) }
+        if direct == NIL { pattern(mut b, u, target, cond_reg, lhs.op is .VarDecl) }
+    } else if cond != NIL && n.op != js.ast.Op.DoWhile {
+        branch(mut b, u, cond, cond_reg, false, mut ends)
+        if ends.len() == 1 { end = ends[0]; ends = [] }
+    }
+    push_target(mut b, label, true)
+    stmt(mut b, u, body)
+    patch_jumps(mut b, true)
+    if close != NIL { b.emit(END_TRY, 0, 0, 0) }
+    if !iter && scope != NIL && u.tree.scopes[scope].heap { b.emit(REENV, 1, 0, 0) }
+    let latch = step != NIL && counted_loop(mut b, u, step, start, end)
+    if !latch && step != NIL { loop_step(mut b, u, step, cond_reg) }
+    if n.op is .DoWhile {
+        expr(mut b, u, cond, cond_reg)
+        b.emit(JT, cond_reg, start, 0)
+    } else if !latch { b.emit(JMP, 0, start, 0) }
+    finish_target(mut b)
+    if close != NIL { iterator_cleanup(mut b, pending, it, close) }
+    if end != NIL { b.patch(end) }
+    for j in ends { b.patch(j) }
+    end_resources(mut b, cleanup)
+    leave_scope(mut b, u, scope)
+}
+
+priv fn compile_class(mut b: Builder, u: Unit, id: u32, dst: u32, inferred: u32) {
+    let cl = u.tree.classes[id]
+    enter_scope(mut b, u, cl.scope)
+    let parent = b.reg()
+    expr(mut b, u, cl.heritage, parent)
+    b.emit(CLASS_NEW, dst, parent, id)
+    if inferred != NIL { b.emit(NAME_VALUE, dst, inferred, 0) }
+    let key = b.reg()
+    for i in cl.first_member..cl.first_member + cl.member_count {
+        let m = u.tree.members[i]
+        if m.private {
+            if b.locals.lookup(m.binding) is .Some(r) { b.emit(MOV, key, r, 0) }
+            else {
+                let (levels, slot) = address(b, u, m.binding)
+                if levels != NIL { b.emit(SCOPED, key, levels, slot) } else { b.emit(READ, key, m.key, 0) }
+            }
+        }
+        else { expr(mut b, u, m.key, key) }
+        b.emit(CLASS_MEMBER, dst, key, i)
+    }
+    if cl.binding != NIL {
+        if b.locals.lookup(cl.binding) is .Some(r) { b.emit(MOV, r, dst, 0) }
+        else {
+            let (levels, slot) = address(b, u, cl.binding)
+            if levels != NIL { b.emit(SET_SCOPED, dst, levels * 2 + 1, slot) } else { b.emit(WRITE, dst, cl.name, 1) }
+        }
+    }
+    b.emit(CLASS_INIT, dst, 0, 0)
+    leave_scope(mut b, u, cl.scope)
+}
+
+priv fn template_object(mut rt: Runtime, unit: u32, node: u32) -> Value {
+    let n = rt.units[unit].tree.nodes[node]
+    let raw = rt.new_array([])
+    let cooked = rt.new_array([])
+    for i in 0..rt.units[unit].tree.list(n.a).len() {
+        let r = rt.units[unit].tree.list(n.b)[i]
+        let c = rt.units[unit].tree.list(n.a)[i]
+        let text = rt.unit_name(unit, r)
+        let value = if c == NIL { UNDEFINED } else { rt.unit_name(unit, c) }
+        rt.array_push(raw, text)
+        rt.array_push(cooked, value)
+    }
+    rt.define_flags(cooked, js.sym.RAW, raw, 0)
+    for o in [raw, cooked] {
+        rt.stop_extending(o.ix())
+        rt.lock_elems(o.ix(), true)
+        rt.heap[o.ix()] |= HF_FIXED_LENGTH
+    }
+    cooked
+}
