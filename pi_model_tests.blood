@@ -25,7 +25,7 @@ priv fn ending(raw: Vec<str>, window: u64 = 0) -> Option<ChatError> fails { std.
     match move try r.check_end(window) { .Ok(_) => .None, .Err(e) => .Some(e) }
 }
 
-priv fn plan_failure(raw: Vec<str>) -> ChatError fails { std.json.Bad } {
+priv fn plan_failure(raw: Vec<str>) -> ChatError {
     try {
         let _ = responses(raw)?
         ChatError { message: "" }
@@ -114,25 +114,25 @@ test "pi: a Responses reply is over only when the server says so" {
     assert r.finish == "stop" && r.input == 20 && r.cached == 2 && r.output == 7
     assert r.calls.len() == 2 && r.calls[1].id == "call_b" && r.calls[1].args.to_str()? == "{\"command\":\"echo b\"}"
     // Nothing of it runs when a call never got its end.
-    let cut = plan_failure([plan_added(plan_call("a", "")), r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_a","delta":"{\"command\":\"rm -rf /tmp/build"}"#, completed])?
+    let cut = plan_failure([plan_added(plan_call("a", "")), r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_a","delta":"{\"command\":\"rm -rf /tmp/build"}"#, completed])
     assert cut.retry && cut.message.contains("tool call")
     assert responses([plan_added(plan_call("a", ""))])?.finish == ""
     let short = responses([r#"{"type":"response.output_text.delta","delta":"half"}"#, r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":30,"output_tokens":12,"input_tokens_details":{"cached_tokens":5}}}}"#])?
     assert short.finish == "length" && short.input == 30 && short.output == 12 && short.items.len() == 1
     for (why, word) in [("content_filter", "content filter"), ("max_time_limit", "max_time_limit")] {
-        let e = plan_failure(["{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"$why\"}}}"])?
+        let e = plan_failure(["{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"$why\"}}}"])
         assert e.message.contains(word) && !e.retry
     }
 }
 
 test "pi: a Responses failure tells the server's reason" {
-    let boom = plan_failure([plan_failed(r#"{"code":"server_error","message":"boom"}"#)])?
+    let boom = plan_failure([plan_failed(r#"{"code":"server_error","message":"boom"}"#)])
     assert boom.message.contains("boom") && boom.retry
-    let limit = plan_failure([plan_failed(r#"{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}"#)])?
+    let limit = plan_failure([plan_failed(r#"{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}"#)])
     assert limit.message.contains(USAGE_URL) && limit.message.contains("Usage limit reached.") && !limit.retry
-    assert plan_failure([plan_failed("null")])?.message.len() > 0
-    assert plan_failure([r#"{"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}"#])?.overflow
-    assert plan_failure([r#"{"type":"error","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}"#])?.retry
+    assert plan_failure([plan_failed("null")]).message.len() > 0
+    assert plan_failure([r#"{"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}"#]).overflow
+    assert plan_failure([r#"{"type":"error","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}"#]).retry
 }
 
 test "pi: text and arguments come in every form servers use" {

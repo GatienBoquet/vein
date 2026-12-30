@@ -120,7 +120,8 @@ priv fn git_files(cwd: str, extra: Vec<str>, most: u64, until: u64) -> GitList n
     cmd.args = ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none", "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", cwd.clone(), "ls-files", "-z", "-t", "-s", "-c"]
     for a in extra { cmd.args.push(a.clone()) }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
-    let child = try { std.sys.spawn_io(cmd, options)? } catch { _ => { return out } }
+    // Without git the folders are walked.
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { std.sys.IoError { .. } => { return out } }
     let bytes = std.bytes.Bytes.new()
     let at: u64 = 0
     while out.files.len() < most {
@@ -234,10 +235,10 @@ priv fn walk_files(cwd: str, most: u64, until: u64) -> Vec<str> needs { std.sys.
         let dir = queue[next].path.clone()
         let mine = queue[next].rules
         next += 1
-        let entries = try { std.sys.Fs.list(std.path.join(cwd, dir))? } catch { _ => [] }
+        let entries = std.sys.Fs.list(std.path.join(cwd, dir)) ?? []
         for e in entries {
             if e.name == ".gitignore" && e.kind is .File {
-                let text = try { std.sys.Fs.read_regular_bounded(std.path.join(cwd, "$dir.gitignore"), 1048576)? } catch { _ => std.bytes.Bytes.new() }
+                let text = std.sys.Fs.read_regular_bounded(std.path.join(cwd, "$dir.gitignore"), 1048576) ?? std.bytes.Bytes.new()
                 let here = walk.Ignore.empty()
                 here.add_bytes_tiered(if dir.len() > 0 { dir[0..dir.len() - 1].clone() } else { "" }, .UnderRoot, text.view_of(), .Gitignore)
                 rules.push(IgnoreRules { here, above: mine })
@@ -606,7 +607,7 @@ pub fn list_dir_matches(cwd: str, home: str, query: str, most: u64) -> Vec<str> 
     let first: Vec<str> = []
     let links: Set<str> = Set.new()
     let fold = std.text.lower(name) == name
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+    let entries = std.sys.Fs.list(dir) ?? []
     for e in entries {
         if e.kind is .Other || (e.name.starts_with(".") && !name.starts_with(".")) || plain_name(e.name).is_none() { continue }
         if e.kind is .Symlink { let _ = links.insert(e.name.clone()) }
@@ -623,7 +624,7 @@ pub fn list_dir_matches(cwd: str, home: str, query: str, most: u64) -> Vec<str> 
 }
 
 priv fn leads_to_folder(link: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(link))?.kind is .Dir } catch { _ => false }
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(link))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
 }
 
 /// The input after choosing `path` for `t`, and where the caret goes. A file loses its `@` and gets

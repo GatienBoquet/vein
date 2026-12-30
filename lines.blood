@@ -172,8 +172,7 @@ priv fn inline(mut inl: md.Inlines, bytes: [u8], base: Ink) -> Vec<Vec<Seg>> {
             .Image { dest, .. } => row.push(Seg { text: "[image ${text_of(dest)}] ", ink: .Faint })
             .EndImage => {}
             .Break(kind) => if kind is .Hard {
-                rows.push(row.clone())
-                row.clear()
+                rows.push(std.mem.take(mut row))
             } else {
                 row.push(Seg { text: " ", ink: base })
             }
@@ -239,7 +238,7 @@ priv fn Page.block(mut p: Page, ev: md.Block, source: [u8], mut inl: md.Inlines,
     match ev {
         .Quote(count) => { nest.quotes += count }
         .EndQuote(count) => { nest.quotes -= std.num.min(nest.quotes, count) }
-        .EndList { count, .. } => for _ in 0..count { let _ = try nest.lists.pop() }
+        .EndList { count, .. } => nest.lists.truncate(nest.lists.len() - std.num.min(nest.lists.len(), count))
         .EndItem => {}
         .Item { kind, position, task } => {
             let marker = match kind { .Bullet => "• ", .Ordered(start) => "$start. " }
@@ -765,43 +764,68 @@ pub fn step_line(name: str, args: str) -> str {
 /// Steps of a subagent that are shown while it works.
 const STEPS: u64 = 3
 
+/// How a call stands, with what came of it.
+pub enum CallState {
+    /// It runs, or waits for the user's word.
+    Open
+    Done { text: str }
+    Failed { text: str }
+}
+
+priv fn CallState.ink(o: CallState) -> Ink {
+    match o {
+        .Open => .Warn
+        .Done(_) => .Ok
+        .Failed(_) => .Danger
+    }
+}
+
+/// What the screen knows of a subagent.
+pub struct HelperCall {
+    pub args: str
+    pub steps: Vec<str>
+    pub tokens: u64
+    pub came: CallState
+    /// A script started it.
+    pub inner: bool
+}
+
 /// A subagent: what it is for, what it does right now, and in the end how much that was. `full` shows its task, every step and
 /// its report.
-pub fn Page.helper(mut p: Page, args: str, steps: Vec<str>, tokens: u64, out: Option<str>, is_error: bool, full: bool, inner: bool) {
-    let c = call_view("agent", args)
-    let ink: Ink = if is_error { .Danger } else if out.is_some() { .Ok } else { .Warn }
+pub fn Page.helper(mut p: Page, h: HelperCall, full: bool) {
+    let c = call_view("agent", h.args)
+    let steps = h.steps
     let title = first_lines(visible(c.title), 1).trim().clone()
-    let pad = if inner { "    " } else { "  " }
-    p.para([seg("agent ", if inner { .Quiet } else { .Strong }), seg(title, if inner { .Quiet } else { .Text })], if inner { "  ↳ " } else { "● " }, pad, ink, .None)
+    let pad = if h.inner { "    " } else { "  " }
+    p.para([seg("agent ", if h.inner { .Quiet } else { .Strong }), seg(title, if h.inner { .Quiet } else { .Text })], if h.inner { "  ↳ " } else { "● " }, pad, h.came.ink(), .None)
     if full { for row in visible(c.body).trim().split("\n") { p.para([seg(row, .Quiet)], "$pad│ ", "$pad│ ", .Faint, .None) } }
-    let from = if full { 0 } else if out.is_some() { steps.len() } else { steps.len() - std.num.min(steps.len(), STEPS) }
+    let from = if full { 0 } else if !(h.came is .Open) { steps.len() } else { steps.len() - std.num.min(steps.len(), STEPS) }
     for i in from..steps.len() {
         let line = Page { lines: [], width: p.width }
         line.para([seg(steps[i], .Quiet)], "$pad↳ ", "$pad  ", .Faint, .None)
         if full { p.lines.append_cloned(line.lines) } else { p.lines.push(line.lines[0].clone()) }
     }
-    if steps.len() > 0 || tokens > 0 {
-        p.para([seg("${steps.len()} ${if steps.len() == 1 { "call" } else { "calls" }}${if tokens > 0 { " · ${roughly(tokens)} tokens" } else { "" }}", .Faint)], pad, pad, .Faint, .None)
+    if steps.len() > 0 || h.tokens > 0 {
+        p.para([seg("${steps.len()} ${if steps.len() == 1 { "call" } else { "calls" }}${if h.tokens > 0 { " · ${roughly(h.tokens)} tokens" } else { "" }}", .Faint)], pad, pad, .Faint, .None)
     }
-    let .Some(text) = out else { return }
-    if is_error {
-        p.para([seg(if full { clean(text).trim() } else { first_lines(clean(text), 3).trim() }, .Danger)], pad, pad, .Faint, .None)
-    } else if full {
-        p.blank()
-        p.markdown(text)
+    match h.came {
+        .Open => {}
+        .Failed(text) => p.para([seg(if full { clean(text).trim() } else { first_lines(clean(text), 3).trim() }, .Danger)], pad, pad, .Faint, .None)
+        .Done(text) => if full {
+            p.blank()
+            p.markdown(text)
+        }
     }
 }
 
-/// A tool call and what came of it. `out` is absent while it runs or waits for the user's word, and
-/// then all it will do is shown; `full` shows everything.
-pub fn Page.tool(mut p: Page, name: str, args: str, out: Option<str>, is_error: bool, full: bool) {
+/// A tool call and what came of it. While it is open, all it will do is shown; `full` shows everything.
+pub fn Page.tool(mut p: Page, name: str, args: str, came: CallState, full: bool) {
     let c = call_view(name, args)
-    let ink: Ink = if is_error { .Danger } else if out.is_some() { .Ok } else { .Warn }
-    let most: u64 = if full || out.is_none() { 2000 } else { 10 }
+    let most: u64 = if full || came is .Open { 2000 } else { 10 }
     let first = true
     for row in visible(c.title).split("\n") {
         if first {
-            p.para([seg("${visible(name)} ", .Strong), seg(row, .Text)], "● ", "  ", ink, .None)
+            p.para([seg("${visible(name)} ", .Strong), seg(row, .Text)], "● ", "  ", came.ink(), .None)
         } else {
             p.para([seg(row, .Text)], "  ", "  ", .Faint, .None)
         }
@@ -816,7 +840,11 @@ pub fn Page.tool(mut p: Page, name: str, args: str, out: Option<str>, is_error: 
         if i > 0 { p.para([seg("⋯", .Faint)], "  ", "  ", .Faint, .None) }
         p.change(c.edits[i].old, c.edits[i].new)
     }
-    let .Some(text) = out else { return }
+    let (text, is_error) = match came {
+        .Open => return
+        .Done(text) => (text.clone(), false)
+        .Failed(text) => (text.clone(), true)
+    }
     if name == "bash" || name == "codemode" || is_error {
         let shown = clean(text).trim_end().clone()
         let total = count_lines(shown)

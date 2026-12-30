@@ -206,7 +206,7 @@ priv fn from_mac(program: str) -> Option<Image> needs { std.sys.Fs, std.sys.Proc
     // It prints «data PNGf89504E47...».
     let text = std.text.from_utf8_lossy(ran.out.view_of())
     let .Some(tail) = text.split("PNGf").get_cloned(1) else { return .None }
-    let raw = try { std.enc.hex_decode_vec(tail.split("»")[0])? } catch { _ => { return .None } }
+    let raw = try { std.enc.hex_decode_vec(tail.split("»")[0])? } catch { std.Malformed { .. } => { return .None } }
     picture_of(raw.view_of(), "clipboard")?
 }
 
@@ -331,7 +331,7 @@ priv fn picture_path(word: str) -> Option<str> {
     let path = word.clone()
     if word.starts_with("file://") {
         path = ""
-        try { std.enc.push_percent_decode(mut path, word[7..word.len()])? } catch { _ => { return .None } }
+        try { std.enc.push_percent_decode(mut path, word[7..word.len()])? } catch { std.Malformed { .. } => { return .None } }
         if path.starts_with("localhost/") { path = path[9..path.len()].clone() }
         if path.starts_with("/") && is_windows(path[1..path.len()]) { path = path[1..path.len()].clone() }
         if path.starts_with("wsl") { path = "//$path" }

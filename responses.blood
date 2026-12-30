@@ -28,7 +28,7 @@ pub fn plan_request_body(m: Model, system: str, h: History, extra: Vec<str>) -> 
     if h.wire.len() > 0 { b.push_byte(',') }
     b.push_bytes(h.wire.view_of())
     b.push_byte(']')
-    if m.tools != .None { push_tools(mut b, true, m.tools == .Web, extra) }
+    if m.tools != .None { push_tools(mut b, m, extra) }
     b.push_byte('}')
     b
 }

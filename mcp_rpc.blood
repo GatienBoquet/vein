@@ -25,17 +25,20 @@ pub fn is_json(text: [u8]) -> bool {
 pub fn read_messages(text: [u8]) -> Vec<McpMessage> {
     let out: Vec<McpMessage> = []
     if !is_json(text) { return out }
-    let c = std.json.Cursor.new(text)
-    try {
-        if c.kind()? is .Array {
-            while c.next_elem()? is .Some(e) {
-                if read_message(e)? is .Some(m) { out.push(m.clone()) }
-            }
-        } else if read_message(c)? is .Some(m) {
-            out.push(m.clone())
-        }
-    } catch { std.json.Bad { .. } => {} }
+    // What a server says that is no message of the protocol is passed over, as the rules want it.
+    add_messages(std.json.Cursor.new(text), mut out) ?? ()
     out
+}
+
+priv fn add_messages(found: std.json.Cursor, mut out: Vec<McpMessage>) fails { std.json.Bad } {
+    let c = found
+    if c.kind()? is .Array {
+        while c.next_elem()? is .Some(e) {
+            if read_message(e)? is .Some(m) { out.push(m.clone()) }
+        }
+    } else if read_message(c)? is .Some(m) {
+        out.push(m.clone())
+    }
 }
 
 priv fn read_message(c: std.json.Cursor) -> Option<McpMessage> fails { std.json.Bad } {

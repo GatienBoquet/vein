@@ -213,7 +213,7 @@ pub fn Machine.list(mut m: Machine) -> str {
 pub fn Machine.serve(mut m: Machine, kind: str, name: str, json: str) {
     // What still hangs on answers that came at the end of the last one runs now, and not into this one.
     m.rt.set_deadline(std.perf.now_ns() + COMPUTE)
-    let _ = try m.rt.run_jobs()
+    m.rt.run_jobs() ?? ()
     for id in m.rt.host.open.keys() {
         if m.rt.host.open.remove(id) is .Some(root) { m.rt.unroot(root) }
     }
@@ -359,10 +359,9 @@ priv fn native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.T
             } else { fail rt.type_error("tools.$name takes one object with the arguments") }
             let p = rt.new_promise()
             rt.host.calls += 1
-            let id = rt.host.calls
             let root = rt.root(p)
-            rt.host.open.insert(id, root)
-            rt.host.asked.push(web.Call { id, name, args })
+            rt.host.open.insert(rt.host.calls, root)
+            rt.host.asked.push(web.Call { id: rt.host.calls, name, args })
             p
         }
         PRINT => {

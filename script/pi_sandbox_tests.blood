@@ -41,7 +41,7 @@ test "pi: a tool that does not exist is answered with those that do" {
 
 test "pi: failures of tools can be caught" {
     let code = "try { await tools.read({}); return 'no error' } catch (e) { return [e instanceof Error, e.message] }"
-    assert play(code, { c => .Failed("tool exploded") }) == "[true,\"tool exploded\"]"
+    assert play(code, { _ => .Failed("tool exploded") }) == "[true,\"tool exploded\"]"
     assert gives("const r = await Promise.allSettled([Promise.reject(new Error('n')), 1]); return r.map(x => x.status)") == "[\"rejected\",\"fulfilled\"]"
     assert gives("Promise.reject(new Error('lost')); return 1").contains("not awaited")
 }

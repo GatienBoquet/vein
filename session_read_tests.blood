@@ -17,7 +17,7 @@ priv fn slow_title(raw: [u8]) -> str {
                     }
                 }?
             }
-        } catch { std.json.Bad { .. } => {} }
+        } catch { std.json.Bad { .. } => continue }
     }
     if name.len() > 0 { name } else { prompt }
 }
@@ -52,7 +52,7 @@ priv fn slow_replay(path: str, say: Event -> ()) needs { std.sys.Fs } {
                     slow_item(m, say)?
                 }
             }
-        } catch { std.json.Bad { .. } => {} }
+        } catch { std.json.Bad { .. } => continue }
     }
 }
 
@@ -154,7 +154,7 @@ priv fn slow_open(path: str, mut h: History) -> Session needs { std.sys.Fs } fai
                 s.parent = id
                 s.count += 1
             }
-        } catch { std.json.Bad { .. } => {} }
+        } catch { std.json.Bad { .. } => continue }
     }
     s.torn = raw.len() > 0 && raw[raw.len() - 1] != '\n'
     s

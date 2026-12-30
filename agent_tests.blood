@@ -50,20 +50,23 @@ priv fn serve(listener: std.os.Fd, script: Vec<str>, asked: std.sync.Mutex<Vec<s
             .Ok(fd) => {
                 let line = if n < script.len() { script[n].clone() } else { "500 off script" }
                 n += 1
-                try {
-                    std.sys.Net.set_nonblocking(fd, false)?
-                    let body = read_request(fd)?
-                    asked.with { mut a => a.push(body.clone()) }
-                    if line.len() == 0 {
-                        while !done.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(2)) }
-                    } else {
-                        let reply: view str = line[4..]
-                        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${line[0..3]} X\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: ${reply.len()}\r\n\r\n$reply"))?
-                    }
-                } catch { _ => {} }
+                // A client that has gone away meanwhile is part of some tests.
+                serve_one(fd, line, asked, done) ?? ()
                 std.sys.Net.close(move fd) ?? ()
             }
         }
+    }
+}
+
+priv fn serve_one(fd: std.os.Fd, line: str, asked: std.sync.Mutex<Vec<str>>, done: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    let body = read_request(fd)?
+    asked.with { mut a => a.push(body.clone()) }
+    if line.len() == 0 {
+        while !done.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(2)) }
+    } else {
+        let reply: view str = line[4..]
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${line[0..3]} X\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: ${reply.len()}\r\n\r\n$reply"))?
     }
 }
 

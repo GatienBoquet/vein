@@ -46,6 +46,7 @@ pub struct Unit {
     pub columns: Vec<u32> = []
 }
 pub struct ScopeInfo { pub names: Vec<Key> }
+@derive(Copy)
 pub struct Realm { pub lexical: Value }
 
 priv fn unlazy_closure(mut rt: Runtime, f: Value) {

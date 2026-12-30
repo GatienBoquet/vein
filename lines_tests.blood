@@ -42,7 +42,7 @@ test "an edit shows only what changed" {
 
 test "escape sequences from a tool never reach the terminal" {
     let p = Page { lines: [], width: 60 }
-    p.tool("bash", r#"{"command":"x"}"#, .Some("\x1b[31mred\x1b[0m\ttab"), false, false)
+    p.tool("bash", r#"{"command":"x"}"#, .Done("\x1b[31mred\x1b[0m\ttab"), false)
     assert shown(p) == "● bash x\n  red    tab\n"
 }
 
@@ -139,6 +139,6 @@ test "an answer is laid out anew for another width, or in an empty page" {
 
 test "a long written file shows its first lines and how many there are" {
     let p = Page { lines: [], width: 60 }
-    p.tool("write", r#"{"path":"a.txt","content":"1\n2\n3\n\n5\n6\n7\n8\n9\n\n11\n12\n"}"#, .Some("ok"), false, false)
+    p.tool("write", r#"{"path":"a.txt","content":"1\n2\n3\n\n5\n6\n7\n8\n9\n\n11\n12\n"}"#, .Done("ok"), false)
     assert shown(p) == "● write a.txt\n  1\n  2\n  3\n  \n  5\n  6\n  7\n  8\n  9\n  \n  2 more lines\n"
 }

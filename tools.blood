@@ -74,7 +74,7 @@ priv fn read_edits(c: std.json.Cursor) -> Vec<Edit> fails { std.json.Bad } {
 }
 
 priv fn add_edits(given: std.json.Cursor, mut out: Vec<Edit>) fails { std.json.Bad } {
-    let list = given.clone()
+    let list = given
     if list.kind()? is .Object { out.push(read_edit(list)?); return }
     while list.next_elem()? is .Some(e) { out.push(read_edit(e)?) }
 }

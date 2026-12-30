@@ -5,6 +5,7 @@ namespace vein
 ///
 /// `Text` prints the final answer, `Json` an event per line, and `Live` the reply as it arrives
 /// with a line on standard error for each tool call.
+@derive(Copy)
 pub enum Output { Text, Json, Live }
 
 pub fn print_event(mode: Output, e: Event) needs { std.sys.Stdio } {

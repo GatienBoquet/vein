@@ -162,9 +162,8 @@ priv fn call_accessor(mut rt: Runtime, f: Value, o: Value, x: Value, get: bool) 
         rt.terminated = true
         fail rt.range_error("Maximum call stack size exceeded")
     }
-    // Match the native window's resource and realm checks. Only skip
+    // Match the native window's resource checks. Only skip
     // building that window for reads which cannot allocate or run code.
-    let raw = rt.heap[f.ix() + 2]
     if get && rt.class_of(o) == CLASS_TYPED_ARRAY && quick_number(rt, f) == Q_TYPED_LENGTH { return Value.uint(typed_length(rt, o)) }
     rt.top = top + 2 + argc
     defer { rt.top = top }

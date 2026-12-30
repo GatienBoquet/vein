@@ -39,7 +39,7 @@ export async function answer(message, ask) {
     case "asks": return { result: text(JSON.stringify([await ask("ping"), await ask("roots/list")])) };
     case "notes": return { result: text(notes.join(",")) };
     case "die": process.stderr.write("fatal: out of cheese\n", () => process.exit(3)); return;
-    case "die.later": setTimeout(() => process.exit(0), 50); return { result: text("bye") };
+    case "die.later": setTimeout(() => process.exit(0), 50); return { result: text(String(process.pid)) };
     default: return { error: { code: -32602, message: `no tool ${params.name}` } };
   }
 }

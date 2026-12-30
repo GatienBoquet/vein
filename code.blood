@@ -236,8 +236,7 @@ priv fn Agent.script_tools(a: Agent) -> Vec<script.Tool> {
 priv fn script_tool(spec: str) -> script.Tool {
     let bytes = std.bytes.of_str(spec)
     let c = std.json.Cursor.new(bytes.view_of())
-    let name = try { c.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
-    script.Tool { name, about: spec.clone() }
+    script.Tool { name: opt_text(c, "name"), about: spec.clone() }
 }
 
 /// `read` for a script: all of the file unless it asks for a part, and no notes in between, as a program can make use of

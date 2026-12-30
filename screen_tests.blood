@@ -265,7 +265,7 @@ test "a question about a long call shows where the call starts" {
     assert seen(mut s).contains("harmless")
 }
 
-priv fn write_asks(path: str, cwd: str) -> bool needs { std.sys.Fs } { needs_word("write", "{\"path\":\"$path\",\"content\":\"\"}", cwd) }
+priv fn write_asks(path: str, cwd: str) -> bool needs { std.sys.Fs } { needs_word("write", "{\"path\":\"$path\",\"content\":\"\"}", Place { cwd: cwd.clone() }) }
 
 test "changes that may lead out of the folder, or that programs run, need the user's word" {
     provide { std.sys.Host } {
@@ -282,11 +282,11 @@ test "changes that may lead out of the folder, or that programs run, need the us
 
 test "what needs the user's word" {
     provide { std.sys.MemFs } {
-    assert needs_word("bash", "{}", "/w")
-    assert !needs_word("read", r#"{"path":"/etc/x"}"#, "/w")
-    assert !needs_word("write", r#"{"path":"a.txt"}"#, "/w") && !needs_word("edit", r#"{"path":"/w/a","edits":[]}"#, "/w")
-    assert needs_word("write", r#"{"path":"/etc/x"}"#, "/w") && needs_word("write", r#"{"path":"../x"}"#, "/w")
-    assert needs_word("write", r#"{"path":"/wide/x"}"#, "/w")
+    assert needs_word("bash", "{}", Place { cwd: "/w" })
+    assert !needs_word("read", r#"{"path":"/etc/x"}"#, Place { cwd: "/w" })
+    assert !needs_word("write", r#"{"path":"a.txt"}"#, Place { cwd: "/w" }) && !needs_word("edit", r#"{"path":"/w/a","edits":[]}"#, Place { cwd: "/w" })
+    assert needs_word("write", r#"{"path":"/etc/x"}"#, Place { cwd: "/w" }) && needs_word("write", r#"{"path":"../x"}"#, Place { cwd: "/w" })
+    assert needs_word("write", r#"{"path":"/wide/x"}"#, Place { cwd: "/w" })
     }
 }
 

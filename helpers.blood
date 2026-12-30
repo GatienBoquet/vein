@@ -38,7 +38,7 @@ priv fn ask_booth(ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, tu
         let word = words.recv()?
         let _ = turn.send(true)
         word
-    } catch { _ => .No { why: STOPPED } }
+    } catch { std.sync.ChannelClosed {} => .No { why: STOPPED } }
 }
 
 /// The agent as a subagent starts: the same but for the conversation. It can't start others.
@@ -171,7 +171,7 @@ pub fn Agent.run_helpers(a: Agent, calls: Vec<ToolCall>, from: u64, to: u64, say
 priv fn gather_helpers(calls: Vec<ToolCall>, from: u64, count: u64, ends: std.sync.Channel<End>, words: std.sync.Channel<Word>, mut outs: Vec<Option<ToolOut>>, say: Event -> (), allow: (str, str, Option<str>) -> Word) {
     let left = count
     while left > 0 {
-        let e = try { ends.recv()? } catch { _ => return }
+        let e = try { ends.recv()? } catch { std.sync.ChannelClosed {} => return }
         if e is .Over { id, answer } {
             let out = report_of(answer)
             end_call(calls[id.to_u64()], out, say)

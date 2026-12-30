@@ -1,5 +1,10 @@
 namespace vein
 
+priv fn is_trusted(config: str, cwd: str) -> Option<bool> needs { std.sys.Fs } {
+    let real = real_path(cwd)
+    is_trusted_within(config, real, git_root(real))
+}
+
 priv fn skill_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
     std.sys.Fs.write(path, std.bytes.of_str(text))?
@@ -22,7 +27,7 @@ test "skills are found in every place, the nearest first" {
         skill_put("/cfg/skills/group/deep/SKILL.md", skill_file("deep", "d"))?
         skill_put("/cfg/skills/group/deep/inner/SKILL.md", skill_file("inner", "d"))?
         skill_put("/cfg/skills/.git/x/SKILL.md", skill_file("x", "d"))?
-        let l = Library.load("/cfg", "/home", "/w/repo/a")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w/repo/a" }, true)
         assert skill_names(l) == "here root deep shared"
         assert l.warnings.len() == 0
         assert l.skills[2].path == "/cfg/skills/group/deep/SKILL.md"
@@ -33,14 +38,14 @@ test "without a repository only the working directory counts" {
     provide { std.sys.MemFs } {
         skill_put("/w/.agents/skills/up/SKILL.md", skill_file("up", "d"))?
         skill_put("/w/a/.agents/skills/here/SKILL.md", skill_file("here", "d"))?
-        assert skill_names(Library.load("/cfg", "/home", "/w/a")) == "here"
+        assert skill_names(Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w/a" }, true)) == "here"
         assert project_root("/w/a") == "/w/a"
     }
 }
 
 test "nothing at all gives an empty library" {
     provide { std.sys.MemFs } {
-        let l = Library.load("/cfg", "", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "", cwd: "/w" }, true)
         assert l.skills.len() == 0 && l.templates.len() == 0 && l.warnings.len() == 0
         assert l.prompt() == ""
     }
@@ -50,7 +55,7 @@ test "the nearest skill of a name wins, with a warning" {
     provide { std.sys.MemFs } {
         skill_put("/w/.vein/skills/pdf/SKILL.md", skill_file("pdf", "project"))?
         skill_put("/cfg/skills/pdf/SKILL.md", skill_file("pdf", "own"))?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert l.skills.len() == 1 && l.skills[0].description == "project"
         assert l.warnings.len() == 1 && l.warnings[0].contains("/cfg/skills/pdf/SKILL.md is not loaded")
     }
@@ -61,7 +66,7 @@ test "names come from the file, or else from the folder" {
         skill_put("/cfg/skills/a/SKILL.md", skill_file("other", "d"))?
         skill_put("/cfg/skills/b c/SKILL.md", "---\ndescription: d\n---\n")?
         skill_put("/cfg/skills/d/SKILL.md", skill_file("My Tools", "d"))?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert skill_names(l) == "other b-c My-Tools" && l.warnings.len() == 0
     }
 }
@@ -73,7 +78,7 @@ test "files that are no skills are named in a warning" {
         skill_put("/cfg/skills/c/SKILL.md", "---\nname: c\ndescription: never closed\n")?
         skill_put("/cfg/skills/d/SKILL.md", "")?
         skill_put("/cfg/skills/SKILL.md", skill_file("top", "d"))?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert l.skills.len() == 0 && l.warnings.len() == 5
         assert l.warnings[0].contains("a folder of its own")
         assert l.warnings[1].contains("/cfg/skills/a/SKILL.md") && l.warnings[1].contains("description")
@@ -87,7 +92,7 @@ test "byte order mark, Windows line ends and odd bytes" {
         bytes.push(255)
         skill_put("/cfg/skills/x/SKILL.md", "")?
         std.sys.Fs.write("/cfg/skills/x/SKILL.md", bytes)?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert skill_names(l) == "win x" && l.skills[0].description == "one two"
         assert (l.expand("/skill:win")? ?? "").contains("\n\nBody\nmore\n</skill>")
         assert l.expand("/skill:x")?.is_some()
@@ -119,7 +124,7 @@ test "a skill can be kept from the model" {
     provide { std.sys.MemFs } {
         skill_put("/cfg/skills/a/SKILL.md", "---\ndescription: secret\ndisable-model-invocation: true\n---\nBody")?
         skill_put("/cfg/skills/b/SKILL.md", "---\ndescription: open\ndisable-model-invocation: false\n---\nBody")?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert l.skills[0].hidden && !l.skills[1].hidden
         assert !l.prompt().contains("secret") && l.prompt().contains("open")
         assert l.expand("/skill:a")?.is_some()
@@ -139,7 +144,7 @@ test "long descriptions are cut between characters" {
     provide { std.sys.MemFs } {
         skill_put("/cfg/skills/a/SKILL.md", skill_file("a", std.text.repeat("é", 1500)))?
         skill_put("/cfg/skills/b/SKILL.md", skill_file("b", std.text.repeat("é", 1024)))?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert l.skills[0].description == "${std.text.repeat("é", 1023)}…"
         assert l.skills[1].description == std.text.repeat("é", 1024) && l.warnings.len() == 1
     }
@@ -161,7 +166,7 @@ test "linked folders work, once each and without loops" {
         std.sys.Fs.symlink("..", "$root/cfg/skills/up")?
         std.sys.Fs.symlink(".", "$root/cfg/skills/self")?
         std.sys.Fs.symlink("$root/nowhere", "$root/cfg/skills/gone")?
-        let l = Library.load("$root/cfg", "$root/home", "$root/files")
+        let l = Library.load_trusted(Place { config: "$root/cfg", home: "$root/home", cwd: "$root/files" }, true)
         assert skill_names(l) == "one three two" && l.warnings.len() == 0
         assert l.skills[0].path == "$root/cfg/skills/one/SKILL.md"
     }
@@ -175,7 +180,7 @@ test "a pipe in place of a file does not stop the start" {
         std.sys.Fs.make_dir_all("$root/skills/a")?
         std.sys.Fs.make_dir_all("$root/prompts")?
         assert !run_tool("bash", "{\"command\":\"mkfifo $root/skills/a/SKILL.md $root/prompts/a.md\"}").is_error
-        let l = Library.load(root, "", root)
+        let l = Library.load_trusted(Place { config: root.clone(), home: "", cwd: root.clone() }, true)
         assert l.skills.len() == 0 && l.templates.len() == 0
     }
 }
@@ -184,7 +189,7 @@ test "a search through too many folders stops with a warning" {
     provide { std.sys.MemFs } {
         for i in 0..MAX_SKILL_FOLDERS + 50 { std.sys.Fs.make_dir_all("/cfg/skills/f$i")? }
         skill_put("/cfg/skills/z/SKILL.md", skill_file("z", "d"))?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert l.skills.len() == 0 && l.warnings.len() == 1 && l.warnings[0].contains("more than")
     }
 }
@@ -192,7 +197,7 @@ test "a search through too many folders stops with a warning" {
 test "a skill is put before the user's words" {
     provide { std.sys.MemFs } {
         skill_put("/cfg/skills/pdf/SKILL.md", "---\nname: pdf\ndescription: d\n---\n\nUse $$1 as is.\n")?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         let full = l.expand("/skill:pdf  read \"a b\"\nnow ")? ?? ""
         assert full.contains("file=\"/cfg/skills/pdf/SKILL.md\"") && full.contains("start from /cfg/skills/pdf.")
         assert full.contains("Use $$1 as is.\n</skill>\n\nread \"a b\"\nnow") && !full.contains("description")
@@ -215,7 +220,7 @@ test "templates and what is said about them" {
         skill_put("/cfg/prompts/notes.txt", "x")?
         skill_put("/cfg/prompts/deep/inner.md", "x")?
         skill_put("/w/.vein/prompts/plain.md", "Nearer")?
-        let l = Library.load("/cfg", "/home", "/w")
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w" }, true)
         assert l.templates.len() == 2 && l.warnings.len() == 1
         assert l.templates[0].body == "Nearer" && l.templates[1].hint == "[focus]"
         assert l.templates[1].description == "Look it over" && l.templates[0].description == "Nearer"
@@ -256,9 +261,9 @@ test "an untrusted project adds nothing" {
         skill_put("/w/.agents/skills/a/SKILL.md", skill_file("a", "d"))?
         skill_put("/w/sub/.vein/prompts/p.md", "x")?
         skill_put("/cfg/skills/a/SKILL.md", skill_file("a", "own"))?
-        assert Library.project_paths("/w/sub") == ["/w/sub/.vein/prompts", "/w/.agents/skills"]
-        assert Library.project_paths("/elsewhere") == []
-        let l = Library.load_trusted("/cfg", "/home", "/w/sub", false)
+        assert Library.project_paths(Place { cwd: "/w/sub" }) == ["/w/sub/.vein/prompts", "/w/.agents/skills"]
+        assert Library.project_paths(Place { cwd: "/elsewhere" }) == []
+        let l = Library.load_trusted(Place { config: "/cfg", home: "/home", cwd: "/w/sub" }, false)
         assert l.templates.len() == 0 && l.skills.len() == 1 && l.skills[0].description == "own"
         assert l.warnings.len() == 0
     }
@@ -268,9 +273,9 @@ test "the user's own folders are not the project's" {
     provide { std.sys.MemFs } {
         skill_put("/home/.agents/skills/a/SKILL.md", skill_file("a", "d"))?
         skill_put("/home/.vein/skills/b/SKILL.md", skill_file("b", "d"))?
-        assert Library.project_paths("/home").len() == 2
-        assert Library.project_paths("/home", "/home/.vein", "/home") == []
-        assert skill_names(Library.load_trusted("/home/.vein", "/home", "/home", false)) == "b a"
+        assert Library.project_paths(Place { cwd: "/home" }).len() == 2
+        assert Library.project_paths(Place { cwd: "/home", config: "/home/.vein", home: "/home" }) == []
+        assert skill_names(Library.load_trusted(Place { config: "/home/.vein", home: "/home", cwd: "/home" }, false)) == "b a"
     }
 }
 
