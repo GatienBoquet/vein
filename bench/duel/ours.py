@@ -40,7 +40,7 @@ def fresh(w,long=False):
     shutil.copytree(f"{T}/long/{w}/home" if long else home(w),HOME,symlinks=True); shutil.copytree(f"{T}/long/{w}/w" if long else P,DIR,symlinks=True)
     if w=="crush": put(f"{DIR}/.crush/init","")  # no question about setting up the project
 def once(c,check):
-    subprocess.run([f"{B}/run-static",f"{T}/m"]+c,cwd=DIR,env=ENV,stdin=subprocess.DEVNULL,stdout=open(f"{T}/out","wb"),stderr=subprocess.STDOUT,timeout=120)
+    subprocess.run([f"{B}/run-static",f"{T}/m"]+c,cwd=DIR,env=ENV,stdin=subprocess.DEVNULL,stdout=open(f"{T}/out","wb"),stderr=subprocess.STDOUT,timeout=120,check=True)
     w,cpu,rss,s=map(float,open(f"{T}/m").read().split()); out=open(f"{T}/out",errors="replace").read(); assert s==0 and check(out),(c,s,out[-900:]); return w,cpu,rss
 def replies(d,row=1,col=1):
     out=b""
