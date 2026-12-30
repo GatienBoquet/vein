@@ -1,6 +1,6 @@
 {
   "name": "vein-agent",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "A fast coding agent for the terminal: one 8 MB program that works with a ChatGPT plan, an API key or a local model",
   "keywords": ["ai", "agent", "coding-agent", "cli", "terminal", "chatgpt", "openai", "mcp", "blood"],
   "homepage": "https://github.com/GatienBoquet/vein#readme",
