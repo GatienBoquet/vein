@@ -9,6 +9,11 @@ test "lines are counted without a phantom last one" {
     assert count_lines("a\nb") == 2
 }
 
+test "head drops both bytes of the final CRLF" {
+    assert keep_head("a\r\nb", 1, 8).text == "a"
+    assert keep_head("a\r\nb", 2, 1).text == "a"
+}
+
 test "head keeps whole lines within both limits" {
     let c = keep_head("a\nb\nc\n", 2, 100)
     assert c.text == "a\nb" && c.kept_lines == 2 && c.total_lines == 3 && c.truncated

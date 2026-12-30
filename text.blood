@@ -31,10 +31,11 @@ pub fn keep_head(s: str, max_lines: u64, max_bytes: u64) -> Cut {
     let lines: u64 = 0
     let end: u64 = 0
     let i: u64 = 0
-    while i < s.len() && i <= max_bytes && lines < max_lines {
+    while i < s.len() && lines < max_lines {
+        if i > max_bytes && !(i - 1 == max_bytes && s.byte(i - 1) == '\r') { break }
         if s.byte(i) == '\n' {
             lines += 1
-            end = i
+            end = if i > 0 && s.byte(i - 1) == '\r' { i - 1 } else { i }
         }
         i += 1
     }
