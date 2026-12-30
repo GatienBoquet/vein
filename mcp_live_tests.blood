@@ -140,8 +140,7 @@ test "a call that takes too long is given up and the server told" {
 }
 
 /// What a call gives when the user stops it after 300 ms.
-priv fn interrupted(h: Hub, name: str) -> ToolOut
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn interrupted(h: Hub, name: str) -> ToolOut needs { Serving, std.tasks.Tasks } {
     scope {
         let call = fork { h.call(name, r#"{"ms":2000}"#) }
         std.sys.Clock.sleep(std.time.millis(300))
@@ -166,8 +165,7 @@ priv fn jot(log: std.sync.Mutex<str>, what: str) { log.with { mut l => l.push(wh
 
 /// Runs the calls (server, tool and arguments) as one batch and tells what happened, with the ids
 /// of the calls. The tool `refuses` is not allowed, and `stop_at` presses stop.
-priv fn batch(h: Hub, calls: Vec<(str, str, str)>, stop_at: str) -> (str, Vec<ToolOut>)
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+priv fn batch(h: Hub, calls: Vec<(str, str, str)>, stop_at: str) -> (str, Vec<ToolOut>) needs { Working } {
     let list: Vec<ToolCall> = []
     let a = Agent { model: Model { base_url: "", key: "", id: "" }, system: "", history: History.new(), session: Session.none(), hub: h.clone() }
     for c in calls { list.push(call_of("${list.len()}", "mcp__${c.0}__${c.1}", c.2)) }

@@ -180,8 +180,8 @@ test "errors that mean the conversation is too long" {
     ] {
         assert is_overflow(status, body)
         let e = chat_error(status, body)
-        assert e.overflow && !e.retry
-        assert plan_error(status, body).overflow && !plan_error(status, body).retry
+        assert e.overflows() && !e.passes()
+        assert plan_error(status, body).overflows() && !plan_error(status, body).passes()
     }
 }
 
@@ -202,8 +202,8 @@ test "errors that a shorter conversation would not cure" {
         (503, ""), (400, "{}")
     ] {
         assert !is_overflow(status, body)
-        assert !chat_error(status, body).overflow && !plan_error(status, body).overflow
-        assert chat_error(status, body).retry == ((status == 429 && !body.contains("usage_limit")) || status >= 500 || status == 0)
+        assert !chat_error(status, body).overflows() && !plan_error(status, body).overflows()
+        assert chat_error(status, body).passes() == ((status == 429 && !body.contains("usage_limit")) || status >= 500 || status == 0)
     }
 }
 
@@ -220,7 +220,7 @@ test "a refused thinking level says how to change it" {
     let other = chat_error(400, r#"{"error":{"message":"bad tool"}}"#)
     assert with_advice(model("max"), other).message == other.message
     let long = with_advice(model("max"), chat_error(400, r#"{"error":{"code":"context_length_exceeded"}}"#))
-    assert long.overflow && !long.retry && !long.message.contains("/thinking")
+    assert long.overflows() && !long.passes() && !long.message.contains("/thinking")
 }
 
 test "thinking text stays out of the answer" {
@@ -274,7 +274,7 @@ test "errors are told in the server's sentence, not its JSON" {
     let m = model("")
     m.key = NO_KEY.clone()
     assert with_advice(m, chat_error(401, refused)).message.starts_with("The server wants an API key: set OPENAI_API_KEY.")
-    assert no_answer(http.RequestError.Connect { detail: "h:1: Connection refused" }).starts_with("No connection to h:1: Connection refused. Check")
+    assert no_answer(http.RequestError.Connect { detail: "h:1: Connection refused" }).message.starts_with("No connection to h:1: Connection refused. Check")
 }
 
 test "read and edit point to codemode only where it is offered" {

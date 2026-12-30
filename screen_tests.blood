@@ -49,9 +49,9 @@ test "a prompt is sent, and with Alt-Enter or Ctrl-Q the next ones wait their tu
     let _ = s.input.insert("and this")
     assert pressed(mut s, 'q', terminal.MOD_CTRL).len() == 0 && s.input.is_empty()
     assert seen(mut s).contains("afterwards then this")
-    assert prompt_in(s.update(Msg.Done { error: "" })) == "then this" && s.busy
-    assert prompt_in(s.update(Msg.Done { error: "" })) == "and this"
-    assert s.update(Msg.Done { error: "" }).len() == 0 && !s.busy
+    assert prompt_in(s.update(Msg.Done { error: .None })) == "then this" && s.busy
+    assert prompt_in(s.update(Msg.Done { error: .None })) == "and this"
+    assert s.update(Msg.Done { error: .None }).len() == 0 && !s.busy
 }
 
 test "a message sent while the agent works goes into the task and shows once it was taken" {
@@ -65,7 +65,7 @@ test "a message sent while the agent works goes into the task and shows once it 
     let _ = s.update(Msg.Agent { event: Event.User { text: "faster, expanded", images: 0 } })
     let after = seen(mut s)
     assert after.contains("› faster") && !after.contains("next step") && !after.contains("expanded")
-    assert s.update(Msg.Done { error: "" }).len() == 0
+    assert s.update(Msg.Done { error: .None }).len() == 0
 }
 
 test "messages the task never took become the next prompt, before the queue" {
@@ -77,9 +77,9 @@ test "messages the task never took become the next prompt, before the queue" {
     let _ = pressed(mut s, terminal.KEY_ENTER, terminal.MOD_ALT)
     let _ = s.update(Msg.Agent { event: Event.User { text: "one", images: 0 } })
     let _ = typed(mut s, "three")
-    assert prompt_in(s.update(Msg.Done { error: "" })) == "two\n\nthree"
-    assert prompt_in(s.update(Msg.Done { error: "" })) == "later"
-    assert s.update(Msg.Done { error: "" }).len() == 0
+    assert prompt_in(s.update(Msg.Done { error: .None })) == "two\n\nthree"
+    assert prompt_in(s.update(Msg.Done { error: .None })) == "later"
+    assert s.update(Msg.Done { error: .None }).len() == 0
 }
 
 test "a stop gives waiting messages back, before what is being typed, with their pictures" {
@@ -92,7 +92,7 @@ test "a stop gives waiting messages back, before what is being typed, with their
     let _ = s.input.insert("draft")
     let stop = pressed(mut s, terminal.KEY_ESCAPE, 0)
     assert stop.len() == 1 && stop[0] is .Stop
-    assert s.update(Msg.Done { error: "Interrupted by the user." }).len() == 0
+    assert s.update(Msg.Done { error: .Some(stopped()) }).len() == 0
     assert s.input.text() == "two\n\nthree\n\ndraft" && !s.busy && s.images.len() == 1
 }
 
@@ -103,7 +103,7 @@ test "a prompt that never reached the agent comes back too" {
     assert seen(mut s).contains("Waiting for the MCP servers")
     let _ = typed(mut s, "second")
     let _ = s.update(Msg.Unsent)
-    let _ = s.update(Msg.Done { error: "Interrupted by the user." })
+    let _ = s.update(Msg.Done { error: .Some(stopped()) })
     assert s.input.text() == "first\n\nsecond" && !seen(mut s).contains("› first\n")
 }
 
@@ -141,7 +141,7 @@ test "no message is lost or doubled, whatever the timing" {
                 }
                 3 => if running {
                     running = false
-                    events.push(Msg.Done { error: if x % 3 == 0 { "stopped" } else { "" } })
+                    events.push(Msg.Done { error: if x % 3 == 0 { .Some(stopped()) } else { .None } })
                 }
                 // The screen gets to its next message, maybe long after it was sent.
                 _ => if events.try_remove(0) is .Some(m) { out = s.update(m.clone()) }
@@ -161,7 +161,7 @@ test "no message is lost or doubled, whatever the timing" {
         for _ in 0..200 {
             if running {
                 running = false
-                events.push(Msg.Done { error: "" })
+                events.push(Msg.Done { error: .None })
             }
             let next = events.try_remove(0)
             let out = if next is .Some(m) { s.update(m.clone()) } else if !s.input.is_empty() { pressed(mut s, terminal.KEY_ENTER, 0) } else { break }
@@ -331,7 +331,7 @@ test "slash commands and the model picker" {
     assert seen(mut s).contains("/resume")
     let ask = pressed(mut s, terminal.KEY_ENTER, 0)
     assert ask[0] is .Aid { aid: .Models { show: true } }
-    let _ = s.update(Msg.Models { names: [ModelInfo { id: "alpha", efforts: [] }, ModelInfo { id: "beta", window: 128000, efforts: ["low", "high"] }], error: "", show: true })
+    let _ = s.update(Msg.Models { names: [ModelInfo { id: "alpha", efforts: [] }, ModelInfo { id: "beta", window: 128000, efforts: ["low", "high"] }], error: .None, show: true })
     assert seen(mut s).contains("beta  128k")
     let _ = pressed(mut s, 'b', 0)
     let _ = pressed(mut s, 'e', 0)
@@ -346,9 +346,9 @@ test "the model picker opens only for whoever still waits for it" {
     let _ = pressed(mut s, 'l', terminal.MOD_CTRL)
     assert seen(mut s).contains("Asking for the models")
     let _ = pressed(mut s, terminal.KEY_ESCAPE, 0)
-    let _ = s.update(Msg.Models { names, error: "", show: true })
+    let _ = s.update(Msg.Models { names, error: .None, show: true })
     assert !seen(mut s).contains("Filter") && s.window == 8000
-    let _ = s.update(Msg.Models { names: [], error: "HTTP 500", show: false })
+    let _ = s.update(Msg.Models { names: [], error: .Some("HTTP 500"), show: false })
     assert !seen(mut s).contains("HTTP 500")
 }
 
@@ -367,7 +367,7 @@ test "a menu lets go on Esc, and Tab takes its row" {
 
 test "Shift-Tab goes through the levels the model has" {
     let s = fresh()
-    let _ = s.update(Msg.Models { names: [ModelInfo { id: "m1", efforts: ["low", "high"] }], error: "", show: false })
+    let _ = s.update(Msg.Models { names: [ModelInfo { id: "m1", efforts: ["low", "high"] }], error: .None, show: false })
     let order: Vec<str> = []
     for _ in 0..3 {
         let _ = pressed(mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
@@ -411,7 +411,7 @@ test "a compaction can be stopped, and its summary opens with Ctrl-O" {
     assert seen(mut s).contains("Compacting the conversation")
     assert pressed(mut s, terminal.KEY_ESCAPE, 0)[0] is .Stop
     let _ = s.update(Msg.Agent { event: Event.Compacted { summary: "We built **it**.", before: 90000, after: 12500 } })
-    let _ = s.update(Msg.Done { error: "" })
+    let _ = s.update(Msg.Done { error: .None })
     let short = seen(mut s)
     assert short.contains("90k to 12.5k tokens") && !short.contains("We built") && short.contains("12.5k/100k tokens")
     let _ = pressed(mut s, 'o', terminal.MOD_CTRL)
@@ -433,7 +433,7 @@ test "pictures wait above the input and go with the next message" {
     // Enter before the picture is there waits for it.
     assert typed(mut s, "what is this").len() == 0 && !s.busy
     assert seen(mut s).contains("Fetching a picture")
-    let out = s.update(Msg.Pictures { images: [picture("clipboard")], error: "", pasted: "" })
+    let out = s.update(Msg.Pictures { images: [picture("clipboard")], error: .None, pasted: "" })
     assert prompt_in(out) == "what is this" && s.images.len() == 0
     assert seen(mut s).contains("[1 picture]")
     s = fresh()
@@ -447,9 +447,9 @@ test "a picture that fails leaves the message where it was" {
     let s = fresh()
     let _ = pressed(mut s, 'v', terminal.MOD_ALT)
     let _ = typed(mut s, "look")
-    assert s.update(Msg.Pictures { images: [], error: "There is no picture on the clipboard.", pasted: "" }).len() == 0
+    assert s.update(Msg.Pictures { images: [], error: .Some("There is no picture on the clipboard."), pasted: "" }).len() == 0
     assert s.input.text() == "look" && seen(mut s).contains("no picture on the clipboard")
-    let _ = s.update(Msg.Pictures { images: [], error: "x is not a picture.", pasted: " /tmp/x.png" })
+    let _ = s.update(Msg.Pictures { images: [], error: .Some("x is not a picture."), pasted: " /tmp/x.png" })
     assert s.input.text() == "look /tmp/x.png"
 }
 
@@ -464,7 +464,7 @@ test "templates and skills are in the menu and go to the agent, unknown commands
     let _ = pressed(mut s, terminal.KEY_TAB, 0)
     assert prompt_in(typed(mut s, "read a.pdf")) == "/skill:pdf read a.pdf"
     assert steered(typed(mut s, "/review now")) == "/review now"
-    let _ = s.update(Msg.Done { error: "x" })
+    let _ = s.update(Msg.Done { error: .Some(ChatError { message: "x" }) })
     s.input.clear()
     assert typed(mut s, "/nope").len() == 0 && s.input.text() == "/nope"
     s.input.clear()
@@ -475,7 +475,7 @@ test "a command typed after an exclamation mark" {
     let s = fresh()
     assert typed(mut s, "!ls -l")[0] is .Job { job: .Shell { command: "ls -l", tell: true } }
     assert typed(mut s, "!pwd").len() == 0 && s.input.text() == "!pwd"
-    let _ = s.update(Msg.Done { error: "" })
+    let _ = s.update(Msg.Done { error: .None })
     s.input.clear()
     assert typed(mut s, "!! pwd")[0] is .Job { job: .Shell { command: "pwd", tell: false } }
 }
@@ -531,7 +531,7 @@ test "files are asked for once, listed after an @, and asked for again when a ta
     let _ = pressed(mut s, 'a', 0)
     assert pressed(mut s, terminal.KEY_ENTER, 0).len() == 0 && s.input.text() == "see src/main.rs "
     assert prompt_in(pressed(mut s, terminal.KEY_ENTER, 0)) == "see src/main.rs"
-    assert s.update(Msg.Done { error: "" })[0] is .Aid { aid: .Files }
+    assert s.update(Msg.Done { error: .None })[0] is .Aid { aid: .Files }
 }
 
 test "a first list of files is shown at once, and the whole one takes its place" {
@@ -604,7 +604,7 @@ test "Ctrl-C stops, then clears, then leaves" {
     let s = fresh()
     let _ = typed(mut s, "go")
     assert pressed(mut s, 'c', terminal.MOD_CTRL)[0] is .Stop
-    let _ = s.update(Msg.Done { error: "x" })
+    let _ = s.update(Msg.Done { error: .Some(ChatError { message: "x" }) })
     let _ = s.input.insert("draft")
     assert pressed(mut s, 'c', terminal.MOD_CTRL).len() == 0 && s.input.is_empty()
     // Up brings back what was cleared.
@@ -621,7 +621,7 @@ test "Ctrl-C stops, then clears, then leaves" {
 test "arrows move through a long message, and what is written survives a look at earlier ones" {
     let s = fresh()
     let _ = typed(mut s, "first")
-    let _ = s.update(Msg.Done { error: "" })
+    let _ = s.update(Msg.Done { error: .None })
     let long = "où est l'événement « démarrage » 😅 et pourquoi ça prend autant de temps à chaque fois, voilà"
     let _ = pasted(mut s, long)
     // Two rows at this width.
@@ -691,10 +691,10 @@ test "a session shows and names a command the user ran as it was typed" {
 test "a server without models, or without an answer, leaves a way to choose one" {
     let s = Screen.new("", "~/x", false)
     let _ = s.begin(false)
-    let _ = s.update(Msg.Models { names: [], error: "", show: true })
+    let _ = s.update(Msg.Models { names: [], error: .None, show: true })
     assert seen(mut s).contains("/model NAME") && !seen(mut s).contains("Nothing matches")
     let _ = typed(mut s, "/model")
-    let _ = s.update(Msg.Models { names: [], error: "No connection.", show: true })
+    let _ = s.update(Msg.Models { names: [], error: .Some("No connection."), show: true })
     assert seen(mut s).contains("/model tries again")
 }
 
@@ -888,11 +888,11 @@ test "a new try takes away its own half answer, never an earlier one" {
     let s = fresh()
     let _ = typed(mut s, "hi")
     let _ = s.update(Msg.Agent { event: Event.Text { delta: "whole answer" } })
-    let _ = s.update(Msg.Done { error: "" })
+    let _ = s.update(Msg.Done { error: .None })
     let _ = typed(mut s, "/compact")
     let _ = s.update(Msg.Agent { event: Event.Retry { message: "No connection.", shown: false } })
     assert seen(mut s).contains("whole answer")
-    let _ = s.update(Msg.Done { error: "" })
+    let _ = s.update(Msg.Done { error: .None })
     let _ = typed(mut s, "more")
     let _ = s.update(Msg.Agent { event: Event.Text { delta: "half" } })
     let _ = s.update(Msg.Agent { event: Event.Retry { message: "No connection.", shown: true } })

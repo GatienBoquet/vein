@@ -84,7 +84,7 @@ pub fn project_of(at: Place, wanted: Wanted) -> Project needs { std.sys.Fs } {
 
 /// Connects the MCP servers of the user, and those of the folder when it is trusted.
 pub fn open_hub(config: str, cwd: str, trusted: bool, env: Vec<(str, str)>) -> Hub
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    needs { Serving, std.sys.Fs, std.tasks.Tasks } {
     Hub.open(load_mcp(config, project_root(cwd), trusted, env), MCP_OPEN_SECS)
 }
 
@@ -109,62 +109,51 @@ priv struct Crew {
 priv struct Kit { library: Library, hub: Hub, plugs: Plugs, trusted: bool }
 
 pub fn run_screen(move a: Agent, mut s: Screen, desk: Desk) -> i32
-    needs {
-        http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio
-        std.sys.Env, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
-    } {
+    needs { Working, std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
     let config = tui.RunConfig { title: "vein" }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let around = Around { env: std.sys.Env.vars(), clip: ClipHost.read(), copy: CopyHost.read() }
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
-    let inbox = std.sync.Channel.new<Msg>(4096)
-    defer std.sync.Channel.release(inbox)
+    let bell = Bell { inbox: std.sync.Channel.new<Msg>(4096), waker: wake.waker() }
+    defer bell.release()
     // The screen fills these, and it must never wait for room.
-    let jobs = std.sync.Channel.unbounded<Job>()
-    defer std.sync.Channel.release(jobs)
-    let aids = std.sync.Channel.unbounded<Aid>()
-    defer std.sync.Channel.release(aids)
-    let steers = std.sync.Channel.unbounded<Input>()
-    defer std.sync.Channel.release(steers)
-    // Who decides about calls, for the task that makes them: a position in `CONSENTS`.
-    let mode = std.sync.Atomic.new(mode_number(s.consent))
-    let answers = std.sync.Channel.unbounded<bool>()
-    defer std.sync.Channel.release(answers)
-    let trust = std.sync.Channel.unbounded<(bool, bool)>()
-    defer std.sync.Channel.release(trust)
+    let wires = Wires {
+        jobs: std.sync.Channel.unbounded<Job>(), aids: std.sync.Channel.unbounded<Aid>(), steers: std.sync.Channel.unbounded<Input>()
+        answers: std.sync.Channel.unbounded<bool>(), trust: std.sync.Channel.unbounded<(bool, bool)>()
+        mode: std.sync.Atomic.new(mode_number(s.consent)), stop: std.sync.Atomic.new(false)
+    }
+    defer wires.release()
     let kits = std.sync.Channel.new<Kit>(1)
     defer std.sync.Channel.release(kits)
-    let stop = std.sync.Atomic.new(false)
-    let waker = wake.waker()
     let model = a.model.clone()
-    if s.trust.len() == 0 { let _ = trust.send((desk.trusted, false)) }
+    if s.trust.len() == 0 { let _ = wires.trust.send((desk.trusted, false)) }
     // Only the worker uses it; the lock is what lets a prompt run beside the task that watches for a stop.
     let crew = std.sync.Mutex.new(Crew { agent: move a, library: Library.none() })
     defer { let _ = std.sync.Mutex.into_inner(move crew) }
     let status = scope {
-        let _ = act(s.begin(desk.list), jobs, aids, steers, answers, mode, trust, stop)
-        let worker = fork { work(crew, desk, jobs, steers, answers, mode, kits, stop, inbox, waker) }
-        let helper = fork { help(model, desk, around, aids, inbox, waker) }
-        let opener = fork { prepare(desk, around, trust, kits, inbox, waker) }
+        let _ = act(s.begin(desk.list), wires)
+        let worker = fork { work(crew, desk, wires, kits, bell) }
+        let helper = fork { help(model, desk, around, wires.aids, bell) }
+        let opener = fork { prepare(desk, around, wires.trust, kits, bell) }
         let status = tui.run(
-            mut rt, mut s, config, wake, inbox,
+            mut rt, mut s, config, wake, bell.inbox,
             { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move m => act(s.update(move m), jobs, aids, steers, answers, mode, trust, stop) },
+            { mut s, move m => act(s.update(move m), wires) },
             { mut s, ev, rx =>
-                let done = act(s.on(ev, rx), jobs, aids, steers, answers, mode, trust, stop)
+                let done = act(s.on(ev, rx), wires)
                 if done is .Quit || !can_wait(ev) { done } else {
-                    if changes_picture(ev) && inbox.len() == 0 { let _ = inbox.try_send(Msg.Seen) }
+                    if changes_picture(ev) && bell.inbox.len() == 0 { let _ = bell.inbox.try_send(Msg.Seen) }
                     .None
                 }
             },
         )
-        stop.store(true, .SeqCst)
-        std.sync.Channel.close(jobs)
-        std.sync.Channel.close(aids)
-        std.sync.Channel.close(answers)
-        std.sync.Channel.close(trust)
-        std.sync.Channel.close(inbox)
+        wires.stop.store(true, .SeqCst)
+        std.sync.Channel.close(wires.jobs)
+        std.sync.Channel.close(wires.aids)
+        std.sync.Channel.close(wires.answers)
+        std.sync.Channel.close(wires.trust)
+        std.sync.Channel.close(bell.inbox)
         // Whatever they wait for no longer matters. A setting still to be saved is saved all the same.
         std.tasks.Task.cancel(move opener)
         std.tasks.Task.cancel(move helper)
@@ -205,8 +194,18 @@ priv fn changes_picture(ev: terminal.Event) -> bool {
     }
 }
 
+priv fn Bell.release(move b: Bell) { std.sync.Channel.release(b.inbox) }
+
+priv fn Wires.release(move w: Wires) {
+    std.sync.Channel.release(w.jobs)
+    std.sync.Channel.release(w.aids)
+    std.sync.Channel.release(w.steers)
+    std.sync.Channel.release(w.answers)
+    std.sync.Channel.release(w.trust)
+}
+
 /// Carries out what the screen asked for.
-priv fn act(todo: Vec<Do>, jobs: std.sync.Channel<Job>, aids: std.sync.Channel<Aid>, steers: std.sync.Channel<Input>, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, trust: std.sync.Channel<(bool, bool)>, stop: std.sync.Atomic<bool>) -> tui.Action
+priv fn act(todo: Vec<Do>, w: Wires) -> tui.Action
     needs { std.sys.Stdio } {
     let quit = false
     for d in todo {
@@ -214,16 +213,16 @@ priv fn act(todo: Vec<Do>, jobs: std.sync.Channel<Job>, aids: std.sync.Channel<A
             .Job(job) => {
                 // A job starts only when the one before is over and the screen has taken back what
                 // that one left here, so nothing is lost and nothing is sent twice.
-                while steers.try_recv().is_ok() {}
-                stop.store(false, .SeqCst)
-                let _ = jobs.send(job.clone())
+                while w.steers.try_recv().is_ok() {}
+                w.stop.store(false, .SeqCst)
+                let _ = w.jobs.send(job.clone())
             }
-            .Aid(aid) => { let _ = aids.send(aid.clone()) }
-            .Steer(input) => { let _ = steers.send(input.clone()) }
-            .Stop => stop.store(true, .SeqCst)
-            .Consent(c) => mode.store(mode_number(c), .SeqCst)
-            .Answer(yes) => { let _ = answers.send(yes) }
-            .Trust { yes, keep } => { let _ = trust.send((yes, keep)) }
+            .Aid(aid) => { let _ = w.aids.send(aid.clone()) }
+            .Steer(input) => { let _ = w.steers.send(input.clone()) }
+            .Stop => w.stop.store(true, .SeqCst)
+            .Consent(c) => w.mode.store(mode_number(c), .SeqCst)
+            .Answer(yes) => { let _ = w.answers.send(yes) }
+            .Trust { yes, keep } => { let _ = w.trust.send((yes, keep)) }
             // The screen draws from this task too, so this never lands inside a frame.
             .Write(text) => std.sys.Stdio.write_out(text) ?? ()
             .Quit => { quit = true }
@@ -232,115 +231,126 @@ priv fn act(todo: Vec<Do>, jobs: std.sync.Channel<Job>, aids: std.sync.Channel<A
     if quit { .Quit } else { .Redraw }
 }
 
+/// The screen's desk for messages, and what wakes it.
+priv struct Bell { inbox: std.sync.Channel<Msg>, waker: terminal.Waker }
+
 /// Puts a message on the screen's desk and wakes it.
-priv fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move m: Msg) needs { terminal.TermWakeSys } {
-    let _ = inbox.send(move m)
-    let _ = waker.wake()
+priv fn tell(bell: Bell, move m: Msg) needs { terminal.TermWakeSys } {
+    let _ = bell.inbox.send(move m)
+    let _ = bell.waker.wake()
+}
+
+/// What the screen's own task tells the others.
+priv struct Wires {
+    jobs: std.sync.Channel<Job>
+    aids: std.sync.Channel<Aid>
+    steers: std.sync.Channel<Input>
+    answers: std.sync.Channel<bool>
+    /// Whether to trust the folder, and whether to keep that.
+    trust: std.sync.Channel<(bool, bool)>
+    /// Who decides about calls, for the task that makes them: a position in `CONSENTS`.
+    mode: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>
 }
 
 /// Gets skills, templates and MCP servers ready once it is known whether the folder is trusted.
-priv fn prepare(desk: Desk, around: Around, trust: std.sync.Channel<(bool, bool)>, kits: std.sync.Channel<Kit>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
-    needs {
-        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys
-    } {
+priv fn prepare(desk: Desk, around: Around, trust: std.sync.Channel<(bool, bool)>, kits: std.sync.Channel<Kit>, bell: Bell)
+    needs { Serving, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys } {
     // The screen needs to feel time pass while its question is open: see `Screen.reply`.
     while trust.len() == 0 {
         if std.tasks.scope_cancelled() { return }
-        tell(inbox, waker, Msg.Tick)
+        tell(bell, Msg.Tick)
         std.tasks.sleep(std.time.millis(100)) ?? ()
     }
     let (trusted, keep) = try { trust.recv()? } catch { std.sync.ChannelClosed {} => return }
     if keep {
-        try { set_trusted(desk.at.config, project_root(desk.at.cwd), trusted)? } catch { e => tell(inbox, waker, Msg.Note { text: e.message.clone(), bad: true }) }
+        try { set_trusted(desk.at.config, project_root(desk.at.cwd), trusted)? } catch { e => tell(bell, Msg.Note { text: e.message.clone(), bad: true }) }
     }
     let library = if desk.wanted.skills { Library.load_trusted(desk.at, trusted) } else { Library.none() }
-    tell(inbox, waker, Msg.Library { library: library.clone() })
+    tell(bell, Msg.Library { library: library.clone() })
     let plugs = if desk.wanted.plugs { Plugs.load(desk.at.config, project_root(desk.at.cwd), PlugRights { project: trusted, free: desk.free }) } else { Plugs {} }
-    tell(inbox, waker, Msg.Plugs { report: plugs.report.clone(), problems: plugs.problems.clone(), commands: plugs.menu(), again: false })
+    tell(bell, Msg.Plugs { report: plugs.report.clone(), problems: plugs.problems.clone(), commands: plugs.menu(), again: false })
     let hub = if desk.wanted.mcp { open_hub(desk.at.config, desk.at.cwd, trusted, around.env) } else { Hub.none() }
-    tell(inbox, waker, Msg.Servers { report: hub.report.clone() })
+    tell(bell, Msg.Servers { report: hub.report.clone() })
     let _ = kits.send(Kit { library, hub, plugs, trusted })
 }
 
 /// Does the agent's jobs one at a time until the screen closes.
-priv fn work(crew: std.sync.Mutex<Crew>, desk: Desk, jobs: std.sync.Channel<Job>, steers: std.sync.Channel<Input>, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, kits: std.sync.Channel<Kit>, stop: std.sync.Atomic<bool>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
-    needs {
-        http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
-        std.tasks.Tasks, terminal.TermWakeSys
-    } {
+priv fn work(crew: std.sync.Mutex<Crew>, desk: Desk, wires: Wires, kits: std.sync.Channel<Kit>, bell: Bell)
+    needs { Working, terminal.TermWakeSys } {
     let pace = Pace { late: std.sync.Channel.new(1), drawn: std.sync.Atomic.new(0u64) }
     defer std.sync.Channel.release(pace.late)
-    if desk.replay { retell(crew, crew.with { c => c.agent.session.path.clone() }, inbox, waker) }
+    if desk.replay { retell(crew, crew.with { c => c.agent.session.path.clone() }, bell) }
     loop {
-        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let job = try { wires.jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
         match job {
             .Prompt { .. } | .Compact { .. } | .Shell { .. } => {
                 let error = race {
-                    run_job(crew, job, desk, steers, answers, mode, kits, pace, inbox, waker),
+                    run_job(crew, job, desk, wires, kits, pace, bell),
                     {
                         let next = std.sys.Clock.now()
-                        while !stop.load(.SeqCst) && !std.tasks.scope_cancelled() {
+                        while !wires.stop.load(.SeqCst) && !std.tasks.scope_cancelled() {
                             let now = std.sys.Clock.now()
                             if now >= next {
-                                tell(inbox, waker, Msg.Tick)
+                                tell(bell, Msg.Tick)
                                 next = now + TICK
                             }
-                            pace.keep(next - now, waker)
+                            pace.keep(next - now, bell.waker)
                         }
-                        STOPPED.clone()
+                        Option<ChatError>.Some(stopped())
                     },
                 }
-                tell(inbox, waker, Msg.Done { error })
+                tell(bell, Msg.Done { error })
             }
             .New => {
                 try {
                     let session = if desk.save { Session.create(desk.dir, desk.at.cwd)? } else { Session.none() }
-                    turn_to(crew, session, History.new(), inbox, waker)
-                } catch { e => tell(inbox, waker, Msg.Note { text: io_message(e), bad: true }) }
+                    turn_to(crew, session, History.new(), bell)
+                } catch { e => tell(bell, Msg.Note { text: io_message(e), bad: true }) }
             }
             .Resume(path) => {
                 try {
                     let h = History.new()
                     let session = Session.open(path, mut h)?
-                    turn_to(crew, session, h, inbox, waker)
-                    retell(crew, path, inbox, waker)
-                } catch { e => tell(inbox, waker, Msg.Note { text: io_message(e), bad: true }) }
+                    turn_to(crew, session, h, bell)
+                    retell(crew, path, bell)
+                } catch { e => tell(bell, Msg.Note { text: io_message(e), bad: true }) }
             }
             .Reload => crew.with { mut c =>
                 if !c.ready && kits.len() > 0 { c.settle(kits) ?? () }
                 if !c.ready {
-                    tell(inbox, waker, Msg.Note { text: "Vein is still getting ready. Try again in a moment.", bad: false })
+                    tell(bell, Msg.Note { text: "Vein is still getting ready. Try again in a moment.", bad: false })
                 } else {
                     c.agent.plugs.close()
                     c.agent.plugs = if desk.wanted.plugs { Plugs.load(desk.at.config, project_root(desk.at.cwd), PlugRights { project: c.trusted, free: desk.free }) } else { Plugs {} }
                     let p = c.agent.plugs
-                    tell(inbox, waker, Msg.Plugs { report: p.report.clone(), problems: p.problems.clone(), commands: p.menu(), again: true })
+                    tell(bell, Msg.Plugs { report: p.report.clone(), problems: p.problems.clone(), commands: p.menu(), again: true })
                 }
             }
             .Name(name) => {
-                try { crew.with { mut c => c.agent.session.rename(name)? } } catch { e => tell(inbox, waker, Msg.Note { text: io_message(e), bad: true }) }
+                try { crew.with { mut c => c.agent.session.rename(name)? } } catch { e => tell(bell, Msg.Note { text: io_message(e), bad: true }) }
             }
         }
     }
 }
 
 /// Puts another conversation in front of the agent, and tells the screen.
-priv fn turn_to(crew: std.sync.Mutex<Crew>, session: Session, history: History, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+priv fn turn_to(crew: std.sync.Mutex<Crew>, session: Session, history: History, bell: Bell) needs { terminal.TermWakeSys } {
     crew.with { mut c =>
         c.agent.session = session.clone()
         c.agent.history = history.clone()
     }
-    tell(inbox, waker, Msg.Fresh { path: session.path.clone(), name: session.name.clone() })
+    tell(bell, Msg.Fresh { path: session.path.clone(), name: session.name.clone() })
 }
 
 /// Shows the saved conversation in `path`, all in one frame.
-priv fn retell(crew: std.sync.Mutex<Crew>, path: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, terminal.TermWakeSys } {
+priv fn retell(crew: std.sync.Mutex<Crew>, path: str, bell: Bell) needs { std.sys.Fs, terminal.TermWakeSys } {
     let events: Vec<Event> = []
     replay(path) { e => events.push(e.clone()) }
-    tell(inbox, waker, Msg.Replayed { events })
+    tell(bell, Msg.Replayed { events })
     let trouble = crew.with { c => c.agent.session.trouble() }
-    if trouble.len() > 0 { tell(inbox, waker, Msg.Note { text: trouble, bad: true }) }
-    tell(inbox, waker, Msg.Used { tokens: crew.with { c => c.agent.context() } })
+    if trouble.len() > 0 { tell(bell, Msg.Note { text: trouble, bad: true }) }
+    tell(bell, Msg.Used { tokens: crew.with { c => c.agent.context() } })
 }
 
 /// Keeps the pieces of a streamed answer from making a frame each.
@@ -353,15 +363,15 @@ priv struct Pace {
 
 /// Puts a piece of the answer on the screen's desk. It wakes the screen unless the last one did so
 /// a moment ago; then `keep` does it when the time has come.
-priv fn Pace.tell(p: Pace, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, e: Event) needs { std.sys.Clock, terminal.TermWakeSys } {
+priv fn Pace.tell(p: Pace, bell: Bell, e: Event) needs { std.sys.Clock, terminal.TermWakeSys } {
     let now = std.sys.Clock.now()
     let wait = p.drawn.load(.SeqCst) + FRAME > now
-    let _ = inbox.send(Msg.Agent { event: e.clone() })
+    let _ = bell.inbox.send(Msg.Agent { event: e.clone() })
     if wait {
         let _ = p.late.try_send(true)
     } else {
         p.drawn.store(now, .SeqCst)
-        let _ = waker.wake()
+        let _ = bell.waker.wake()
     }
 }
 
@@ -375,50 +385,50 @@ priv fn Pace.keep(p: Pace, ns: u64, waker: terminal.Waker) needs { std.sys.Clock
     let _ = waker.wake()
 }
 
-/// Runs one job that can be stopped. The answer is what went wrong, or nothing.
-priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, desk: Desk, steers: std.sync.Channel<Input>, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, kits: std.sync.Channel<Kit>, pace: Pace, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> str
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys } {
+/// Runs one job that can be stopped. The answer is what went wrong, if anything did.
+priv fn run_job(crew: std.sync.Mutex<Crew>, job: Job, desk: Desk, wires: Wires, kits: std.sync.Channel<Kit>, pace: Pace, bell: Bell) -> Option<ChatError>
+    needs { Working, terminal.TermWakeSys } {
     crew.with { mut c =>
         try {
             match job {
                 .Prompt { input, setup } => {
-                    let first = c.first(input, setup, kits, inbox, waker)?
+                    let first = c.first(input, setup, kits, bell)?
                     let library = c.library.clone()
                     let typed = c.agent.plug_command(
                         first.text,
-                        { e => tell(inbox, waker, Msg.Agent { event: e.clone() }) },
-                        { name, args, doubt => ask(name, args, doubt, desk, answers, mode, inbox, waker) },
+                        { e => tell(bell, Msg.Agent { event: e.clone() }) },
+                        { name, args, doubt => ask(name, args, doubt, desk, wires, bell) },
                     )?
                     if typed is .Some(.Shown(text)) {
-                        if text.len() > 0 { tell(inbox, waker, Msg.Note { text: text.clone(), bad: false }) }
-                        return ""
+                        if text.len() > 0 { tell(bell, Msg.Note { text: text.clone(), bad: false }) }
+                        return .None
                     }
                     if typed is .Some(.Prompt(text)) { first.text = text.clone() }
                     c.agent.prompt(
                         first,
-                        { e => if e is .Text { .. } { pace.tell(inbox, waker, e) } else { tell(inbox, waker, Msg.Agent { event: e.clone() }) } },
-                        { name, args, doubt => ask(name, args, doubt, desk, answers, mode, inbox, waker) },
-                        { => taken(library, steers, inbox, waker) },
+                        { e => if e is .Text { .. } { pace.tell(bell, e) } else { tell(bell, Msg.Agent { event: e.clone() }) } },
+                        { name, args, doubt => ask(name, args, doubt, desk, wires, bell) },
+                        { => taken(library, wires.steers, bell) },
                     )?
                 }
                 .Compact { focus, setup } => {
                     c.agent.use_setup(setup)
-                    c.agent.compact(focus, { e => tell(inbox, waker, Msg.Agent { event: e.clone() }) })?
+                    c.agent.compact(focus, { e => tell(bell, Msg.Agent { event: e.clone() }) })?
                 }
-                .Shell { command, tell: share } => c.agent.shell(command, share, inbox, waker)?
+                .Shell { command, tell: share } => c.agent.shell(command, share, bell)?
                 _ => {}
             }
-            ""
+            .None
         } catch {
-            ChatError { message, .. } => message
-            std.sys.IoError { path, kind } => io_message(std.sys.IoError { path, kind })
+            ChatError { message, kind } => .Some(ChatError { message, kind })
+            std.sys.IoError { path, kind } => .Some(io_error(std.sys.IoError { path, kind }))
         }
     }
 }
 
 /// Takes in what the third task got ready.
 priv fn Crew.settle(mut c: Crew, kits: std.sync.Channel<Kit>) fails { ChatError } {
-    let kit = try { kits.recv()? } catch { _ => fail ChatError { message: STOPPED.clone() } }
+    let kit = try { kits.recv()? } catch { _ => fail stopped() }
     c.ready = true
     c.trusted = kit.trusted
     c.library = kit.library.clone()
@@ -429,27 +439,27 @@ priv fn Crew.settle(mut c: Crew, kits: std.sync.Channel<Kit>) fails { ChatError 
 
 /// The prompt as the agent gets it. The first one waits here for the skills and MCP servers. When
 /// it can't go to the agent, the screen gets it back.
-priv fn Crew.first(mut c: Crew, input: Input, setup: Setup, kits: std.sync.Channel<Kit>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Input
+priv fn Crew.first(mut c: Crew, input: Input, setup: Setup, kits: std.sync.Channel<Kit>, bell: Bell) -> Input
     needs { std.sys.Fs, terminal.TermWakeSys }
     fails { ChatError } {
     try {
         if !c.ready {
-            if kits.len() == 0 { tell(inbox, waker, Msg.Waiting { what: "the MCP servers" }) }
+            if kits.len() == 0 { tell(bell, Msg.Waiting { what: "the MCP servers" }) }
             c.settle(kits)?
-            tell(inbox, waker, Msg.Waiting { what: "" })
+            tell(bell, Msg.Waiting { what: "" })
         }
         c.agent.use_setup(setup)
         Input { text: c.library.expand(input.text)? ?? input.text.clone(), images: input.images.clone() }
     } catch {
         e => {
-            tell(inbox, waker, Msg.Unsent)
+            tell(bell, Msg.Unsent)
             fail e
         }
     }
 }
 
 /// Messages the user sent into the running task. One whose skill can't be read goes as it was typed.
-priv fn taken(library: Library, steers: std.sync.Channel<Input>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Vec<Input> needs { std.sys.Fs, terminal.TermWakeSys } {
+priv fn taken(library: Library, steers: std.sync.Channel<Input>, bell: Bell) -> Vec<Input> needs { std.sys.Fs, terminal.TermWakeSys } {
     let out: Vec<Input> = []
     while steers.try_recv().ok() is .Some(input) {
         let text = library.expand(input.text) ?? .None
@@ -477,13 +487,13 @@ pub fn bash_args(command: str) -> str {
 }
 
 /// Runs a command the user typed, shown like one of the agent's.
-priv fn Agent.shell(mut a: Agent, command: str, share: bool, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+priv fn Agent.shell(mut a: Agent, command: str, share: bool, bell: Bell)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys }
     fails { std.sys.IoError } {
     let json = bash_args(command)
-    tell(inbox, waker, Msg.Agent { event: .ToolStart { id: "", name: "bash", args: json.clone() } })
+    tell(bell, Msg.Agent { event: .ToolStart { id: "", name: "bash", args: json.clone() } })
     let out = run_tool("bash", json)
-    tell(inbox, waker, Msg.Agent { event: .ToolEnd { id: "", text: out.text.clone(), is_error: out.is_error } })
+    tell(bell, Msg.Agent { event: .ToolEnd { id: "", text: out.text.clone(), is_error: out.is_error } })
     if share { a.note_command(command, out.text)? }
 }
 
@@ -497,26 +507,24 @@ priv fn mode_number(c: Consent) -> u64 {
 
 /// Whether the call may run. When it needs the user's word, the reviewer looks first if it is to,
 /// and the user is asked about what it does not pass.
-priv fn ask(name: str, args: str, doubt: Option<str>, desk: Desk, answers: std.sync.Channel<bool>, mode: std.sync.Atomic<u64>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) -> Word
+priv fn ask(name: str, args: str, doubt: Option<str>, desk: Desk, wires: Wires, bell: Bell) -> Word
     needs { std.sys.Fs, terminal.TermWakeSys } {
     if doubt.is_none() {
         if !needs_word(name, args, desk.at) { return .Yes }
-        if mode.load(.SeqCst) == 1 { return .Review }
+        if wires.mode.load(.SeqCst) == 1 { return .Review }
     }
     // An answer that came too late for an earlier question is not one to this.
-    while answers.try_recv().is_ok() {}
-    tell(inbox, waker, Msg.Ask { name: name.clone(), doubt: doubt.clone() ?? "" })
-    let yes = try { answers.recv()? } catch { std.sync.ChannelClosed {} => false }
+    while wires.answers.try_recv().is_ok() {}
+    tell(bell, Msg.Ask { name: name.clone(), doubt: doubt.clone() ?? "" })
+    let yes = try { wires.answers.recv()? } catch { std.sync.ChannelClosed {} => false }
     if yes { .Yes } else { .No { why: "The user did not allow this call." } }
 }
 
 // --- the task beside the agent's
 
 /// Does what the screen wants looked up or saved, also while the agent works.
-priv fn help(model: Model, desk: Desk, around: Around, aids: std.sync.Channel<Aid>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
-    needs {
-        http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys
-    } {
+priv fn help(model: Model, desk: Desk, around: Around, aids: std.sync.Channel<Aid>, bell: Bell)
+    needs { Asking, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
     let listed = false
     loop {
         let aid = try { aids.recv()? } catch { std.sync.ChannelClosed {} => return }
@@ -525,32 +533,32 @@ priv fn help(model: Model, desk: Desk, around: Around, aids: std.sync.Channel<Ai
         if aid is .Files && !listed {
             listed = true
             let soon = indexed_files(desk.at.cwd, FILES)
-            if soon.len() > 0 { tell(inbox, waker, Msg.Files { list: FileIndex.of(soon), final: false }) }
+            if soon.len() > 0 { tell(bell, Msg.Files { list: FileIndex.of(soon), final: false }) }
         }
         let answer = try { aid.run(model, desk, around)? } catch { e => .Some(Msg.Note { text: e.message.clone(), bad: true }) }
-        if move answer is .Some(m) { tell(inbox, waker, move m) }
+        if move answer is .Some(m) { tell(bell, move m) }
     }
 }
 
 priv fn Aid.run(aid: Aid, model: Model, desk: Desk, around: Around) -> Option<Msg>
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    needs { Asking, std.sys.Process, std.tasks.Tasks }
     fails { ChatError } {
     let answer = match aid {
-        .Models(show) => try { Msg.Models { names: list_models(model)?, error: "", show } } catch { e => Msg.Models { names: [], error: e.message.clone(), show } }
+        .Models(show) => try { Msg.Models { names: list_models(model)?, error: .None, show } } catch { e => Msg.Models { names: [], error: .Some(e.message.clone()), show } }
         .Pasts => Msg.Pasts { list: past_sessions(desk.dir, desk.at.cwd, 50) }
         .Files => Msg.Files { list: FileIndex.of(list_files(desk.at.cwd, FILES)), final: true }
         .Paths(query) => Msg.Paths { query: query.clone(), list: list_dir_matches(desk.at.cwd, desk.at.home, query, 50) }
         .Clipboard => try {
             match clipboard_image(around.clip)? {
-                .Some(i) => Msg.Pictures { images: [i.clone()], error: "", pasted: "" }
-                .None => Msg.Pictures { images: [], error: "There is no picture on the clipboard.", pasted: "" }
+                .Some(i) => Msg.Pictures { images: [i.clone()], error: .None, pasted: "" }
+                .None => Msg.Pictures { images: [], error: .Some("There is no picture on the clipboard."), pasted: "" }
             }
-        } catch { e => Msg.Pictures { images: [], error: e.message.clone(), pasted: "" } }
+        } catch { e => Msg.Pictures { images: [], error: .Some(e.message.clone()), pasted: "" } }
         .Pictures { paths, pasted } => try {
             let images: Vec<Image> = []
             for p in paths { images.push(load_image(p)?) }
-            Msg.Pictures { images, error: "", pasted: "" }
-        } catch { e => Msg.Pictures { images: [], error: e.message.clone(), pasted: pasted.clone() } }
+            Msg.Pictures { images, error: .None, pasted: "" }
+        } catch { e => Msg.Pictures { images: [], error: .Some(e.message.clone()), pasted: pasted.clone() } }
         .Keep(what) => {
             // Read again first: another Vein may have changed the file since.
             let s = Settings.load(desk.at.config)?

@@ -166,7 +166,7 @@ priv fn scan_file(path: str, first: u64) -> FileScan needs { std.sys.Fs } fails 
         scan
     } catch {
         std.sys.IoError { kind, .. } => fail ChatError { message: io_message(std.sys.IoError { kind, path: path.clone() }) }
-        ChatError { message, .. } => fail ChatError { message }
+        ChatError { message, kind } => fail ChatError { message, kind }
     }
 }
 
@@ -302,7 +302,7 @@ pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { st
     let start = std.sys.Clock.now()
     let out = std.bytes.Bytes.new()
     let open = true
-    let why = ""
+    let wrong: Option<ChatError> = .None
     let status: Option<std.sys.Exit> = .None
     let looked = start
     loop {
@@ -328,9 +328,9 @@ pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { st
             if quiet || !open || now - looked > AFTERWORDS { break }
             continue
         }
-        if std.tasks.scope_cancelled() { why = "Interrupted by the user." }
-        if secs > 0.0 && now - start > (secs * 1000000000.0).to_u64() { why = "Killed after $secs seconds." }
-        if why.len() > 0 { break }
+        if std.tasks.scope_cancelled() { wrong = .Some(stopped()) }
+        if secs > 0.0 && now - start > (secs * 1000000000.0).to_u64() { wrong = .Some(ChatError { message: "Killed after $secs seconds." }) }
+        if wrong.is_some() { break }
         if quiet || now - looked > 50000000 {
             looked = now
             status = child.wait_within(if open { 0 } else { 50000000 }) ?? .None
@@ -340,7 +340,8 @@ pub fn run_bash(command: str, timeout: Option<f64>) -> std.sys.Output needs { st
     let text = plain_output(std.text.from_utf8_lossy(out.view_of()))
     let .Some(exit) = status else {
         std.sys.IoChild.abort(move child)
-        fail ChatError { message: "${keep_tail(text, MAX_LINES, MAX_BYTES).text.trim_end()}\n\n[$why]" }
+        let e = move wrong ?? ChatError { message: "Ended without an exit code" }
+        fail ChatError { message: "${keep_tail(text, MAX_LINES, MAX_BYTES).text.trim_end()}\n\n[${e.message}]", kind: e.kind }
     }
     if open { drain_on(pipe) }
     let left = std.sys.IoChild.detach(move child)

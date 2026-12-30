@@ -93,7 +93,7 @@ pub fn Reply.take_plan(mut r: Reply, data: str) -> Option<Piece> fails { std.jso
             if kind != "reasoning" || item.opt_str("encrypted_content")?.is_some() { r.items.add(item.raw()?) }
         }
         "response.completed" => {
-            if r.begun > r.calls.len() { fail ChatError { message: "The reply ended in the middle of a tool call.", retry: true } }
+            if r.begun > r.calls.len() { fail passing("The reply ended in the middle of a tool call.") }
             r.finish = "stop"
             r.count(c.field("response")?)?
         }
@@ -156,6 +156,5 @@ pub fn plan_error(status: u16, body: str) -> ChatError {
     if status == 401 || body.contains("subscription_sharing_invalid_user") {
         return ChatError { message: "ChatGPT refused the sign-in. If it keeps happening, run vein --login again.\n$detail" }
     }
-    let overflow = is_overflow(status, body)
-    ChatError { message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }, retry: !overflow && passes(status, body), overflow }
+    ChatError { message: if status == 0 { "The server reported: $detail" } else { "HTTP $status: $detail" }, kind: fault_of(status, body) }
 }

@@ -9,11 +9,11 @@ test "commands that only look need no review" {
 }
 
 test "only a clear yes of the reviewer lets a call run" {
-    assert read_review(r#"{"allow": true, "reason": "tests"}"#) == ""
-    assert read_review("```json\n{\"allow\":true}\n```") == ""
-    assert read_review(r#"{"allow": false, "reason": "deletes data"}"#) == "deletes data"
-    assert read_review(r#"{"allow": false}"#) == "it gave no reason"
-    for bad in ["", "yes", "true", r#"{"allow":"true"}"#, r#"{"reason":"fine"}"#, r#"{"allow":true"#] { assert read_review(bad).len() > 0 }
+    assert read_review(r#"{"allow": true, "reason": "tests"}"#).is_none()
+    assert read_review("```json\n{\"allow\":true}\n```").is_none()
+    assert read_review(r#"{"allow": false, "reason": "deletes data"}"#) == .Some("deletes data")
+    assert read_review(r#"{"allow": false}"#) == .Some("it gave no reason")
+    for bad in ["", "yes", "true", r#"{"allow":"true"}"#, r#"{"reason":"fine"}"#, r#"{"allow":true"#] { assert read_review(bad).is_some() }
 }
 
 test "the reviewer hears the user and not what tools or notes say" {

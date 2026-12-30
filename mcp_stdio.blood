@@ -13,8 +13,7 @@ pub fn McpLink.start(mut l: McpLink) needs { std.sys.Process } fails { McpError 
     l.child.push_linear(move child)
 }
 
-pub fn McpLink.stdio_request(mut l: McpLink, id: u64, body: str, deadline: u64) -> str
-    needs { std.sys.Clock, std.sys.Process }
+pub fn McpLink.stdio_request(mut l: McpLink, id: u64, body: str, deadline: u64) -> str needs { std.sys.Clock, std.sys.Process }
     fails { McpError } {
     l.write_line(body, deadline)?
     loop {
@@ -50,7 +49,7 @@ priv fn McpLink.next_line(mut l: McpLink) -> Option<std.bytes.Bytes> {
 
 /// Waits up to `ms` for the server to write something.
 priv fn McpLink.read_more(mut l: McpLink, ms: u64) needs { std.sys.Process } fails { McpError } {
-    if l.child.len() == 0 { fail McpError { message: "it is not running.", lost: true } }
+    if l.child.len() == 0 { fail McpError { message: "it is not running.", kind: .Lost } }
     let got = try l.child[0].read_stdout_within(mut l.inbox, ms * 1000000)
     l.read_errors()
     let ended = match got {
@@ -74,18 +73,18 @@ priv fn McpLink.read_errors(mut l: McpLink) {
 
 /// Writes one message. The server may be busy writing itself, so its output is read meanwhile.
 pub fn McpLink.write_line(mut l: McpLink, body: str, deadline: u64) needs { std.sys.Clock, std.sys.Process } fails { McpError } {
-    if l.child.len() == 0 { fail McpError { message: "it is not running.", lost: true } }
+    if l.child.len() == 0 { fail McpError { message: "it is not running.", kind: .Lost } }
     let text = std.bytes.of_str("$body\n")
     let sent: u64 = 0
     while sent < text.len() {
         match try l.child[0].write_some(text.view_of()[sent..text.len()]) {
             .Ok(n) => { sent += n }
             .Err(e) => {
-                if !(e.kind is .WouldBlock) { fail McpError { message: l.obituary(), lost: true } }
+                if !(e.kind is .WouldBlock) { fail McpError { message: l.obituary(), kind: .Lost } }
                 if (try l.wait_to_write(deadline)) is .Err(e) {
                     // Half a message would spoil the next one.
                     if sent > 0 { l.drop_connection() }
-                    fail McpError { message: e.message.clone(), lost: e.lost }
+                    fail e
                 }
             }
         }

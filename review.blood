@@ -145,8 +145,8 @@ priv fn add_user_words(list: std.json.Cursor, mut out: Vec<str>) fails { std.jso
     }
 }
 
-/// Reads the reviewer's answer: nothing when the call may run, else the doubt.
-pub fn read_review(answer: str) -> str {
+/// Reads the reviewer's answer: the doubt, or none when the call may run.
+pub fn read_review(answer: str) -> Option<str> {
     let text = answer.trim()
     let from = (try text.find("{")).ok() ?? 0
     let bytes = std.bytes.of_str(text[from..text.len()])
@@ -154,16 +154,15 @@ pub fn read_review(answer: str) -> str {
     try {
         let allow = c.field("allow")?.as_bool()?
         let reason = squeeze(c.str_or("reason", "")?.replace("\n", " ").trim(), 300)
-        if allow { "" } else if reason.len() > 0 { reason } else { "it gave no reason" }
-    } catch { std.json.Bad { .. } => "it gave no clear answer" }
+        if allow { .None } else { .Some(if reason.len() > 0 { reason } else { "it gave no reason" }) }
+    } catch { std.json.Bad { .. } => .Some("it gave no clear answer") }
 }
 
-/// Asks the reviewer about a call. The answer is empty when it may run, else why the user should
-/// look at it. `m` is the model of the conversation, whose sign-in or key is used.
-pub fn review(m: Model, reviewer: str, said: Vec<str>, name: str, args: str, cwd: str) -> str
-    needs { http.Tls, http.HostLookup, DeadPeer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    if name == "bash" && only_looks(call_view(name, args).title) { return "" }
-    if args.len() > REVIEW_BYTES { return "too long to be reviewed" }
+/// Asks the reviewer about a call. The answer is why the user should
+/// look at it, or none when it may run. `m` is the model of the conversation, whose sign-in or key is used.
+pub fn review(m: Model, reviewer: str, said: Vec<str>, name: str, args: str, cwd: str) -> Option<str> needs { Asking, std.tasks.Tasks } {
+    if name == "bash" && only_looks(call_view(name, args).title) { return .None }
+    if args.len() > REVIEW_BYTES { return .Some("too long to be reviewed") }
     let judge = reviewer_model(m, reviewer)
     let ask = History.new()
     ask.add(text_message("user", review_request(said, name, args, cwd)).view_of())
@@ -172,12 +171,12 @@ pub fn review(m: Model, reviewer: str, said: Vec<str>, name: str, args: str, cwd
             let got = try chat(judge, REVIEWER, ask, [], { _ => () })
             match move got {
                 .Ok(r) => read_review(std.text.from_utf8_lossy(r.text.view_of()))
-                .Err(e) => "the review failed: ${squeeze(e.message.replace("\n", " "), 300)}"
+                .Err(e) => .Some("the review failed: ${squeeze(e.message.replace("\n", " "), 300)}")
             }
         },
         {
             std.tasks.sleep(std.time.millis(REVIEW_MS)) ?? ()
-            "the review took too long"
+            Option<str>.Some("the review took too long")
         },
     }
 }

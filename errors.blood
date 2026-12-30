@@ -1,0 +1,35 @@
+/// Why something did not come to its end, and what that means for whoever asked for it.
+namespace vein
+
+/// What can be done about a failure.
+@derive(Copy, Eq)
+pub enum Fault {
+    /// Nothing but telling the user.
+    Plain
+    /// It may well go better in a moment. `wait_ms` is how long the server wants to be left alone, 0 when it does not say.
+    Passing { wait_ms: u64 }
+    /// The conversation no longer fits what the model can take in.
+    Overflow
+    /// The user stopped it.
+    Stopped
+}
+
+pub struct ChatError { pub message: str, pub kind: Fault = .Plain }
+
+const STOPPED: str = "Interrupted by the user."
+
+pub fn stopped() -> ChatError { ChatError { message: STOPPED.clone(), kind: .Stopped } }
+
+/// A failure that may pass by itself.
+pub fn passing(message: str) -> ChatError { ChatError { message: message.clone(), kind: .Passing { wait_ms: 0 } } }
+
+pub fn too_much(message: str) -> ChatError { ChatError { message: message.clone(), kind: .Overflow } }
+
+pub fn io_error(e: std.sys.IoError) -> ChatError { ChatError { message: io_message(e) } }
+
+pub fn ChatError.is_stop(e: ChatError) -> bool { e.kind is .Stopped }
+pub fn ChatError.passes(e: ChatError) -> bool { e.kind is .Passing { .. } }
+pub fn ChatError.overflows(e: ChatError) -> bool { e.kind is .Overflow }
+
+/// The same failure with something said before what is known. A stop needs no explanation.
+pub fn ChatError.within(e: ChatError, what: str) -> str { if e.is_stop() { e.message.clone() } else { "$what${e.message}" } }

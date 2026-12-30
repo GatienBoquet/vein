@@ -12,14 +12,14 @@ pub enum Msg {
     /// `doubt` is what the reviewer had against it, empty when it was not asked.
     Ask { name: str, doubt: str }
     /// What the agent's task was doing is over: a prompt, a summary or a command.
-    Done { error: str }
+    Done { error: Option<ChatError> }
     /// The prompt that started the task never reached the conversation.
     Unsent
     /// The prompt has to wait for `what` first.
     Waiting { what: str }
     Note { text: str, bad: bool }
     /// `show` opens the picker; otherwise it was only looked up for the size of the model in use.
-    Models { names: Vec<ModelInfo>, error: str, show: bool }
+    Models { names: Vec<ModelInfo>, error: Option<str>, show: bool }
     Pasts { list: Vec<Past> }
     /// The conversation now is another one: a new session, or a saved one about to be replayed.
     Fresh { path: str, name: str }
@@ -30,7 +30,7 @@ pub enum Msg {
     /// What `query` can become, read from the one folder it is in.
     Paths { query: str, list: Vec<str> }
     /// Pictures the user asked for. `pasted` is what to put in the input when that failed.
-    Pictures { images: Vec<Image>, error: str, pasted: str }
+    Pictures { images: Vec<Image>, error: Option<str>, pasted: str }
     Library { library: Library }
     Servers { report: Vec<str> }
     /// The extensions, with name and description of their commands. `again` when they were loaded anew.
@@ -569,9 +569,9 @@ pub fn Screen.update(mut s: Screen, move m: Msg) -> Vec<Do> {
         .Pictures { images, error, pasted } => {
             s.fetching -= std.num.min(s.fetching, 1)
             s.images.append_cloned(images)
-            if error.len() > 0 {
+            if error is .Some(why) {
                 s.held = 0
-                if pasted.len() > 0 { let _ = s.input.paste(pasted) } else { s.note(error, true) }
+                if pasted.len() > 0 { let _ = s.input.paste(pasted) } else { s.note(why, true) }
             }
             if s.held > 0 && s.fetching == 0 { s.submit(s.held == 2, mut out) }
             s.look(false, mut out)
@@ -624,15 +624,15 @@ fn Screen.more_files_come(s: Screen) -> bool {
 
 /// The agent's task is over. What it left in `waiting` it never took: after a normal end that is
 /// the next prompt, and after a stop or an error it goes back to the input to be looked at.
-priv fn Screen.done(mut s: Screen, error: str, mut out: Vec<Do>) {
+priv fn Screen.done(mut s: Screen, error: Option<ChatError>, mut out: Vec<Do>) {
     s.busy = false
     s.ask = false
     s.look_back()
     s.doing = ""
     let n = s.items.len()
     // A command that was stopped says so itself.
-    let said = error == STOPPED && n > 0 && s.items[n - 1].kind == .Tool && s.items[n - 1].text.contains(STOPPED)
-    if error.len() > 0 && !said { s.note(error, true) }
+    let said = n > 0 && s.items[n - 1].kind == .Tool && s.items[n - 1].text.contains(STOPPED)
+    if error is .Some(e) { if !(said && e.is_stop()) { s.note(e.message, true) } }
     for item in mut s.items {
         if item.kind == .Tool && !item.done {
             item.done = true
@@ -641,7 +641,7 @@ priv fn Screen.done(mut s: Screen, error: str, mut out: Vec<Do>) {
     }
     s.open = 0
     let left = std.mem.take(mut s.waiting)
-    if error.len() > 0 {
+    if error.is_some() {
         left.append_cloned(s.queue)
         s.queue.clear()
         if left.len() > 0 { s.give_back(move left) }
@@ -654,7 +654,7 @@ priv fn Screen.done(mut s: Screen, error: str, mut out: Vec<Do>) {
     if s.files.is_some() { out.push(Do.Aid { aid: .Files }) }
 }
 
-priv fn Screen.models(mut s: Screen, names: Vec<ModelInfo>, error: str, show: bool, mut out: Vec<Do>) {
+priv fn Screen.models(mut s: Screen, names: Vec<ModelInfo>, error: Option<str>, show: bool, mut out: Vec<Do>) {
     let choices: Vec<Choice> = []
     for n in names {
         if n.id == s.model {
@@ -672,8 +672,8 @@ priv fn Screen.models(mut s: Screen, names: Vec<ModelInfo>, error: str, show: bo
     // Esc, or a later question, means the picker is no longer wanted.
     if !show || !s.asking { return }
     s.asking = false
-    if error.len() > 0 {
-        s.note(if s.model.len() == 0 { "$error\n/model tries again, and /model NAME chooses one without the list." } else { error }, true)
+    if error is .Some(why) {
+        s.note(if s.model.len() == 0 { "$why\n/model tries again, and /model NAME chooses one without the list." } else { why }, true)
     } else if choices.len() == 0 {
         s.note("The server lists no models. /model NAME chooses one all the same.", true)
     } else {

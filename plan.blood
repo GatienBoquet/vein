@@ -103,8 +103,7 @@ pub fn query_value(query: str, key: str) -> Option<str> {
 }
 
 /// One plain HTTPS exchange: the status and the whole body. `body` empty means GET.
-priv fn exchange(url: str, body: str) -> (u16, str)
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn exchange(url: str, body: str) -> (u16, str) needs { Online }
     fails { ChatError } {
     try {
         let req = if body.len() == 0 { http.ClientRequest.get(url) } else {
@@ -116,8 +115,8 @@ priv fn exchange(url: str, body: str) -> (u16, str)
         defer http.HttpStream.close(move s)
         (s.status(), s.read_all_text()?)
     } catch {
-        http.ClientError.Request { kind, .. } => fail ChatError { message: no_answer(kind), retry: true }
-        http.ClientError.Response { kind, .. } => fail ChatError { message: "The server's answer could not be read: $kind.", retry: true }
+        http.ClientError.Request { kind, .. } => fail no_answer(kind)
+        http.ClientError.Response { kind, .. } => fail passing("The server's answer could not be read: $kind.")
         _ => fail ChatError { message: "Could not build the sign-in request." }
     }
 }
@@ -141,7 +140,7 @@ pub fn Plan.accept(mut p: Plan, body: str, now: i64, nonce: str) fails { ChatErr
         if refresh.len() > 0 { p.refresh = refresh }
         p.expires = now + std.num.min(c.u64_or("expires_in", 0)?, LONGEST_ASKED).to_i64()
     } catch {
-        ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
+        ChatError { message, kind } => fail ChatError { message, kind }
         std.json.Bad { .. } => fail ChatError { message: "The sign-in answer is not in the expected format." }
     }
 }
@@ -166,34 +165,31 @@ pub fn id_token_matches(token: str, client: str, nonce: str) -> bool {
 
 /// A token good for the next few minutes, renewed when needed. The lock keeps two running copies
 /// from spending the same refresh token, which works only once.
-pub fn plan_token(path: str) -> str
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+pub fn plan_token(path: str) -> str needs { Online, std.sys.Fs }
     fails { ChatError } {
     let p = Plan.load(path)?
     if p.access.len() > 0 && p.expires > unix_now() + 180 { return p.access }
     if p.refresh.len() == 0 { fail ChatError { message: "Not signed in to ChatGPT. Run vein --login first." } }
-    if std.tasks.scope_cancelled() { fail ChatError { message: STOPPED.clone() } }
+    if std.tasks.scope_cancelled() { fail stopped() }
     // Once OpenAI has answered, the old refresh token is worthless. In a `defer` a stop can't come
     // between that answer and the saving of the new one, which would end the sign-in.
-    let got: Result<str, ChatError> = .Err(ChatError { message: STOPPED.clone() })
+    let got: Result<str, ChatError> = .Err(stopped())
     { defer { got = try renew_locked(path) } }
     match got {
         .Ok(token) => token.clone()
-        .Err(e) => fail ChatError { message: e.message.clone(), retry: e.retry, overflow: e.overflow }
+        .Err(e) => fail e
     }
 }
 
-priv fn renew_locked(path: str) -> str
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+priv fn renew_locked(path: str) -> str needs { Online, std.sys.Fs }
     fails { ChatError } {
     try { std.sys.Fs.with_lock("$path.lock", std.os.FlockMode.Exclusive, { => renew(path)? })? } catch {
-        ChatError { message, retry, overflow, .. } => fail ChatError { message, retry, overflow }
+        ChatError { message, kind } => fail ChatError { message, kind }
         std.sys.IoError { kind, .. } => fail ChatError { message: io_message(std.sys.IoError { path: "$path.lock", kind }) }
     }
 }
 
-priv fn renew(path: str) -> str
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+priv fn renew(path: str) -> str needs { Online, std.sys.Fs }
     fails { ChatError } {
     let p = Plan.load(path)?
     if p.access.len() > 0 && p.expires > unix_now() + 180 { return p.access }
@@ -210,7 +206,7 @@ priv fn renew(path: str) -> str
                 fail ChatError { message: "The ChatGPT sign-in has ended ($code). Run vein --login again." }
             }
         }
-        fail ChatError { message: "Renewing the ChatGPT sign-in failed: HTTP $status: ${keep_head(body, 20, 1000).text}", retry: status >= 500 }
+        fail ChatError { message: "Renewing the ChatGPT sign-in failed: HTTP $status: ${keep_head(body, 20, 1000).text}", kind: if status >= 500 { .Passing { wait_ms: 0 } } else { .Plain } }
     }
     p.accept(body, unix_now(), "")?
     p.save(path)?
@@ -244,8 +240,7 @@ pub fn authorize_url(p: Plan, redirect: str, s: SignIn) -> str {
 
 /// Signs in through the browser. With `paste`, for a machine the browser can't reach, the user
 /// pastes the address they end up on instead.
-pub fn login(path: str, paste: bool)
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio }
+pub fn login(path: str, paste: bool) needs { Serving, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { ChatError, std.sys.IoError } {
     let p = Plan.load(path)?
     if p.host.len() == 0 {
@@ -297,8 +292,7 @@ priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
 }
 
 /// Serves the callback address until the browser brings an answer to this very sign-in.
-priv fn wait_for_callback(listener: std.os.Fd, state: str) -> str
-    needs { std.sys.Net, std.sys.Clock }
+priv fn wait_for_callback(listener: std.os.Fd, state: str) -> str needs { std.sys.Net, std.sys.Clock }
     fails { std.sys.IoError } {
     loop {
         let conn = std.sys.Net.accept_nonblocking(listener)?
@@ -342,8 +336,7 @@ priv fn request_line(conn: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock 
 }
 
 /// Ends the session at OpenAI and forgets the tokens. The answer is whether OpenAI confirmed it.
-pub fn logout(path: str) -> bool
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+pub fn logout(path: str) -> bool needs { Online, std.sys.Fs }
     fails { ChatError } {
     let p = Plan.load(path)?
     if p.refresh.len() == 0 { return true }

@@ -26,8 +26,7 @@ priv fn stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys
 /// A session that is not saved has an empty `path`.
 pub fn Session.none() -> Session { Session { path: "", id: "none" } }
 
-pub fn Session.create(dir: str, cwd: str) -> Session
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+pub fn Session.create(dir: str, cwd: str) -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
     let id = try { std.Uuid.v7()?.text() } catch { std.os.Errno { .. } => "${std.sys.Clock.wall().ns}" }
     std.sys.Fs.make_dir_all(dir)?

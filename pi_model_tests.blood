@@ -30,7 +30,7 @@ priv fn plan_failure(raw: Vec<str>) -> ChatError {
         let _ = responses(raw)?
         ChatError { message: "" }
     } catch {
-        ChatError { message, retry, overflow, .. } => ChatError { message, retry, overflow }
+        ChatError { message, kind } => ChatError { message, kind }
         std.json.Bad { .. } => ChatError { message: "bad JSON" }
     }
 }
@@ -47,7 +47,7 @@ test "pi: errors in a stream that pass by themselves are tried again" {
     ] {
         assert passes(0, "{\"error\":{\"message\":${quote(said)}}}")
         if !passes(0, said) { dbg(said.clone()) }
-        assert plan_error(0, "{\"message\":${quote(said)}}").retry
+        assert plan_error(0, "{\"message\":${quote(said)}}").passes()
     }
     for code in ["429", "500", "502", "503", "529"] { assert passes(0, "{\"error\":{\"message\":\"Provider returned error\",\"code\":$code}}") }
 }
@@ -62,10 +62,10 @@ test "pi: errors that stay are not tried again" {
     }
     // A limit that a pause does not lift, though the server calls it one of too many requests.
     for body in [r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#, r#"{"error":"429 quota exceeded"}"#, r#"{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}"#] {
-        assert !chat_error(429, body).retry && !plan_error(429, body).retry
+        assert !chat_error(429, body).passes() && !plan_error(429, body).passes()
     }
-    assert chat_error(429, r#"{"error":{"message":"Quota exceeded for quota metric 'Requests' and limit 'Requests per minute'"}}"#).retry
-    assert chat_error(429, r#"{"error":{"message":"Rate limit reached for m on requests per day (RPD): Limit 200. Please try again in 7m12s. Visit https://platform.openai.com/account/billing to add a payment method."}}"#).retry
+    assert chat_error(429, r#"{"error":{"message":"Quota exceeded for quota metric 'Requests' and limit 'Requests per minute'"}}"#).passes()
+    assert chat_error(429, r#"{"error":{"message":"Rate limit reached for m on requests per day (RPD): Limit 200. Please try again in 7m12s. Visit https://platform.openai.com/account/billing to add a payment method."}}"#).passes()
     for status in [408u16, 429, 500, 502, 503, 504, 520, 524, 529] { assert passes(status, "") }
     for status in [400u16, 401, 402, 403, 404, 422] { assert !passes(status, "server_error") }
 }
@@ -83,7 +83,7 @@ test "pi: more ways to say that the conversation is too long" {
         (400, "Prompt has 256468 tokens, but the configured context size is 256000 tokens"), (400, "Prompt has 5,958,968 tokens, but the configured context size is 256,000 tokens"),
     ] {
         assert is_overflow(status, body)
-        assert !chat_error(status, body).retry
+        assert !chat_error(status, body).passes()
     }
     for (status, body) in [
         (400u16, r#"{"message":"failed to parse request","code":""}"#), (429, "Too many requests"), (400, r#"{"message":"failed to parse request: invalid value 413"}"#), (500, "`model runner crashed unexpectedly`"),
@@ -94,11 +94,11 @@ test "pi: more ways to say that the conversation is too long" {
 test "pi: a chat reply that was broken off is a failure" {
     assert ending([part(r#"{"content":"Done."}"#), finished("stop")])?.is_none()
     assert ending([finished("stop")])?.is_none()
-    for why in ["error", "network_error"] { assert ending([part(r#"{"content":"So"}"#), finished(why)])? is .Some(ChatError { retry: true, .. }) }
-    assert ending([finished("content_filter")])? is .Some(ChatError { retry: false, overflow: false, .. })
+    for why in ["error", "network_error"] { assert ending([part(r#"{"content":"So"}"#), finished(why)])? is .Some(ChatError { kind: .Passing { .. }, .. }) }
+    assert ending([finished("content_filter")])? is .Some(ChatError { kind: .Plain, .. })
     // No room left to answer in, which some servers call the end of the answer.
     let full = r#"{"choices":[],"usage":{"prompt_tokens":1048570,"completion_tokens":0}}"#
-    assert ending([finished("length"), full.clone()], 1048576)? is .Some(ChatError { overflow: true, .. })
+    assert ending([finished("length"), full.clone()], 1048576)? is .Some(ChatError { kind: .Overflow, .. })
     assert ending([finished("length"), full.clone()], 0)?.is_none() && ending([finished("length"), full.clone()], 2000000)?.is_none()
     assert ending([part(r#"{"content":"text"}"#), finished("length"), full.clone()], 1048576)?.is_none()
 }
@@ -115,24 +115,24 @@ test "pi: a Responses reply is over only when the server says so" {
     assert r.calls.len() == 2 && r.calls[1].id == "call_b" && r.calls[1].args.to_str()? == "{\"command\":\"echo b\"}"
     // Nothing of it runs when a call never got its end.
     let cut = plan_failure([plan_added(plan_call("a", "")), r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_a","delta":"{\"command\":\"rm -rf /tmp/build"}"#, completed])
-    assert cut.retry && cut.message.contains("tool call")
+    assert cut.passes() && cut.message.contains("tool call")
     assert responses([plan_added(plan_call("a", ""))])?.finish == ""
     let short = responses([r#"{"type":"response.output_text.delta","delta":"half"}"#, r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":30,"output_tokens":12,"input_tokens_details":{"cached_tokens":5}}}}"#])?
     assert short.finish == "length" && short.input == 30 && short.output == 12 && short.items.len() == 1
     for (why, word) in [("content_filter", "content filter"), ("max_time_limit", "max_time_limit")] {
         let e = plan_failure(["{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"$why\"}}}"])
-        assert e.message.contains(word) && !e.retry
+        assert e.message.contains(word) && !e.passes()
     }
 }
 
 test "pi: a Responses failure tells the server's reason" {
     let boom = plan_failure([plan_failed(r#"{"code":"server_error","message":"boom"}"#)])
-    assert boom.message.contains("boom") && boom.retry
+    assert boom.message.contains("boom") && boom.passes()
     let limit = plan_failure([plan_failed(r#"{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}"#)])
-    assert limit.message.contains(USAGE_URL) && limit.message.contains("Usage limit reached.") && !limit.retry
+    assert limit.message.contains(USAGE_URL) && limit.message.contains("Usage limit reached.") && !limit.passes()
     assert plan_failure([plan_failed("null")]).message.len() > 0
-    assert plan_failure([r#"{"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}"#]).overflow
-    assert plan_failure([r#"{"type":"error","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}"#]).retry
+    assert plan_failure([r#"{"type":"error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}"#]).overflows()
+    assert plan_failure([r#"{"type":"error","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}"#]).passes()
 }
 
 test "pi: text and arguments come in every form servers use" {

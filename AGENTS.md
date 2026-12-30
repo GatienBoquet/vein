@@ -27,3 +27,8 @@ python3 e2e/run.py steer_enter 'mcp_*'    # the program, by name or pattern; bui
 - Fix what a check says. Don't silence it, don't leave it for later, and don't merge over a red one.
 - A bug gets a test that fails without the fix.
 - What a user can notice belongs in `docs/MANUAL.md`, in plain words.
+
+## Errors and signatures
+
+- A failure says what it is with a type, never with its text: `ChatError.kind` in `errors.blood`, `McpError.kind` in `mcp_config.blood`. "Nothing went wrong" is `.None`, not an empty string.
+- Rights that go together have one name in `needs.blood`. Values that travel together get a struct.
