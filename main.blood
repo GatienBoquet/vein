@@ -538,9 +538,9 @@ priv struct Given {
 priv fn read_files(paths: Vec<str>) -> Given needs { std.sys.Fs } fails { ChatError } {
     let g = Given { text: "", images: [], others: [] }
     for path in paths {
-        let raw = try { std.sys.Fs.read(path)? } catch { e => fail ChatError { message: io_message(e) } }
-        if image_kind(raw.view_of()).is_some() {
-            g.images.push(load_image(path)?)
+        let raw = read_plain(path, MAX_READ)?
+        if picture_of(raw.view_of(), path)? is .Some(image) {
+            g.images.push(image)
         } else {
             g.text.push("<file path=\"$path\">\n${std.text.from_utf8_lossy(raw.view_of()).trim_end()}\n</file>\n\n")
             g.others.push(path.clone())
