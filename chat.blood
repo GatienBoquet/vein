@@ -570,7 +570,9 @@ const LONGEST_ASKED: u64 = 31536000
 
 /// The wait that the two headers name, in milliseconds.
 pub fn wait_of(ms: Option<str>, secs: Option<str>) -> u64 {
-    if ms is .Some(raw) { if (try std.num.parse_f64(raw.trim())) is .Ok(n) { return std.num.clamp(n, 0.0, LONGEST_ASKED.to_f64() * 1000.0).to_u64() } }
+    if ms is .Some(raw) { if (try std.num.parse_f64(raw.trim())) is .Ok(n) {
+        if n >= 0.0 { return std.num.min(n, LONGEST_ASKED.to_f64() * 1000.0).to_u64() }
+    } }
     if secs is .Some(raw) { return std.num.min(http.parse_retry_after_secs(raw) ?? 0, LONGEST_ASKED) * 1000 }
     0
 }
