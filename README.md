@@ -1,4 +1,4 @@
-![Vein, a small, fast coding agent for the terminal, written in Blood. Open source.](assets/banner.png)
+![Vein, with a smiling red drop as the dot of the i. A small, fast coding agent, written in Blood. Open source.](assets/banner.png)
 
 # Vein
 
