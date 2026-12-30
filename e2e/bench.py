@@ -239,8 +239,11 @@ class Bench:
 
     def request(self, n, kind="chat", timeout=10):
         """The nth request, from 1, as soon as it is there."""
-        self.until(lambda: len(self.requests(kind)) >= n, f"{kind} request {n}", timeout)
-        return self.requests(kind)[n - 1]
+        def lookup():
+            requests = self.requests(kind)
+            return requests[n - 1:n]
+
+        return self.until(lookup, f"{kind} request {n}", timeout)[0]
 
     def processes(self):
         """Pid and command line of everything vein started, vein included."""
