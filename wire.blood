@@ -301,17 +301,16 @@ priv fn idle_wire(reuse: Reuse, place: str, held: std.sync.Mutex<Held>) -> Wire 
         wire.close()
         return Wire.None
     }
-    let ready = match move wire {
+    let ended = match move wire {
         .Rest { reply } => finish_rest(move reply, std.num.max(REST_MS - idle, 1), held)
         other => other
     }
-    if ready.quiet() {
+    let ready = ended.if_quiet()
+    if !(ready is .None) {
         held.with { mut h => h.socket = socket }
         if reuse.again { DeadPeer.watch(socket) }
-        return ready
     }
-    ready.close()
-    Wire.None
+    ready
 }
 
 /// Reads the end of a body that should have arrived by now, and gives back the connection.
@@ -339,23 +338,30 @@ priv fn finish_rest(move reply: http.HttpStream, wait_ms: i64, held: std.sync.Mu
     Wire.None
 }
 
-/// Whether nothing waits to be read. On an idle connection that would be its end, or something that
-/// answers no request.
-priv fn Wire.quiet(w: Wire) -> bool needs { http.Tls, std.sys.Net } {
-    match w {
+/// The connection again, if nothing waits to be read. On an idle one that would be its end, or something
+/// that answers no request: then it is closed.
+priv fn Wire.if_quiet(move w: Wire) -> Wire needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    match move w {
         .Clear { fd } => {
             let into = std.bytes.Bytes.new()
-            match try std.sys.Net.recv_upto(fd, mut into, 1) {
+            let quiet = match try std.sys.Net.recv_upto(fd, mut into, 1) {
                 .Ok(_) => false
                 .Err(e) => e.kind is .WouldBlock
             }
+            if quiet { return Wire.Clear { fd } }
+            std.sys.Net.close_quiet(move fd)
         }
-        .Sealed { stream } => match try http.Tls.read_within(stream, 1, .Some(0)) {
-            .Ok(got) => got.is_none()
-            .Err(_) => false
+        .Sealed { stream } => {
+            let quiet = match try http.Tls.read_within(stream, 1, .Some(0)) {
+                .Ok(got) => got.is_none()
+                .Err(_) => false
+            }
+            if quiet { return Wire.Sealed { stream } }
+            http.Tls.close(move stream)
         }
-        _ => false
+        other => other.close()
     }
+    Wire.None
 }
 
 pub fn Exchange.status(x: Exchange) -> u16 { x.reply.status() }
