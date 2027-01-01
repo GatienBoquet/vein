@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the program that is published: once with counters, then, after it has done some usual work, for good, laid out for what
-# that work used most. Needs Blood 0.0.28, clang 18 with libclang-rt-18-dev, llvm-profdata, python3, node, git and tmux.
+# that work used most. Needs Blood 0.0.30, clang 18 with libclang-rt-18-dev, llvm-profdata, python3, node, git and tmux.
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
